@@ -23,7 +23,14 @@ User-facing release notes for frp-rs.
   `MAPPED-ADDRESS` format (`OTHER-ADDRESS` taking precedence), STUN requests share
   a deadline-bounded `tx_id`-matching loop matching Go frp's 3s timeout
   (`STUN_RESPONSE_TIMEOUT`), and `stun_second_binding()` falls back once to the
-  primary STUN server if a distinct `OTHER-ADDRESS` is unreachable.
+  primary STUN server if a distinct `OTHER-ADDRESS` is unreachable (#691).
+
+### Security & Dependencies
+
+- **Drop `russh-util` / `chrono` (`RUSTSEC-2026-0543`) (`vendor/russh`, `Cargo.lock`)**:
+  `vendor/russh` Patch 4 removes the unused `wasm32`-only `russh-util 0.52.0`
+  dependency chain (`Cargo.lock` `443 → 438` packages), retiring `chrono 0.4.45`
+  and `RUSTSEC-2026-0543` so builds remain advisory-clean with zero ignores (#692).
 
 ## v0.72.0 — re-release (2026-11-28)
 
