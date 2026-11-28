@@ -21,6 +21,10 @@ env:
   CARGO_TERM_COLOR: always
   XTCP_VPS_USER: frp-test
 
+concurrency:
+  group: xtcp-compat-vps
+  cancel-in-progress: false
+
 jobs:
   xtcp:
     runs-on: ubuntu-latest
@@ -91,6 +95,19 @@ jobs:
             --shard ${{ matrix.shard }}/4 \
             --ci \
             --verbose
+        env:
+          XTCP_VPS_HOST: ${{ secrets.XTCP_VPS_HOST }}
+          XTCP_VPS_SSH_KEY: ${{ secrets.XTCP_VPS_SSH_KEY }}
+
+      - name: Clean up remote VPS shard state
+        if: always() && steps.check.outputs.configured == 'true'
+        run: |
+          key_file=$(mktemp /tmp/xtcp-cleanup-key.XXXXXX)
+          trap 'rm -f "$key_file"' EXIT
+          printf '%s\n' "$XTCP_VPS_SSH_KEY" > "$key_file"
+          chmod 600 "$key_file"
+          bash scripts/remote-frps.sh stop "$XTCP_VPS_HOST" "$key_file" "${{ matrix.shard }}" || true
+          bash scripts/remote-frps.sh clean-cache "$XTCP_VPS_HOST" "$key_file" "${{ matrix.shard }}" || true
         env:
           XTCP_VPS_HOST: ${{ secrets.XTCP_VPS_HOST }}
           XTCP_VPS_SSH_KEY: ${{ secrets.XTCP_VPS_SSH_KEY }}

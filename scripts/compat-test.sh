@@ -1334,7 +1334,7 @@ write_frpc_config_xtcp_provider() {
             printf 'serverAddr = "%s"\nserverPort = %s\n\n' "$server_host" "$server_port"
             printf 'auth.token = "%s"\n\n' "$token"
             printf 'transport.tls.enable = false\n'
-            printf 'transport.tcpMux = false\n\n'
+            printf 'transport.tcpMux = false\nnatHoleStunServer = "stun.l.google.com:19302"\n\n'
             printf 'log.to = "%s/go-frpc-provider-%s.log"\nlog.level = "debug"\n\n' "$TEST_DIR" "$name"
             printf '[[proxies]]\nname = "%s"\ntype = "xtcp"\n' "$name"
             printf 'secretKey = "%s"\n' "$sk"
@@ -1379,7 +1379,7 @@ write_frpc_config_xtcp_visitor() {
             printf 'serverAddr = "%s"\nserverPort = %s\n\n' "$server_host" "$server_port"
             printf 'auth.token = "%s"\n\n' "$token"
             printf 'transport.tls.enable = false\n'
-            printf 'transport.tcpMux = false\n\n'
+            printf 'transport.tcpMux = false\nnatHoleStunServer = "stun.l.google.com:19302"\n\n'
             printf 'log.to = "%s/go-frpc-visitor-%s.log"\nlog.level = "debug"\n\n' "$TEST_DIR" "$server_name"
             printf '[[visitors]]\nname = "%s-visitor"\ntype = "xtcp"\n' "$server_name"
             printf 'serverName = "%s"\n' "$server_name"
