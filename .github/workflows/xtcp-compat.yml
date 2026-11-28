@@ -85,6 +85,29 @@ jobs:
         if: steps.check.outputs.configured == 'true'
         run: bash scripts/download-go-frp.sh 0.72.0
 
+      - name: Select live RFC 5780 STUN server
+        if: steps.check.outputs.configured == 'true'
+        run: |
+          chosen=""
+          for pass in 1 2; do
+            for cand in stun.nextcloud.com:3478 stun.miwifi.com:3478 stun.easyvoip.com:3478; do
+              echo "Probing RFC 5780 STUN candidate $cand (pass $pass/2)..."
+              if out=$(timeout 6 /tmp/frp_0.72.0_linux_amd64/frpc nathole discover --nat-hole-stun-server "$cand" 2>&1); then
+                echo "$out"
+                chosen="$cand"
+                break 2
+              fi
+              echo "Candidate $cand failed: $out"
+            done
+            if [[ "$pass" -eq 1 ]]; then sleep 1; fi
+          done
+          if [[ -z "$chosen" ]]; then
+            echo "::warning::All RFC 5780 STUN candidates failed pre-flight probe; falling back to stun.nextcloud.com:3478"
+            chosen="stun.nextcloud.com:3478"
+          fi
+          echo "Selected XTCP_STUN_SERVER=$chosen"
+          echo "XTCP_STUN_SERVER=$chosen" >> "$GITHUB_ENV"
+
       - name: Run XTCP compat tests
         if: steps.check.outputs.configured == 'true'
         run: |
