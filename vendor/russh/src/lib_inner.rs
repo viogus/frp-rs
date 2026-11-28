@@ -44,6 +44,19 @@ mod helpers;
 
 pub(crate) use helpers::map_err;
 
+/// In-tree replacement for `russh-util` on native targets (`std::time::Instant` +
+/// direct `tokio::task`), dropping the `wasm32`-only `chrono` (`RUSTSEC-2026-0543`)
+/// and `wasm-bindgen` dependency chains.
+pub(crate) mod russh_util {
+    pub(crate) mod time {
+        pub(crate) use std::time::Instant;
+    }
+
+    pub(crate) mod runtime {
+        pub(crate) use tokio::task::{JoinError, JoinHandle, spawn};
+    }
+}
+
 macro_rules! push_packet {
     ( $buffer:expr, $x:expr ) => {{
         use byteorder::{BigEndian, ByteOrder};

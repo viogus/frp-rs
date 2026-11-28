@@ -14,6 +14,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use {std, tokio};
 
 use super::{Constraint, msg};
+use crate::russh_util;
 use crate::CryptoVec;
 use crate::helpers::{EncodedExt, sign_with_hash_alg};
 use crate::keys::Error;

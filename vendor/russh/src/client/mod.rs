@@ -46,7 +46,7 @@ use futures::Future;
 use futures::task::{Context, Poll};
 use kex::ClientKex;
 use log::{debug, error, trace, warn};
-use russh_util::time::Instant;
+use crate::russh_util::{self, time::Instant};
 use ssh_encoding::{Decode, Encode};
 use ssh_key::{Algorithm, Certificate, HashAlg, PrivateKey, PublicKey};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};

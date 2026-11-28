@@ -1,6 +1,6 @@
 # Vendored russh 0.65.4 (frp-rs)
 
-This directory vendors `russh` 0.65.4 (crates.io, warp-tech) with three
+This directory vendors `russh` 0.65.4 (crates.io, warp-tech) with four
 patches, wired in via `[patch.crates-io]` in the workspace root
 `Cargo.toml` (`russh = { path = "vendor/russh" }`).
 
@@ -13,11 +13,13 @@ The vendored tree is the tarball's `Cargo.toml`, `Cargo.toml.orig`,
 `README.md` and `src/`; the package's `benches/`, `examples/`, `tests/`,
 `Cargo.lock` and `.cargo_vcs_info.json` are not vendored, same as in the
 previous (`0.65.0`) copy. `diff -r` against the pristine tarball reports
-exactly six modified files — `Cargo.toml`, `src/cipher/mod.rs`,
+exactly fourteen modified files — `Cargo.toml`, `src/cipher/mod.rs`,
 `src/keys/format/mod.rs`, `src/keys/format/openssh.rs`,
-`src/keys/format/pkcs8.rs` and `src/keys/format/pkcs5.rs` — i.e. the three
-patches below and the one `#[allow(dead_code)]`; everything else is
-byte-identical to crates.io.
+`src/keys/format/pkcs8.rs`, `src/keys/format/pkcs5.rs`, `src/lib_inner.rs`,
+`src/session.rs`, `src/server/mod.rs`, `src/server/encrypted.rs`,
+`src/server/session.rs`, `src/keys/agent/server.rs`, `src/client/mod.rs` and
+`src/client/encrypted.rs` — i.e. the four patches below and the one
+`#[allow(dead_code)]`; everything else is byte-identical to crates.io.
 
 The re-vendor history moved `0.62.7 → 0.65.0 → 0.65.4`. All five `.rs` patch
 files re-applied to the `0.65.4` text with zero rejects (`--fuzz=0`), and
@@ -27,10 +29,10 @@ upstream `0.65.4` also dropped `generic-array` (`compat-0_14`), adopted `rsa ^0.
 fixes (`GHSA-7qgr-cjxw-6vjf`; sibling `GHSA-xm3f-jwj9-3x8m` applies only to the
 separate unvendored `russh-config` crate).
 Upstream's exit condition for these patches is still unmet at 0.65.4:
-`Cargo.toml` still hardcodes ssh-key's `encryption` + `ppk` features and
-pkcs8's `encryption` feature, and the crate still calls
-`PrivateKey::from_ppk`, `PrivateKey::decrypt` and
-`EncryptedPrivateKeyInfoRef::decrypt` unconditionally.
+`Cargo.toml` still hardcodes ssh-key's `encryption` + `ppk` features,
+pkcs8's `encryption` feature, and `russh-util` (`wasm32`/`chrono`), and the
+crate still calls `PrivateKey::from_ppk`, `PrivateKey::decrypt`,
+`EncryptedPrivateKeyInfoRef::decrypt`, and `russh_util` unconditionally.
 
 ## License
 
@@ -87,17 +89,19 @@ so no reachable behavior changes.
 
 This has been replayed through the `0.62.7 → 0.65.0 → 0.65.4` bumps: Patches 1, 2,
 and 3 applied cleanly onto the pristine `0.65.4` sources (`patch -p0 --fuzz=0`,
-zero rejects), and `diff -r` against pristine `0.65.4` shows only the six files
-listed at the end of this file. When bumping russh again: re-apply the source
-edits from Patches 1, 2, and 3 (the `format/mod.rs` PuTTY branch removal, the
-`format/openssh.rs` decrypt replacement, the `format/pkcs8.rs` encrypted-key
-rejection + `encode_pkcs8_encrypted` removal, the `format/mod.rs`
-`encode_pkcs8_pem_encrypted` removal, and the `format/pkcs5.rs` encrypted-key
-rejection) and the `Cargo.toml` trims (ssh-key features; pkcs8 features +
-`pkcs5`/`salsa20`/`scrypt`/`sha3`/`ghash`/`polyval`/`pbkdf2`/`md5` direct deps),
-or carry the patches upstream (preferred: feature knobs in russh so `ppk`,
-ssh-key `encryption`, and pkcs8/pkcs5 encrypted keys can be disabled from the
-crate root).
+zero rejects), and Patch 4 replaces `russh-util` with `crate::russh_util`, so
+`diff -r` against pristine `0.65.4` shows the fourteen files listed at the end of
+this file. When bumping russh again: re-apply the source edits from Patches 1–4
+(the `format/mod.rs` PuTTY branch removal, the `format/openssh.rs` decrypt
+replacement, the `format/pkcs8.rs` encrypted-key rejection +
+`encode_pkcs8_encrypted` removal, the `format/mod.rs`
+`encode_pkcs8_pem_encrypted` removal, the `format/pkcs5.rs` encrypted-key
+rejection, and the in-tree `russh_util` shim in `lib_inner.rs` + 7 submodule
+imports) and the `Cargo.toml` trims (ssh-key features; pkcs8 features +
+`pkcs5`/`salsa20`/`scrypt`/`sha3`/`ghash`/`polyval`/`pbkdf2`/`md5`/`russh-util`
+direct deps), or carry the patches upstream (preferred: feature knobs in russh so
+`ppk`, ssh-key `encryption`, pkcs8/pkcs5 encrypted keys, and `wasm32`/`russh-util`
+can be disabled from the crate root).
 
 ## Patch 2: drop pkcs8 `encryption` (encrypted-PKCS8 decryption chain)
 
@@ -176,6 +180,46 @@ now return `Error::KeyIsEncrypted` unconditionally (matching `openssh.rs` and
 `pkcs8.rs`). frp-rs only calls `load_secret_key(path, None)`, which already
 returned `Err(Error::KeyIsEncrypted)`, so no reachable behavior changes.
 
+## Patch 4: drop russh-util 0.52.0 (wasm32 chrono 0.4.45 / RUSTSEC-2026-0543)
+
+Upstream `russh-util` 0.52.0 exists solely to paper over `wasm32` (`chrono::Utc`
+and `wasm-bindgen-futures`). On non-`wasm32` targets, `russh_util::time::Instant`
+is a plain `std::time::Instant` re-export, and `russh_util::runtime::spawn` wraps
+`tokio::spawn` inside an extra `tokio::sync::oneshot` channel. Because Cargo's
+target-unaware `Cargo.lock` resolves `wasm32` target dependencies into the
+shared lockfile, `russh-util` dragged unmaintained `chrono` 0.4.45
+(`RUSTSEC-2026-0543`) and its platform timezone crates into `cargo audit` (the
+last remaining advisory warning across the workspace).
+
+### What changed
+
+- `Cargo.toml`: remove `[dependencies.russh-util]` (`0.52.0`) and add
+  `"macros"` to `[dependencies.tokio]` (`io-util`, `macros`, `sync`, `time`;
+  previously supplied transitively by `russh-util` for `tokio::select!`).
+- `src/lib_inner.rs`: define `pub(crate) mod russh_util` with `time::Instant`
+  (`std::time::Instant`) and `runtime::{JoinError, JoinHandle, spawn}`
+  (`tokio::task::{JoinError, JoinHandle, spawn}`), eliminating the per-spawn
+  `oneshot` wrapper. (`Error::Join` resolves directly at crate root.)
+- `src/session.rs`, `src/server/mod.rs`, `src/keys/agent/server.rs`,
+  `src/client/mod.rs`: import `crate::russh_util`; `src/server/encrypted.rs`,
+  `src/server/session.rs`, `src/client/encrypted.rs`: qualify the single
+  test-only `crate::russh_util::time::Instant::now()` call site directly so
+  non-test / no-`flate2` builds stay warning-free.
+
+### What this drops
+
+Five crates leave `Cargo.lock` (`443 → 438` packages, zero SemVer bumps):
+`russh-util` 0.52.0, `chrono` 0.4.45, `iana-time-zone` 0.1.65,
+`iana-time-zone-haiku` 0.1.2, and `android_system_properties` 0.1.6. `cargo audit
+-D warnings` passes cleanly with zero advisories and zero warnings.
+
+### Behavior change
+
+None on native targets (`frp-rs` has no `wasm32` target). `RunningSession` and
+`client::Handle` poll `tokio::task::JoinHandle` directly and map task cancellation/
+panic `JoinError` into `crate::Error::Join(JoinError)`, and session rekey timers
+continue using `std::time::Instant`.
+
 ## Minor deviations (not patches)
 
 - `cipher::MAXIMUM_DECOMPRESSED_PACKET_LEN` carries `#[allow(dead_code)]`
@@ -187,18 +231,26 @@ returned `Err(Error::KeyIsEncrypted)`, so no reachable behavior changes.
 
 ## Diff from crates.io russh 0.65.4
 
-0.65.4 (the normalized `Cargo.toml`) with the six-file delta below is
+0.65.4 (the normalized `Cargo.toml`) with the fourteen-file delta below is
 the whole difference: `Cargo.toml.orig`, `README.md` and every `src/`
 file not listed here are byte-identical to crates.io. The full delta is:
 
 | File | Change |
 |------|--------|
-| `Cargo.toml` | ssh-key features trimmed; pkcs8 features trimmed; `pkcs5`/`salsa20`/`scrypt`/`sha3`/`ghash`/`polyval`/`pbkdf2`/`md5` direct deps dropped |
+| `Cargo.toml` | ssh-key features trimmed; pkcs8 features trimmed; `pkcs5`/`salsa20`/`scrypt`/`sha3`/`ghash`/`polyval`/`pbkdf2`/`md5`/`russh-util` direct deps dropped; `"macros"` added to `dependencies.tokio` |
 | `src/cipher/mod.rs` | `#[allow(dead_code)]` on `MAXIMUM_DECOMPRESSED_PACKET_LEN` |
 | `src/keys/format/mod.rs` | PuTTY branch removed; `encode_pkcs8_pem_encrypted` removed |
 | `src/keys/format/openssh.rs` | decrypt branch replaced with `Err(Error::KeyIsEncrypted)` |
 | `src/keys/format/pkcs8.rs` | encrypted-key rejection; `encode_pkcs8_encrypted` removed |
 | `src/keys/format/pkcs5.rs` | encrypted-key rejection (`Err(Error::KeyIsEncrypted)`) |
+| `src/lib_inner.rs` | in-tree `pub(crate) mod russh_util` (`std::time::Instant` + `tokio::task`) |
+| `src/session.rs` | `use crate::russh_util` |
+| `src/server/mod.rs` | import `russh_util` types from `crate::russh_util` |
+| `src/server/encrypted.rs` | `crate::russh_util::time::Instant` in test fixture |
+| `src/server/session.rs` | `crate::russh_util::time::Instant` in test fixture |
+| `src/keys/agent/server.rs` | `use crate::russh_util` |
+| `src/client/mod.rs` | import `russh_util` types from `crate::russh_util` |
+| `src/client/encrypted.rs` | `crate::russh_util::time::Instant` in test fixture |
 
 The vendored tree also omits the package's `benches/`, `examples/`,
 `tests/`, `Cargo.lock` and `.cargo_vcs_info.json` (as the previous copies

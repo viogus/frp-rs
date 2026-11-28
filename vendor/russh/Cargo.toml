@@ -316,9 +316,6 @@ optional = true
 version = "0.62.0"
 features = ["ssh-encoding"]
 
-[dependencies.russh-util]
-version = "0.52.0"
-
 [dependencies.sec1]
 version = "0.8"
 features = ["der"]
@@ -361,6 +358,7 @@ version = "2.0.18"
 version = "1.17.0"
 features = [
     "io-util",
+    "macros",
     "sync",
     "time",
 ]
