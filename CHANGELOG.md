@@ -11,39 +11,20 @@ User-facing release notes for frp-rs.
 
 ## Unreleased
 
-### Fixes
+## v0.72.0 — re-release (2026-11-29)
 
-- **XTCP STUN RFC 5780 `OTHER-ADDRESS` / `CHANGED-ADDRESS` decoding and dual-probe
-  fallback (`frp-core/src/stun.rs`, `frp-client/src/nat_hole.rs`)**:
-  `parse_binding_response_full()` previously applied `XOR-MAPPED-ADDRESS` cookie
-  XORing to `OTHER-ADDRESS` (`0x802c`, RFC 5780 §7.4) and `CHANGED-ADDRESS`
-  (`0x0005`, RFC 3489 §11.2.3), producing an unreachable address and stalling the
-  second STUN request against RFC 5780 servers such as `stun.nextcloud.com:3478`
-  or `stun.miwifi.com:3478`. Both attributes now decode with plain
-  `MAPPED-ADDRESS` format (`OTHER-ADDRESS` taking precedence), STUN requests share
-  a deadline-bounded `tx_id`-matching loop matching Go frp's 3s timeout
-  (`STUN_RESPONSE_TIMEOUT`), and `stun_second_binding()` falls back once to the
-  primary STUN server if a distinct `OTHER-ADDRESS` is unreachable (#691).
-
-### Security & Dependencies
-
-- **Drop `russh-util` / `chrono` (`RUSTSEC-2026-0543`) (`vendor/russh`, `Cargo.lock`)**:
-  `vendor/russh` Patch 4 removes the unused `wasm32`-only `russh-util 0.52.0`
-  dependency chain (`Cargo.lock` `443 → 438` packages), retiring `chrono 0.4.45`
-  and `RUSTSEC-2026-0543` so builds remain advisory-clean with zero ignores (#692).
-
-## v0.72.0 — re-release (2026-11-28)
-
-Supersedes the 2026-11-07 `v0.72.0` build (`75656016`) and the intermediate
-2026-11-28 build (`42e9e12e`). Same version number (`0.72.0`), per the
+Supersedes the 2026-11-07 `v0.72.0` build (`75656016`) and the 2026-11-28
+builds (`42e9e12e`, `59e0eb86`). Same version number (`0.72.0`), per the
 Go-alignment rule — Go frp has not released a newer version. All 39 release
 archives and `checksums.txt` rebuild from the `v0.72.0` tag commit with
-`rustc 1.100.1` (`#577`–`#687`).
+`rustc 1.100.1` (`#577`–`#694`).
 
 ### Security & Dependencies
 
 - **Zero security-advisory or copyleft-license ignores remain in `cargo audit`
   and `cargo deny`.**
+  - Vendored `russh` Patch 4 removes the unused `wasm32`-only `russh-util 0.52.0`
+    → `chrono 0.4.45` dependency chain, retiring `RUSTSEC-2026-0543` (`#692`).
   - Opt-in CPU profiling (`--features profiling`, `SIGUSR2`) now renders
     flamegraph SVGs via an in-tree renderer instead of `pprof`'s `flamegraph`
     feature (`inferno` / `quick-xml 0.26`), pruning 10 crates and retiring
@@ -60,8 +41,8 @@ archives and `checksums.txt` rebuild from the `v0.72.0` tag commit with
     `ring` and pruned unused direct/feature dependencies (`md5 0.8`, `pbkdf2`,
     and `windows-sys 0.59` removed from the workspace lockfile alongside
     `uuid`, `async-trait`, `sha1`, and `tokio-util` feature edges, cutting the
-    workspace lockfile from `456` to `443` packages across `#679`, `#683`,
-    and `#686`).
+    workspace lockfile from `456` to `438` packages across `#679`, `#683`,
+    `#686`, and `#692`).
 - **Pinned Rust toolchain bumped from `1.98.1` to `1.100.1` (`#687`).** Binary
   footprints and idle RSS on macOS arm64 under `rustc 1.100.1` (`default / tiny / micro`):
   `5.3 / 3.4 / 2.1 MB` (`frps`) and `4.4 / 3.0 / 2.3 MB` (`frpc`), with idle RSS
@@ -69,6 +50,18 @@ archives and `checksums.txt` rebuild from the `v0.72.0` tag commit with
   v0.72.0's `27.8 MB` / `18.3 MB`.
 
 ### Fixes
+
+- **XTCP STUN RFC 5780 `OTHER-ADDRESS` / `CHANGED-ADDRESS` decoding and dual-probe
+  fallback (`frp-core/src/stun.rs`, `frp-client/src/nat_hole.rs`)**:
+  `parse_binding_response_full()` previously applied `XOR-MAPPED-ADDRESS` cookie
+  XORing to `OTHER-ADDRESS` (`0x802c`, RFC 5780 §7.4) and `CHANGED-ADDRESS`
+  (`0x0005`, RFC 3489 §11.2.3), producing an unreachable address and stalling the
+  second STUN request against RFC 5780 servers such as `stun.nextcloud.com:3478`
+  or `stun.miwifi.com:3478`. Both attributes now decode with plain
+  `MAPPED-ADDRESS` format (`OTHER-ADDRESS` taking precedence), STUN requests share
+  a deadline-bounded `tx_id`-matching loop matching Go frp's 3s timeout
+  (`STUN_RESPONSE_TIMEOUT`), and `stun_second_binding()` falls back once to the
+  primary STUN server if a distinct `OTHER-ADDRESS` is unreachable (`#691`).
 
 - **Off-loop server work-connection handoff, HTTP/2 backpressure, and UDP
   timer/socket lifecycle fixes (`#679`–`#682`).** Server `StartWorkConn`

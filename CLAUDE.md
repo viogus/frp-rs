@@ -147,7 +147,7 @@ a review must refuse to accept — is in
 
 ## Current Health
 
-**Last verified: 2026-11-29 at `60bc3c39`.** Round-by-round history is in
+**Last verified: 2026-11-29 at `3df031c9`.** Round-by-round history is in
 [`docs/history/development-log.md`](docs/history/development-log.md).
 
 Countable figures are **generated, not hand-maintained** — run
