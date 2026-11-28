@@ -63,7 +63,7 @@
 #      exactly one top-level `health:` key, so a second copy cannot be guarded
 #      only by luck of ordering;
 #   2. the extracted region still hashes to `guard_region_pin` (the job's text);
-#   3. the region declares 13 run blocks, names 11 distinct /tmp/frp tokens, and
+#   3. the region declares 14 run blocks, names 12 distinct /tmp/frp tokens, and
 #      each of those tokens occurs exactly once. That trio pins the current
 #      *spelling* — deliberately, so the paths in this job cannot be renamed
 #      silently — but it is not the property:
@@ -75,7 +75,7 @@
 #      outside the token list by design. The word "assigned" in check 3 means
 #      "the token text occurs once", not "one assignment site": that is what the
 #      variable-level checks below establish;
-#   4. the region is the only job referencing each of the 13 suites the job
+#   4. the region is the only job referencing each of the 14 suites the job
 #      drives — in code, comment lines stripped. A renamed copy of the block
 #      invoking the same suites reds here, and the failure names the copy's job
 #      key;
@@ -210,17 +210,13 @@
 # trace output is not scanned. Each would need a new shape here, not a wider
 # exemption list.
 #
-# Unwired and self-unhashed, on purpose. Adding this file as a CI step would
-# renumber every numeric `.github/workflows/ci.yml` citation that live files
-# carry — the reason `scripts/tests/inner-feature-port-probe.sh` records for
-# staying unwired. And nothing pins *this* file: the region pin pins the job, so
-# a commit that reverts a `log=` value and edits this guard to match is caught
-# by nothing automatic. What catches that is review of any PR touching the
-# health job, plus running this guard by hand and comparing the
-# `guard self-hash` line it prints (on the success path) with the sha256
-# recorded in the PR record and the round's development-log entry. The
-# self-hash is checked to be computable from a readable regular file, so a
-# failed self-hash is a red run, not a skipped line.
+# Wired at EOF of `.github/workflows/ci.yml` (inside the `security` job, after
+# all cited `.github/workflows/ci.yml` line numbers and outside the `health:`
+# region that `extract_region` hashes), so adding the CI step neither
+# renumbers live workflow citations nor triggers circular updates to
+# `guard_region_pin`. The CI step pins this file's sha256 and exact check count,
+# while the self-hash printed on the success path confirms this readable regular
+# file computed it cleanly (a failed self-hash is a red run, not a skipped line).
 #
 # Run it by hand after touching the health job:
 #
@@ -265,7 +261,7 @@ extract_region() {
 # count of a green run, so deleting any check below drops the count under it.
 # A floor of 0 (or an unset floor, or an all-zero spelling) would disable the
 # guard from inside, so each of those is itself a failure.
-MIN_CHECKS=109
+MIN_CHECKS=114
 checks=0
 fails=0
 
@@ -434,7 +430,7 @@ else
     bad "the workflow declares $health_keys top-level health job keys: only one is read, so a second copy could carry a reverted path unnoticed"
 fi
 
-guard_region_pin=054c05d97b1f2c3333a881e9e14eb9aff2fab9d17f6c1c29f5808f1236b2d13f
+guard_region_pin=6660e613b81911404eec6b042717ab92a7f9c0169e0cb5c4f38d8d1c4cfb9160
 region_pin=$(sha_of "$region")
 if [ "$region_pin" = "$guard_region_pin" ]; then
     ok "the health job's text still hashes to the pinned region ($guard_region_pin)"
@@ -449,8 +445,8 @@ else
     bad 'no absolute sha256 hasher could be proved against the abc vector'
 fi
 
-guard_steps=13
-# Both spellings GitHub accepts here: 12 steps use the block form `run: |` and
+guard_steps=14
+# Both spellings GitHub accepts here: 13 steps use the block form `run: |` and
 # step 1 is inline (`run: bash scripts/repo-health.sh`). A non-anchored match is
 # not a count of steps — `--dry-run:` and prose also contain the substring.
 step_count=$(printf '%s\n' "$region" | grep -cE '^[[:space:]]+run:')
@@ -470,7 +466,7 @@ while IFS= read -r token; do
     tokens+=("$token")
 done < <(printf '%s\n' "$live" | grep -oE '/tmp/frp[A-Za-z0-9_.$-]*' | sort -u)
 
-guard_path_count=11
+guard_path_count=12
 if [ "${#tokens[@]}" = "$guard_path_count" ]; then
     ok "the health job names exactly $guard_path_count distinct /tmp/frp paths"
 else
@@ -486,7 +482,7 @@ for token in ${tokens[@]+"${tokens[@]}"}; do
     fi
 done
 if [ "$once" = "1" ]; then
-    ok 'each of the 11 /tmp/frp path tokens occurs exactly once in the job (a per-token occurrence check; the variable-level checks below are the assignment-level invariant)'
+    ok "each of the $guard_path_count /tmp/frp path tokens occurs exactly once in the job (a per-token occurrence check; the variable-level checks below are the assignment-level invariant)"
 fi
 
 values=()
@@ -516,7 +512,7 @@ fi
 # of the block, say — could invoke the same suites (and carry one reverted path)
 # while every check above stayed green. Every non-comment reference to each suite
 # the job drives must therefore sit inside the region, and the region must
-# reference all 13. `scripts/repo-health.sh` is named in comments outside the
+# reference all 14. `scripts/repo-health.sh` is named in comments outside the
 # job; only comment-stripped references count.
 region_start=$(grep -nE '^  health:$' "$workflow" 2>/dev/null | head -n 1 | cut -d: -f1)
 region_start=${region_start:-0}
@@ -542,8 +538,9 @@ guard_suites=(
     scripts/tests/todo-cite-guard-fixtures.sh
     scripts/tests/ab-measurable-delta.sh
     scripts/tests/pathline-cite-fixtures.sh
+    scripts/tests/protocol-matrix-floors.sh
 )
-guard_suite_count=13
+guard_suite_count=14
 if [ "${#guard_suites[@]}" = "$guard_suite_count" ]; then
     ok "the guard names all $guard_suite_count suites the health job drives"
 else
@@ -1309,7 +1306,7 @@ if sc.stats["lexed"] != sc.stats["class"] + sc.stats["refused"]:
 PY
 }
 
-guard_log_vars=14
+guard_log_vars=15
 log_vars=()
 log_values=()
 block=0
@@ -1359,9 +1356,9 @@ fi
 # its literal; a helper function's `tee`, an `eval`/`sh -c` text, a process
 # substitution, an operator with no target word and an unterminated quote are
 # refused by the scanner itself, naming the block, the ci.yml line and the text.
-guard_target_words=14
-guard_target_exempt=65
-guard_target_reads=14
+guard_target_words=15
+guard_target_exempt=69
+guard_target_reads=15
 # A body line is not a ci.yml line: the block parser records the region line each
 # body line came from, and the region starts at `region_start`.
 yml_line_of() {
@@ -1536,7 +1533,7 @@ else
 fi
 
 # --- every log path's parent must be a real directory --------------------------
-# `log=/tmp/<per-run>.log/tmp/other.log` keeps a per-run component and 11 distinct
+# `log=/tmp/<per-run>.log/tmp/other.log` keeps a per-run component and 12 distinct
 # tokens, but the real path's parent is a file: the redirect cannot succeed, the
 # suite never runs, and the step's own `|| status=1` reds it. A path whose parent
 # does not exist cannot be a log this job writes successfully, and no step here

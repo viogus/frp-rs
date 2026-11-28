@@ -4849,3 +4849,132 @@ jobs:
       # `vendor/*/Cargo.toml` and fails the job on a match.
       - name: cargo audit vendored crates out of band (patched tree is invisible to advisory checks)
         run: bash scripts/vendored-advisory-check.sh
+      # Appended after all existing cited `ci.yml` lines (and outside the
+      # `health:` region hashed by `scripts/tests/health-step-log-privacy.sh`)
+      # so running these two guards in CI neither renumbers `ci.yml` citations
+      # nor shifts `guard_region_pin`.
+      - name: Remote frps helper cache & port-band reap fixtures
+        shell: bash
+        run: |
+          set -o pipefail
+          status=0
+          guard_file=scripts/tests/remote-frps-cache.sh
+          guard_pin=cb7de441bd1e252872c031dd8651405a161edd3727ddb285679ab00d23945163
+          helper_file=scripts/remote-frps.sh
+          helper_pin=b940fea3aaade76829772cf960c1955eef71acfd47eb5f1bbf9ab23a8316297e
+          guard_exact=16
+          log=/tmp/frp-remote-frps-cache.$$.log
+          trap 'rm -f "$log"' EXIT
+          hasher=''
+          abc=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+          for cand in /usr/bin/sha256sum /bin/sha256sum /sbin/sha256sum /usr/sbin/sha256sum /usr/local/bin/sha256sum; do
+            [ -x "$cand" ] || continue
+            probe=$(printf 'abc' | "$cand" 2>/dev/null)
+            [ "${probe%% *}" = "$abc" ] || continue
+            hasher=$cand
+            break
+          done
+          if [ -z "$hasher" ]; then
+            for cand in /usr/bin/shasum /bin/shasum /usr/local/bin/shasum; do
+              [ -x "$cand" ] || continue
+              probe=$(printf 'abc' | "$cand" -a 256 2>/dev/null)
+              [ "${probe%% *}" = "$abc" ] || continue
+              hasher="$cand -a 256"
+              break
+            done
+          fi
+          [ -n "$hasher" ] || { echo "::error::no verified sha256 tool found"; exit 1; }
+          # shellcheck disable=SC2086  # $hasher is "<abs path> [-a 256]"
+          for pair in "$guard_file:$guard_pin" "$helper_file:$helper_pin"; do
+            f=${pair%%:*}
+            want=${pair##*:}
+            out=$($hasher "$f" 2>/dev/null) || true
+            got=${out%% *}
+            if [ "$got" != "$want" ]; then
+              echo "::error::$f sha256 mismatch (${got:-<none>} != $want)"
+              status=1
+            fi
+          done
+          [ "$status" = "0" ] || exit 1
+          bash "$guard_file" > "$log" 2>&1 || status=1
+          guard_log=$(<"$log")
+          printf '%s\n' "$guard_log"
+          ok_cnt=0
+          fail_cnt=0
+          res_hit=0
+          while IFS= read -r line; do
+            case $line in
+              '  ok '*) ok_cnt=$((ok_cnt + 1)) ;;
+              'FAIL'*|'  FAIL'*) fail_cnt=$((fail_cnt + 1)) ;;
+              "RESULT: $guard_exact check(s) hold") res_hit=1 ;;
+            esac
+          done <<< "$guard_log"
+          [ "$ok_cnt" = "$guard_exact" ] || status=1
+          [ "$fail_cnt" = "0" ] || status=1
+          [ "$res_hit" = "1" ] || status=1
+          if [ "$status" != "0" ]; then
+            echo "::error::remote-frps-cache fixtures failed (ok=$ok_cnt/$guard_exact fail=$fail_cnt result=$res_hit)"
+            exit 1
+          fi
+      - name: Health job step-log privacy guard
+        shell: bash
+        run: |
+          set -o pipefail
+          status=0
+          guard_file=scripts/tests/health-step-log-privacy.sh
+          guard_pin=233d87a20a2f682dc20872059280198e1709163d45f1d372c4bca48fe7d2b701
+          guard_exact=114
+          log=/tmp/frp-health-step-log-privacy.$$.log
+          trap 'rm -f "$log"' EXIT
+          hasher=''
+          abc=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+          for cand in /usr/bin/sha256sum /bin/sha256sum /sbin/sha256sum /usr/sbin/sha256sum /usr/local/bin/sha256sum; do
+            [ -x "$cand" ] || continue
+            probe=$(printf 'abc' | "$cand" 2>/dev/null)
+            [ "${probe%% *}" = "$abc" ] || continue
+            hasher=$cand
+            break
+          done
+          if [ -z "$hasher" ]; then
+            for cand in /usr/bin/shasum /bin/shasum /usr/local/bin/shasum; do
+              [ -x "$cand" ] || continue
+              probe=$(printf 'abc' | "$cand" -a 256 2>/dev/null)
+              [ "${probe%% *}" = "$abc" ] || continue
+              hasher="$cand -a 256"
+              break
+            done
+          fi
+          [ -n "$hasher" ] || { echo "::error::no verified sha256 tool found"; exit 1; }
+          # shellcheck disable=SC2086  # $hasher is "<abs path> [-a 256]"
+          out=$($hasher "$guard_file" 2>/dev/null) || true
+          got=${out%% *}
+          if [ "$got" != "$guard_pin" ]; then
+            echo "::error::$guard_file sha256 mismatch (${got:-<none>} != $guard_pin)"
+            exit 1
+          fi
+          bash "$guard_file" > "$log" 2>&1 || status=1
+          guard_log=$(<"$log")
+          printf '%s\n' "$guard_log"
+          ok_cnt=0
+          fail_cnt=0
+          pin_hit=0
+          self_hit=0
+          res_hit=0
+          while IFS= read -r line; do
+            case $line in
+              '  ok '*) ok_cnt=$((ok_cnt + 1)) ;;
+              'FAIL'*|'  FAIL'*) fail_cnt=$((fail_cnt + 1)) ;;
+              'pinned regions verified 1/1: health-job-log-paths') pin_hit=1 ;;
+              "guard self-hash (sha256): $guard_pin") self_hit=1 ;;
+              "RESULT: $guard_exact fixture check(s) hold") res_hit=1 ;;
+            esac
+          done <<< "$guard_log"
+          [ "$ok_cnt" = "$guard_exact" ] || status=1
+          [ "$fail_cnt" = "0" ] || status=1
+          [ "$pin_hit" = "1" ] || status=1
+          [ "$self_hit" = "1" ] || status=1
+          [ "$res_hit" = "1" ] || status=1
+          if [ "$status" != "0" ]; then
+            echo "::error::health-step-log-privacy failed (ok=$ok_cnt/$guard_exact fail=$fail_cnt pin=$pin_hit self=$self_hit result=$res_hit)"
+            exit 1
+          fi
