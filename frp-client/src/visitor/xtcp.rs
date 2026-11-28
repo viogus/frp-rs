@@ -145,7 +145,6 @@ pub(super) async fn do_hole_punch(cfg: &XtcpPunchConfig) -> Result<TunnelSession
             let addr1 = result1.mapped_addr;
             debug!(visitor_name = %cfg.visitor_name, addr = %addr1, "Visitor '{}': STUN #1: {}", cfg.visitor_name, addr1);
             let mut addrs = vec![addr1];
-            let second_target = result1.other_addr.as_deref().unwrap_or(&cfg.stun_server);
             let stun_second = tokio::select! {
                 _ = cfg.cancel.cancelled() => {
                     return Err(format!(
@@ -153,11 +152,15 @@ pub(super) async fn do_hole_punch(cfg: &XtcpPunchConfig) -> Result<TunnelSession
                         cfg.visitor_name
                     ));
                 }
-                r = frp_core::stun::stun_binding_on_socket(&sock, second_target) => r,
+                r = crate::nat_hole::stun_second_binding(
+                    &sock,
+                    result1.other_addr.as_deref(),
+                    &cfg.stun_server,
+                ) => r,
             };
             match stun_second {
-                Ok(addr2) => {
-                    debug!(visitor_name = %cfg.visitor_name, addr = %addr2, "Visitor '{}': STUN #2 from '{}': {}", cfg.visitor_name, second_target, addr2);
+                Ok((addr2, source)) => {
+                    debug!(visitor_name = %cfg.visitor_name, addr = %addr2, "Visitor '{}': STUN #2 from '{}': {}", cfg.visitor_name, source, addr2);
                     addrs.push(addr2);
                 }
                 Err(e) => {

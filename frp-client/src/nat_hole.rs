@@ -36,6 +36,33 @@ fn provider_punch_timeout_ms(read_timeout_ms: i32) -> u64 {
     )
 }
 
+/// Probe the second STUN target for RFC 5780 dual-server NAT classification
+/// (`OTHER-ADDRESS` / `CHANGED-ADDRESS` from the first response, or
+/// `primary_stun`), falling back once to `primary_stun` if a distinct
+/// `other_addr` fails or times out.
+pub(crate) async fn stun_second_binding(
+    socket: &tokio::net::UdpSocket,
+    other_addr: Option<&str>,
+    primary_stun: &str,
+) -> Result<(String, String), String> {
+    let second_target = other_addr.unwrap_or(primary_stun);
+    match frp_core::stun::stun_binding_on_socket(socket, second_target).await {
+        Ok(addr) => Ok((addr, second_target.to_string())),
+        Err(first_err) if other_addr.is_some_and(|other| other != primary_stun) => {
+            warn!(
+                other_addr = %second_target,
+                primary_stun = %primary_stun,
+                error = %first_err,
+                "STUN #2 to '{}' failed ({}); falling back to primary '{}'",
+                second_target, first_err, primary_stun
+            );
+            let addr = frp_core::stun::stun_binding_on_socket(socket, primary_stun).await?;
+            Ok((addr, primary_stun.to_string()))
+        }
+        Err(err) => Err(err),
+    }
+}
+
 impl Service {
     /// Handle a NatHoleClient message from the server (XTCP provider side).
     ///
@@ -1064,6 +1091,62 @@ mod tests {
         assert_eq!(
             provider_punch_timeout_ms(i32::MAX),
             frp_core::xtcp_p2p::MAX_HOLE_PUNCH_TIMEOUT_MS
+        );
+    }
+
+    #[cfg(any(feature = "kcp", feature = "vnet"))]
+    #[tokio::test]
+    async fn stun_second_binding_falls_back_to_primary() {
+        let primary_srv = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = primary_srv.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let (n, peer) = primary_srv.recv_from(&mut buf).await.unwrap();
+            assert!(n >= 20);
+            let tx_id = &buf[8..20];
+            let cookie: u32 = 0x2112A442;
+            let xored_port: u16 = 43210 ^ ((cookie >> 16) as u16);
+            let xored_ip: u32 = u32::from_be_bytes([203, 0, 113, 9]) ^ cookie;
+            let mut attr = Vec::with_capacity(12);
+            attr.extend_from_slice(&0x0020u16.to_be_bytes());
+            attr.extend_from_slice(&8u16.to_be_bytes());
+            attr.extend_from_slice(&[0x00, 0x01]);
+            attr.extend_from_slice(&xored_port.to_be_bytes());
+            attr.extend_from_slice(&xored_ip.to_be_bytes());
+
+            let mut resp = Vec::with_capacity(20 + attr.len());
+            resp.extend_from_slice(&0x0101u16.to_be_bytes());
+            resp.extend_from_slice(&(attr.len() as u16).to_be_bytes());
+            resp.extend_from_slice(&cookie.to_be_bytes());
+            resp.extend_from_slice(tx_id);
+            resp.extend_from_slice(&attr);
+            primary_srv.send_to(&resp, peer).await.unwrap();
+        });
+
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let primary_str = primary_addr.to_string();
+        let res = stun_second_binding(&sock, Some("missing-port-stun-addr"), &primary_str)
+            .await
+            .unwrap();
+        assert_eq!(res.0, "203.0.113.9:43210");
+        assert_eq!(res.1, primary_str);
+        srv_task.await.unwrap();
+
+        // When other_addr == None or equals primary, no redundant retry occurs.
+        let err = stun_second_binding(&sock, None, "missing-port-stun-addr")
+            .await
+            .unwrap_err();
+        assert!(err.contains("STUN DNS"), "unexpected error: {err}");
+        let err_same = stun_second_binding(
+            &sock,
+            Some("missing-port-stun-addr"),
+            "missing-port-stun-addr",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_same.contains("STUN DNS"),
+            "unexpected error: {err_same}"
         );
     }
 }

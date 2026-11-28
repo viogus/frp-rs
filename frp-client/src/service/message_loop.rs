@@ -1285,14 +1285,17 @@ impl Service {
                     debug!(addr = %addr1, "XTCP STUN #1: {}", addr1);
                     mapped_addrs.push(addr1);
                     // Use OTHER-ADDRESS as second STUN target if available
-                    // (Go frp v0.70 discovery.go:137 dual-server probing).
-                    // This gives the server a second mapped address for NAT
-                    // classification (RFC 5780, detects endpoint-independent
-                    // vs address-dependent mapping).
-                    let second_target = result1.other_addr.as_deref().unwrap_or(&stun_server);
-                    match frp_core::stun::stun_binding_on_socket(&sock, second_target).await {
-                        Ok(addr2) => {
-                            debug!(addr = %addr2, "XTCP STUN #2 from '{}': {}", second_target, addr2);
+                    // (Go frp v0.70 discovery.go:137 dual-server probing),
+                    // falling back to primary STUN if OTHER-ADDRESS fails.
+                    match crate::nat_hole::stun_second_binding(
+                        &sock,
+                        result1.other_addr.as_deref(),
+                        &stun_server,
+                    )
+                    .await
+                    {
+                        Ok((addr2, source)) => {
+                            debug!(addr = %addr2, "XTCP STUN #2 from '{}': {}", source, addr2);
                             // Go frps NAT classifier needs ≥2 addresses.
                             // Always push — Go frp doesn't dedup.
                             mapped_addrs.push(addr2);
