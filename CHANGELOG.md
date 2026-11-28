@@ -11,7 +11,74 @@ User-facing release notes for frp-rs.
 
 ## Unreleased
 
+## v0.72.0 — re-release (2026-11-28)
+
+Supersedes the 2026-11-07 `v0.72.0` build (`75656016`) and the intermediate
+2026-11-28 build (`42e9e12e`). Same version number (`0.72.0`), per the
+Go-alignment rule — Go frp has not released a newer version. All 39 release
+archives and `checksums.txt` rebuild from the `v0.72.0` tag commit with
+`rustc 1.100.1` (`#577`–`#687`).
+
+### Security & Dependencies
+
+- **Zero security-advisory or copyleft-license ignores remain in `cargo audit`
+  and `cargo deny`.**
+  - Opt-in CPU profiling (`--features profiling`, `SIGUSR2`) now renders
+    flamegraph SVGs via an in-tree renderer instead of `pprof`'s `flamegraph`
+    feature (`inferno` / `quick-xml 0.26`), pruning 10 crates and retiring
+    `RUSTSEC-2026-0194`, `RUSTSEC-2026-0195`, and the `CDDL-1.0` license
+    exception (`#686`).
+  - Bumped vendored `russh` for the SSH gateway (`ssh -R`) from `0.65.0` to
+    `0.65.4` (`rsa 0.10.0`), retiring `RUSTSEC-2023-0071`, carrying forward
+    frp-rs's unencrypted-key trim patches (`#303` / `#679`), and refreshing
+    dependencies (`66` compatible SemVer updates alongside `russh`, `rsa`,
+    `ssh-key`, and `pkcs1`, plus `utf_types` added and `generic-array 1.4.5`
+    dropped; `#685`). Also bumped transitive test dependency `url` to `2.5.9`
+    for `RUSTSEC-2026-0592` (`#667`).
+  - Replaced V1 PBKDF2-HMAC-SHA1 and WebSocket RFC 6455 SHA-1 calls with
+    `ring` and pruned unused direct/feature dependencies (`md5 0.8`, `pbkdf2`,
+    and `windows-sys 0.59` removed from the workspace lockfile alongside
+    `uuid`, `async-trait`, `sha1`, and `tokio-util` feature edges, cutting the
+    workspace lockfile from `456` to `443` packages across `#679`, `#683`,
+    and `#686`).
+- **Pinned Rust toolchain bumped from `1.98.1` to `1.100.1` (`#687`).** Binary
+  footprints and idle RSS on macOS arm64 under `rustc 1.100.1` (`default / tiny / micro`):
+  `5.3 / 3.4 / 2.1 MB` (`frps`) and `4.4 / 3.0 / 2.3 MB` (`frpc`), with idle RSS
+  `10.2 / 9.1 / 3.8 MB` (`frps`) and `9.6 MB` (`frpc` `default`) vs Go frp
+  v0.72.0's `27.8 MB` / `18.3 MB`.
+
 ### Fixes
+
+- **Off-loop server work-connection handoff, HTTP/2 backpressure, and UDP
+  timer/socket lifecycle fixes (`#679`–`#682`).** Server `StartWorkConn`
+  delivery (plus TLS/cipher flushes) now runs in timeout-bounded spawned tasks
+  off the main control loop — re-queueing untouched user requests on write or
+  flush failure/timeout — while inbound yamux handshakes are
+  concurrency-bounded (`64` concurrent slots, answering overflow floods with
+  explicit rejection frames), preventing congested work connections from
+  head-of-line blocking control traffic, KCP keepalives, or sibling proxies.
+  Dashboard TLS accept errors are log-rate-limited (`10 s`), client
+  `static_file` disk I/O runs off async workers, and XTCP session setup gets
+  an independent bounded write window (`≤ 500 ms`). Both HTTP/2 surfaces
+  (`vhost_h2c` and client `https2http`/`https2https`) now enforce peer
+  flow-control backpressure (cutting stalled-stream peak RSS by `97.0%–97.6%`
+  in A/B runs, and `93%` lower `frps` RSS growth vs Go `+1.6 MB` vs `+24.2 MB`
+  on 64 MiB stalled streams) plus backend connect/handshake deadlines (`10 s` /
+  `60 s`) and trailing chunk-CRLF validation. Client UDP work connections replace
+  per-packet `5 s` sleep timers with persistent intervals so sustained traffic no
+  longer churns the timer wheel or accumulates ephemeral sockets; mixed-encoding
+  SUDP bridges no longer double-count active connections in `/metrics` and the
+  dashboard; TCP group health checks skip write locking when healthy while
+  synchronizing tracking updates under the health lock; and Linux `splice(2)`
+  cuts pipe resize setup from four `fcntl` calls to one.
+
+- **A stalled `websocket` + TLS tunnel now flushes its last TLS record.** The WebSocket framing layer answered `poll_flush` with `Ready(Ok(()))` whenever no frame bytes were left over, without ever asking the inner stream to flush. Over a raw TCP stream that is harmless; over TLS it deadlocks the tunnel — `tokio-rustls` keeps the ciphertext it could not hand to the socket, the writable wake re-polls the writer, the WebSocket layer reports "already flushed", and both ends wait with nothing in flight and both processes at zero CPU until the next unrelated write — vendored yamux's 10 s RTT ping is the only timer with that cadence (`vendor/yamux/src/connection/rtt.rs:24`), which is why the stalls lasted ~7.5-10 s. On a 4-vCPU Linux VM the affected shape stalled in **6 of 58** benchmark reps before the change and **0 of 44** after it, with the same 1024 MiB rep taking 10.9-12.3 s instead of 2.3 s when it did stall. Two regression tests pin the contract (with and without a partially written frame left to drain). Details: [`docs/archive/notes/2026-11-16-websocket-tls-stall.md`](docs/archive/notes/2026-11-16-websocket-tls-stall.md).
+
+- **UDP proxies stop paying a 1 ms timer on every returned datagram.** The client's reply path reused a buffer only when it was already at least as large as `transport.udpPacketSize` (1500 by default), but the buffer it allocated itself had exactly the datagram's length — so a 512-byte datagram's buffer was rejected by the check that produced it, and every reply re-entered a bounded 1 ms wait before being allocated again. Undersized buffers are now grown and reused. Measured with 512-byte datagrams, four flows, against a Go frps: 773 to 7,916 datagrams/s (10.2x, the note's before/after row); the `udpPacketSize = 512` config workaround that used to hide this now changes nothing. Details: [`docs/archive/notes/2026-11-08-udp-spare-reuse.md`](docs/archive/notes/2026-11-08-udp-spare-reuse.md).
+
+- **A replaced control connection's multiplexed session is closed by the new login, as in Go frp v0.72.0.** When a client reconnects with the same `run_id`, the superseding login now closes the old session's yamux connection directly, releasing its streams and work connections immediately instead of waiting for the old handler to finish (or for the keepalive reaper). Dropping the accept handle keeps its existing meaning — "stop accepting", which the STCP visitor path relies on — so this is a separate explicit close, pinned by a test that closes through the handle while the receiver is still held.
+
+- **A Go frp v0.72.0 `[metricsServer.tls]` block carrying `trustedCaFile` or `serverName` now loads.** Both keys are accepted and inert, which is exactly Go's behaviour: `newServer` builds the metrics listener's TLS from the cert/key pair only, so `trustedCaFile` does not enable client-certificate verification on that listener and `serverName` is never used. Previously strict mode refused the config as an unknown field and a non-strict load dropped the keys silently.
 
 - **Four configuration spellings that strict mode accepted and then ignored now
   do what they say.** A root `tcpMux` / `tcpMuxKeepaliveInterval` /
@@ -54,6 +121,20 @@ User-facing release notes for frp-rs.
 
 ### Notes
 
+- **Offline client records expire after 24 hours and are capped at 4,096
+  entries (`#683`).** Stale offline client entries shown in `/api/clients` and
+  the dashboard are bounded by age and total count (evicting the oldest offline
+  records first) instead of growing without limit.
+- **`http2connect` plugin connection deadlines (`#677`).** Enforces explicit
+  bounds on `http2connect` sessions (`60 s` H2 handshake, `10 s` connect, `30 s`
+  write, `30 s` idle / `1 h` half-closed tail).
+- **A yamux session whose transport stops accepting bytes is torn down instead
+  of parking (`#582`, `#583`).** Matches Go frp v0.72.0's transport write
+  deadline: both the control/data yamux session and the XTCP P2P/tunnel yamux
+  connections now close within `TcpMuxConfig::write_deadline` (`10 s` default,
+  `0` disables) once a frame write makes no progress (measured per-frame drain
+  on buffering transports like WebSocket).
+
 - **KCP's retransmission bound is configurable (`[transport.kcp] deadLink`).**
   A KCP session used to die after 20 retransmissions of one segment — kcp-go's
   constant, unreachable from config even though the state machine had a setter
@@ -76,9 +157,44 @@ User-facing release notes for frp-rs.
 
 - **The zero-copy `splice(2)` relay now works on the server side of plain `tcp` proxies.** The server sniffs each V1 work connection for the V2 magic before handing it to the proxy bridge, so the bridge always received a byte-replay wrapper (`PreRead`/`BufferedRead`) whose default `try_tcp()` returned `None` — and `relay_plain_fast_inner` needs *both* sides to be raw TCP before it splices. Every byte of such a tunnel was copied twice in userspace on the server side. Drained wrappers now delegate the fast path (an undrained one still refuses). With `tcp_mux = false` and `transport.tls.enable = false`, a 2048 MiB stream on a 4-vCPU Linux VM goes 1320 → 2248-2570 MiB/s (the raw loopback ceiling is 2489), and eight independent sessions go 1227 → 2266 MiB/s at one worker (2867 at four); server CPU drops from 0.99 to 0.81 cores on one flow. V2 work connections were never affected (they arrive unwrapped), and the defaults (`tcpMux` and TLS on) are unchanged: a yamux stream and a TLS record layer cannot be spliced. Measurements and the remaining default-path costs (yamux ~600 MiB/s, TLS ~2x CPU per byte) are in [`docs/archive/notes/2026-11-13-splice-wrapper-peel.md`](docs/archive/notes/2026-11-13-splice-wrapper-peel.md).
 
-- **Bridge buffer now defaults to 64 KiB — +13.5% on `tcpMux` + TLS.** The buffer is also the tcpMux frame payload, so a bridge chunk travels as one yamux frame instead of two: on a 4-vCPU Linux VM, five interleaved pairs of the same binary with only `FRP_BRIDGE_BUF_KB` changing measured 526 → 597 MiB/s (**+13.5%**, every pair positive), +12.8% at one stream, +13.9% on WebSocket without mux, and no change on the plain rows. `FRP_BRIDGE_BUF_KB` still overrides it (4–1024). The same size ships on macOS: its WebSocket streaming rows gain more than the Linux ones (mean-to-mean +55% at one flow, +33% at four flows), and the ping-pong row that once argued for 32 KiB there measures frame latency, not throughput. Three structural alternatives — one `writev` per yamux frame, a one-copy vectored write into the frame body, and inline writes from the bridge task — were built and measured at zero gain; see [`docs/archive/notes/2026-11-10-mux-frame-cost.md`](docs/archive/notes/2026-11-10-mux-frame-cost.md) and [`docs/archive/notes/2026-11-10-bridge-buffer-64k-default.md`](docs/archive/notes/2026-11-10-bridge-buffer-64k-default.md).
+- **Bridge buffer now defaults to 64 KiB — +13.5% on `tcpMux` + TLS** (the
+  split stays capped at 64 KiB so a yamux frame stays inside the WebSocket
+  transport's 65,664-byte read limit, and the UDP binary codec's zero-copy
+  threshold is independent of buffer size). `FRP_BRIDGE_BUF_KB` still overrides
+  it (4–1024); see
+  [`docs/archive/notes/2026-11-10-bridge-buffer-64k-default.md`](docs/archive/notes/2026-11-10-bridge-buffer-64k-default.md)
+  and
+  [`docs/archive/notes/2026-11-10-mux-frame-cost.md`](docs/archive/notes/2026-11-10-mux-frame-cost.md)
+  *(historical pre-`#670`/`#676` inline-`writev` baseline superseded by
+  [`docs/archive/notes/2026-11-22-mux-write-path-vectored.md`](docs/archive/notes/2026-11-22-mux-write-path-vectored.md))*.
 
 ### Performance
+
+- **End-to-end transport, VHost, UDP, and `/metrics` data-plane pass — faster
+  than Go frp v0.72.0 on every transport row (`#670`, `#675`, `#676`,
+  `#679`–`#684`).** Combined Linux KCP `UDP_SEGMENT` GSO + `UDP_GRO` receive
+  coalescing, ARM64 NEON GF(2^8) parity, zero-alloc FEC/recv shard pools,
+  QUIC non-shrinking `7 MiB → 1 MiB` UDP buffers & `12 MiB` window, TLS 1.3
+  AES-128-GCM preference, zero-copy WebSocket/WSS vectored framing, vectored
+  `tcpMux` frame writes (`#670`, `+8.9%` at 8 streams) + vendored `yamux`
+  16-frame burst flushing & `alloc_zeroed` slab fills, V2 8-byte in-place UDP
+  framing, lock-free split TCP relays, two-pass HTTP/1.1 VHost header
+  rewriting, zero-copy HTTP/2 streaming, and lower-contention `/metrics`
+  scraping: in 3-round interleaved head-to-head runs on a 4-vCPU Linux VM
+  (`README.md`), `frp-rs` leads Go frp v0.72.0 on all 10 transport rows (`+67%`
+  default `tcpMux`+TLS at `38%` less CPU/MiB, `+93%–104%` WS/WSS, `+39%` QUIC,
+  `+97%–183%` KCP with `68×` lower p50 RTT, `+59%` plain TCP `splice`), plus
+  `+66%` HTTP/1.1 VHost RPS, `+28%` `vhost_h2c` throughput, `+53%` UDP packet
+  rate (`−51%` CPU/pkt), and `3.3×` lower `frps` RSS on 200-proxy `/metrics`.
+- **`socks5` and `http2connect` client plugin fast paths (`#677`, `#678`).**
+  `socks5` adds Linux `splice(2)` / lock-free split TCP `CONNECT`
+  (`4,304.6 MiB/s` at 4 streams, `+19.3%`, `3.04×` CPU efficiency), a
+  single-timeout buffered handshake, and zero-copy headroom `UDP ASSOCIATE` with
+  cached DNS lookups (`62.0 MiB/s` `Domain` `+14.4%`, `52.7 kpps` `IPv4`
+  `+9.7%`); `http2connect` raises HTTP/2 stream/connection windows (`2 MiB / 8 MiB`),
+  streams without blocking, and batches `CONNECT-UDP` capsules
+  (`1,376.7 MiB/s` 1-stream TCP UL `+195%`, `1,183.7 MiB/s` 4-stream DL `+67%`,
+  `75.0 MiB/s` over 20 ms RTT `28.6×`, `71.7 kpps` 1,400 B UDP `+70%`).
 
 - KCP sends can be kept on the driver thread: `[transport.kcp] senderThread = false`
   selects the inline path (the pool's +15% costs 0.0089 → 0.0123 server cores
@@ -134,20 +250,14 @@ User-facing release notes for frp-rs.
   the multi-connection cost behind it. Measurements:
   [`docs/archive/notes/2026-11-16-worker-thread-default.md`](docs/archive/notes/2026-11-16-worker-thread-default.md).
 
-- **Against Go frp v0.72.0, measured interleaved: no row is behind once both
-  sides get equal parallelism.** At the previously shipped defaults (`frpc` ran
-  one worker, the Go release runs one per CPU) 20 of 24 rows are faster, 2 are
-  indistinguishable, and 2 are behind — both TLS without `tcpMux` at four flows
-  (0.81x on `tcp`, 0.95x on `websocket`). Giving `frpc` four workers, i.e. one per
-  CPU like Go, moves those two rows to **1.19x and 1.47x** and leaves no losing
-  row at all: the deficit was the shipped one-worker client default, not the TLS
-  path. The default path (`tcpMux` + TLS) leads 1.56x at one flow and 1.45x at
-  four; plain `tcp` leads 2.06x. The same run re-measured five earlier rows that
-  had been read from arm-ordered matrices; only the `tcp`/TLS-off/`tcpMux`
-  four-flow row was drift, one had been a mis-paired row, one moved from parity
-  to a small loss, and one win only shrank. The harness now alternates the arms
-  inside every block, prints the client worker count, and only calls a row a win
-  or a loss when every block ratio lands on the same side of 1.0; see
+- **Against Go frp v0.72.0 — intermediate equal-worker milestone (2026-11-16,
+  superseded by post-Batch-5 standing above).** At the earlier one-worker `frpc`
+  default, 20 of 24 rows led, 2 were indistinguishable, and 2 lagged (TLS without
+  `tcpMux` at four flows: 0.81x on `tcp`, 0.95x on `websocket`); giving `frpc`
+  four workers moved those rows to **1.19x and 1.47x**, eliminating every deficit
+  before `#675`–`#683` moved all rows further ahead. The comparison harness alternates
+  arms inside every block, prints client worker count, and requires every block ratio
+  to land on the same side of 1.0; see
   [`docs/archive/notes/2026-11-16-rust-vs-go-throughput.md`](docs/archive/notes/2026-11-16-rust-vs-go-throughput.md).
 
 - **Raw KCP streams: +37% and past Go, by handing the bridge every queued
@@ -157,164 +267,56 @@ User-facing release notes for frp-rs.
   more often than the wrapped ones. It now drains everything the session has
   queued into the caller's buffer: nine interleaved pairs on a 4-vCPU VM
   (768 MiB, one flow, `tcpMux = false`, TLS off) measured **63.0 → 86.4 MiB/s
-  (+37%, means)**, which moves that row from 0.83x against Go frp v0.72.0
-  (75.9 MiB/s mean) to **1.14x**. Four flows, the TLS-on row and both `tcpMux`
-  rows measure unchanged within their own run-to-run spread (up to ±12%). The
-  earlier attempt at this (#622) was withdrawn for measuring nothing because it
-  ran at `tcpMux = false` with TLS left on, where the rustls deframer had
-  already coalesced the reads; see
+  (+37%, means)**, which moved that row from 0.83x against Go frp v0.72.0
+  (75.9 MiB/s mean) to **1.14x** (a follow-up ABBA re-check in `#673` bounded the
+  residual bare-KCP TLS-off gap at 2–12% before `#675` pushed KCP ahead across
+  all shapes). The earlier attempt at this (#622) was withdrawn because it
+  tested with TLS enabled, where the rustls deframer already coalesced reads; see
   [`docs/archive/notes/2026-11-15-kcp-read-coalescing.md`](docs/archive/notes/2026-11-15-kcp-read-coalescing.md).
 
 - **KCP single-stream throughput: +60% when one session is carrying the
   traffic.** A KCP flow paces itself at `window × segment / tick` — with the
-  fixed 1024-segment window and a 20 ms tick that is ~68 MiB/s, which is why a
-  lone `tcpMux = false` stream sat far behind Go frp's ~107 on the same
-  TLS-enabled shape, while the same engine moved 120 MiB/s through `tcpMux`.
-  The driver now advertises the wider
-  2048-segment window when exactly one of its sessions is moving payload, and
-  keeps the old 1024 for every other case (**68 → 108-114 MiB/s, +60%**, at
-  unchanged server CPU, which brings that row to **parity** with Go frp v0.72.0 —
-  111.5 against 106.7 MiB/s, same host, same shape, TLS enabled on both ends);
-  with `transport.tls.enable = false` that row stays behind at 63.8 against
-  76.2 MiB/s (0.84x), because turning TLS off costs frp-rs ~40% on a raw KCP
-  stream — the opposite of the usual relation, and unverified beyond the read
-  granularity the note records. **Superseded by the read-coalescing entry
-  above: 86.4 against 75.9 MiB/s, 1.14x.** Two flows, four flows and
-  the `tcpMux` rows are within run-to-run
-  spread. "Moving payload" means
-  at least one MTU inside a 250 ms window, so keepalives cannot claim the wide
-  window and idle clients cannot take it from a busy one. Widening
-  unconditionally is *not* a free win — four flows lose ~25% of their throughput
-  and burn ~40% more CPU — which is what the load test avoids. The per-session
-  write-ahead bound grew with the ceiling (2048 → 4096 segments) so a session
-  at full window keeps a window of queued writes. The gain needs
-  frp-rs on **both** ends: Go frp pins 1024 on both directions of a KCP
-  connection, so a mixed pair is unchanged. The KCP window is now an upper bound
-  on the autotune above the 1024-segment floor. Knob sweep, the two
-  implementation pitfalls and the limits are in
+  fixed 1024-segment window and a 20 ms tick that was ~68 MiB/s, which is why a
+  lone `tcpMux = false` stream sat behind Go frp's ~107 on the same
+  TLS-enabled shape while `tcpMux` moved 120 MiB/s. The driver now advertises the
+  wider 2048-segment window when one session is moving payload, and keeps 1024
+  otherwise (**68 → 108-114 MiB/s, +60%** at unchanged server CPU, bringing the
+  TLS-on row to parity with Go v0.72.0: 111.5 vs 106.7 MiB/s). With
+  `transport.tls.enable = false`, the later read-coalescing fix above brought
+  naked single-stream KCP past parity (**86.4 vs 75.9 MiB/s, 1.14x**; the earlier
+  pre-coalescing `0.84x` measurement is archived in the note). Two flows, four
+  flows, and `tcpMux` stay guarded against 1024 so multi-flow runs do not regress.
+  "Moving payload" means at least one MTU inside a 250 ms window, so keepalives
+  cannot hold the wide window. The per-session write-ahead bound grew with the
+  ceiling (2048 → 4096 segments). Knob sweep and limits are in
   [`docs/archive/notes/2026-11-15-kcp-window-autotune.md`](docs/archive/notes/2026-11-15-kcp-window-autotune.md).
 
 - **KCP: the socket driver runs on its own thread, so KCP stops losing throughput
-  as the process gains workers.** The task that owns the UDP socket was scheduled
-  on the shared worker pool; on a multi-worker runtime it migrated between
-  threads and re-warmed its session table, send queues and window on every hop,
-  which cost 20% of one session's throughput while burning ~60% more CPU (the
-  penalty appeared at the *second* worker and did not grow after that). Each KCP
-  socket now gets a private single-threaded runtime, with the socket bound
-  inside it (a socket registered in another reactor only pays an extra wakeup).
-  One 1024 MiB session through `tcpMux`: **93.8 → 121.4 MiB/s (+29%) with
-  `frps` at its default four workers** and one on the client — the client
-  configuration at the time — and server CPU 1.41 → 0.91 cores; four workers on both ends
-  goes 77.5 → 114.9 MiB/s (+48%). A single-worker runtime is left alone
-  (measured 125.1/121.9 MiB/s, unchanged), and Go frp on the same host moves
-  108-113 MiB/s. The thread is only created when the runtime has more than one
-  worker, so a client pinned to one worker never creates one and pays nothing —
-  a default client now has more than one and does get one;
-  `FRP_KCP_DRIVER_RUNTIME=0` restores the shared-pool behaviour on the server.
+  as the process gains workers.** The task that owns the UDP socket used to migrate
+  across the shared worker pool, re-warming its session table and queues per hop
+  (costing ~20% throughput and ~60% CPU). Each KCP socket now gets a private
+  single-threaded runtime with the socket bound inside it: **93.8 → 121.4 MiB/s
+  (+29%)** at `frps` 4 workers / `frpc` 1, and **77.5 → 114.9 MiB/s (+48%)** at
+  4 workers on both ends (`FRP_KCP_DRIVER_RUNTIME=0` restores shared-pool
+  scheduling).
 
-- **KCP: 1400-byte MTU, above kcp-go's layout.** Production KCP config used
-  `mtu: 1350` (the value Go frp pins) while kcp-go's library default is 1400,
-  so every KCP datagram carried 1326 bytes of payload instead of 1376. A
-  one-flow bulk stream measures **+3.8% throughput and −4.0% CPU per MiB** (six interleaved
-  pairs, both orders; `docs/archive/notes/2026-11-11-kcp-mtu-1400.md`). The
-  wire is compatible: peers read into a 1500-byte slot and every peer built
-  since 2026-08-13 does, and kcp-go reads into a 1500-byte slot, so the larger datagram is accepted. **Upgrade both ends
-  together**: an frp-rs peer older than 2026-08-13 sizes its receive buffer
-  from its own MTU, so it truncates these datagrams (`InvalidSegmentDataSize`,
-  then a retransmit loop) instead of degrading gracefully.
+- **KCP: 1400-byte MTU, above kcp-go's layout.** Production KCP moved from
+  `mtu: 1350` (1,326 B payload) to `1400` (1,376 B payload): **+3.8% throughput
+  and −4.0% CPU per MiB** ([`docs/archive/notes/2026-11-11-kcp-mtu-1400.md`](docs/archive/notes/2026-11-11-kcp-mtu-1400.md));
+  interoperates with `kcp-go` and frp-rs builds since 2026-08-13.
 
-- **Runtime worker count dominates a single fat tunnel.** A 2048 MiB KCP stream
-  through `tcpMux` runs at **111.8 MiB/s with one worker on both ends instead of
-  64.6** (Go frp on the same host: 99-102), with the CPU ticks roughly halved;
-  one end alone recovers about half the gain — which is why the client
-  default was one worker until the driver thread and the window autotune removed
-  that penalty (see the one-per-CPU entry above: single-stream KCP is now flat
-  across worker counts). `TOKIO_WORKER_THREADS` still works when no config names a
-  count, and `transport.workerThreads` takes precedence over it. See
-  [`docs/archive/notes/2026-11-12-worker-thread-count.md`](docs/archive/notes/2026-11-12-worker-thread-count.md).
-
-### Fixes
-- **A stalled `websocket` + TLS tunnel now flushes its last TLS record.** The WebSocket framing layer answered `poll_flush` with `Ready(Ok(()))` whenever no frame bytes were left over, without ever asking the inner stream to flush. Over a raw TCP stream that is harmless; over TLS it deadlocks the tunnel — `tokio-rustls` keeps the ciphertext it could not hand to the socket, the writable wake re-polls the writer, the WebSocket layer reports "already flushed", and both ends wait with nothing in flight and both processes at zero CPU until the next unrelated write — vendored yamux's 10 s RTT ping is the only timer with that cadence (`vendor/yamux/src/connection/rtt.rs:24`), which is why the stalls lasted ~7.5-10 s. On a 4-vCPU Linux VM the affected shape stalled in **6 of 58** benchmark reps before the change and **0 of 44** after it, with the same 1024 MiB rep taking 10.9-12.3 s instead of 2.3 s when it did stall. Two regression tests pin the contract (with and without a partially written frame left to drain). Details: [`docs/archive/notes/2026-11-16-websocket-tls-stall.md`](docs/archive/notes/2026-11-16-websocket-tls-stall.md).
-
-- **KCP: fill a segment before sending it** — the bridge writes whatever one
-  socket read returned (16,406 bytes in the measured runs), which is 12 full
-  1,326-byte segments plus a 494-byte tail, and the tail was sent as its own
-  short segment. Every write now fills segments and the remainder waits for the
-  next write (or the 10 ms tick, or an explicit flush), so a write no longer
-  ends in a short segment: +3.8% on a one-flow bulk stream (60.3 → 62.6 MiB/s,
-  three interleaved pairs on a 4-vCPU Linux VM) and 5.1% fewer datagrams. A
-  write smaller than one segment is still sent immediately when no segment is
-  pending; one that follows a partial write waits at most one 10 ms tick. Batching the
-  ack list to the tick was measured and rejected (+48k datagrams saved but 28%
-  of throughput lost); see
-  [`docs/archive/notes/2026-11-11-kcp-segment-carry.md`](docs/archive/notes/2026-11-11-kcp-segment-carry.md).
-
-- **TLS: read a whole record per syscall instead of 4 KiB** — the vendored
-  rustls deframer read in 4 KiB steps and freed the grown buffer whenever it
-  emptied, so a 16 KiB record was four reads and its pages were faulted again
-  for the next one: `Vec::resize` was 16.9% of frpc's samples in a bulk
-  transfer. Reading a whole record per syscall is worth +4.2% throughput and
-  −4.8% CPU on a one-flow TLS stream (554.1 → 577.6 MiB/s, eight interleaved
-  pairs on a 4-vCPU Linux VM), +3.5% at four flows, for up to ~14 KiB more per
-  TLS connection; see
-  [`docs/archive/notes/2026-11-11-tls-record-read-size.md`](docs/archive/notes/2026-11-11-tls-record-read-size.md).
-
-- **KCP: one flush per batch of bridge writes** — the driver now coalesces up to
-  four queued writes before segmenting and sending, turning ~4,000 flushes per
-  second per direction into ~1,000: +4.0% throughput and −4% CPU on a one-flow
-  2048 MiB stream (63.9 → 66.5 MiB/s, eight interleaved pairs on a 4-vCPU Linux
-  VM), with the burst-end rule kept so a request/response shape still answers in
-  the wakeup that received it; see
-  [`docs/archive/notes/2026-11-11-kcp-write-batching.md`](docs/archive/notes/2026-11-11-kcp-write-batching.md).
-
-- **KCP: one `recvmmsg` per wakeup instead of one `recvfrom` per datagram** — the
-  driver now drains up to 32 datagrams per readiness event on Linux (other
-  platforms keep one per wakeup), so a bulk stream no longer pays a syscall and
-  a `select!` iteration per received packet: +3.9% throughput and −4% CPU on a
-  one-flow 2048 MiB stream (58.5 → 64.0 MiB/s, four interleaved pairs on a
-  4-vCPU Linux VM). Reaching that required routing the call through
-  `UdpSocket::try_io`, without which the uncleared readiness starved the write
-  arm and the proxy never completed a handshake; see
-  [`docs/archive/notes/2026-11-11-kcp-recvmmsg.md`](docs/archive/notes/2026-11-11-kcp-recvmmsg.md).
-
-- **KCP: one `sendmmsg` per flush and per tick instead of one syscall per datagram** —
-  a 10+3 FEC flush emits ~13 data segments plus 3 parity shards; batching them is
-  worth +4.4% on a bulk stream (58.8 → 61.3 MiB/s, four interleaved pairs on a
-  4-vCPU Linux VM, loopback).
-
-- KCP: vectorise the FEC parity encode. The tables from the previous entry made
-  the multiply a lookup, but the loop still did ten dependent lookups per output
-  byte; the parity pass was 16.3% of frps samples on a bulk stream. `Fec` now also
-  builds two 16-entry nibble tables per coefficient and runs them through
-  `VPSHUFB` (`xor_mul_avx2`, AVX2 detected at runtime) 32 bytes at a time, with
-  the 256-entry table loop kept for aarch64 and short shards. On a 4-vCPU Linux
-  VM a 2048 MiB one-way KCP stream went 48.3/49.1/50.0 → 57.7/59.5/58.2 MiB/s
-  (**+19%**, CPU −16%) at one flow and 48.2/48.5 → 58.7/60.3 (+23%) at four.
-  Byte-identical output, pinned by the existing bit-serial and `klauspost`
-  golden vectors plus a new scalar-vs-vector test over lengths on both sides of
-  the 32-byte boundary; see
-  [`docs/archive/notes/2026-11-11-kcp-avx2-parity.md`](docs/archive/notes/2026-11-11-kcp-avx2-parity.md).
-
-- KCP: pre-compute the FEC parity multiply. `Fec::encode_parity` called a
-  bit-serial GF(2^8) multiply (eight shift/XOR rounds) once per byte per data
-  shard — 240 rounds per byte position for kcp-go's 10+3 group. The
-  coefficients are fixed at construction, so their 256 products are now
-  tables and the loop is one lookup plus XOR. KCP throughput on loopback
-  (64 KiB ping-pong, one flow) went from ~21 MiB/s to ~63 MiB/s and 4-flow
-  from 40 to 87 MiB/s with unchanged CPU time; the wire format and the
-  encode matrix are untouched. See
-  `docs/archive/notes/2026-11-09-kcp-fec-multiply-tables.md`.
-
-- **Each protocol frame leaves the process in one write on buffered transports (tcpMux, KCP, WebSocket, cipher).** These transports cannot take a vectored write, so the 8/9-byte frame header and its payload used to become two writes — two yamux frames and two socket writes per protocol frame, which a UDP datagram pays twice. The frame is now merged and written once: frames whose header plus payload fit in 256 bytes use a stack buffer, larger frames one temporary heap buffer. TCP keeps the existing zero-copy vectored path, and the wire bytes are unchanged. Measured with 512-byte datagrams: Rust↔Rust (V2) +46% at 4 flows and +17% at 1 flow, Go frps↔Rust frpc (V1) +26% and +9%.
-
-- **UDP proxies stop paying a 1 ms timer on every returned datagram.** The client's reply path reused a buffer only when it was already at least as large as `transport.udpPacketSize` (1500 by default), but the buffer it allocated itself had exactly the datagram's length — so a 512-byte datagram's buffer was rejected by the check that produced it, and every reply re-entered a bounded 1 ms wait before being allocated again. Undersized buffers are now grown and reused. Measured with 512-byte datagrams, four flows, against a Go frps: 773 to 7,916 datagrams/s (10.2x, the note's before/after row); the `udpPacketSize = 512` config workaround that used to hide this now changes nothing. Details: [`docs/archive/notes/2026-11-08-udp-spare-reuse.md`](docs/archive/notes/2026-11-08-udp-spare-reuse.md).
-- **`FRP_BRIDGE_BUF_KB` now sizes the tcpMux data frame, so a full bridge chunk travels as one yamux frame in the steady state (the split is capped at 64 KiB, which keeps the 12-byte frame header inside the WebSocket transport's 65664-byte read limit).** The split was hardcoded at 32 KiB, so raising the buffer only put more bytes into each of the same number of frames — the 64 KiB setting was level with the default, which is what made the knob look inert. It is now derived from the buffer, and `FRP_BRIDGE_BUF_KB=64` measured +16.5% strict ping-pong throughput on tcpMux (4 streams), +8.4% at 1 stream and +15.3% at 8 streams, at about 14% less CPU per byte, for one extra 32 KiB per direction per live bridge plus the yamux body pool (up to 16 frames of the new size per session). `FRP_BRIDGE_BUF_KB` keeps the old value available, and the measurements are in `docs/archive/notes/2026-11-10-bridge-buffer-64k-default.md` with the pre-adoption frame-cost record in `docs/archive/notes/2026-11-10-mux-frame-cost.md`. The UDP binary codec's copy-or-take threshold moved out of `BUFFER_SIZE` into `TAKE_PAYLOAD_THRESHOLD` (32 KiB) so a raised buffer cannot make its zero-copy path unreachable.
-
-- **A yamux session whose transport stops accepting bytes is torn down instead of parking.** Go frp v0.72.0's yamux bump turned its connection write timeout into a deadline on the underlying transport; frp-rs had no such deadline, so a stream write blocked on a stalled transport (a WebSocket whose peer stopped reading, for instance) sat until the idle-dead reaper noticed the silence — 30 to 90 seconds. The session now closes within `TcpMuxConfig::write_deadline` (10 s by default, matching Go's hashicorp-derived `ConnectionWriteTimeout`) once a write has made no progress, failing its streams instead of leaving them parked; `0` disables the check. Two scopes worth knowing: on a buffering transport (WebSocket) "no progress" means a frame has not fully drained, so the bound is per-frame rather than per byte (Go's per-send `SetWriteDeadline` behaves the same way), and the deadline covers both the control/data yamux session and the XTCP data plane's own yamux connections (P2P and tunnel).
-
-- **A replaced control connection's multiplexed session is closed by the new login, as in Go frp v0.72.0.** When a client reconnects with the same `run_id`, the superseding login now closes the old session's yamux connection directly, releasing its streams and work connections immediately instead of waiting for the old handler to finish (or for the keepalive reaper). Dropping the accept handle keeps its existing meaning — "stop accepting", which the STCP visitor path relies on — so this is a separate explicit close, pinned by a test that closes through the handle while the receiver is still held.
-
-- **A Go frp v0.72.0 `[metricsServer.tls]` block carrying `trustedCaFile` or `serverName` now loads.** Both keys are accepted and inert, which is exactly Go's behaviour: `newServer` builds the metrics listener's TLS from the cert/key pair only, so `trustedCaFile` does not enable client-certificate verification on that listener and `serverName` is never used. Previously strict mode refused the config as an unknown field and a non-strict load dropped the keys silently.
+- **Runtime worker count & incremental KCP / framing steps (2026-11-08..2026-11-12).**
+  Prior foundational steps leading into this release: `transport.workerThreads`
+  config key (`docs/archive/notes/2026-11-12-worker-thread-count.md`); KCP
+  segment-carry tail fill (+3.8%, [`docs/archive/notes/2026-11-11-kcp-segment-carry.md`](docs/archive/notes/2026-11-11-kcp-segment-carry.md));
+  whole-record vendored `rustls` deframer (+4.2% / −4.8% CPU, [`docs/archive/notes/2026-11-11-tls-record-read-size.md`](docs/archive/notes/2026-11-11-tls-record-read-size.md));
+  KCP coalesced write batches (+4.0% / −4% CPU, [`docs/archive/notes/2026-11-11-kcp-write-batching.md`](docs/archive/notes/2026-11-11-kcp-write-batching.md));
+  Linux `recvmmsg` 32-packet drain (+3.9% / −4% CPU, [`docs/archive/notes/2026-11-11-kcp-recvmmsg.md`](docs/archive/notes/2026-11-11-kcp-recvmmsg.md))
+  and `sendmmsg` flush batching (+4.4%); `VPSHUFB` AVX2 GF(2^8) parity encode
+  (+19% 1-flow / +23% 4-flow, later joined by ARM64 NEON acceleration in `#675`,
+  [`docs/archive/notes/2026-11-11-kcp-avx2-parity.md`](docs/archive/notes/2026-11-11-kcp-avx2-parity.md));
+  pre-computed GF(2^8) FEC lookup tables (`docs/archive/notes/2026-11-09-kcp-fec-multiply-tables.md`);
+  and single-write frame merging on buffered transports (+46% 4-flow V2 UDP).
 
 ## v0.72.0 — 2026-11-07
 
