@@ -4863,6 +4863,7 @@ jobs:
           helper_file=scripts/remote-frps.sh
           helper_pin=b940fea3aaade76829772cf960c1955eef71acfd47eb5f1bbf9ab23a8316297e
           guard_exact=16
+          guard_floor=16
           log=/tmp/frp-remote-frps-cache.$$.log
           trap 'rm -f "$log"' EXIT
           hasher=''
@@ -4910,10 +4911,11 @@ jobs:
             esac
           done <<< "$guard_log"
           [ "$ok_cnt" = "$guard_exact" ] || status=1
+          [ "$guard_exact" -ge "$guard_floor" ] || status=1
           [ "$fail_cnt" = "0" ] || status=1
           [ "$res_hit" = "1" ] || status=1
           if [ "$status" != "0" ]; then
-            echo "::error::remote-frps-cache fixtures failed (ok=$ok_cnt/$guard_exact fail=$fail_cnt result=$res_hit)"
+            echo "::error::remote-frps-cache fixtures failed (ok=$ok_cnt/$guard_exact floor=$guard_floor fail=$fail_cnt result=$res_hit)"
             exit 1
           fi
       - name: Health job step-log privacy guard
@@ -4922,8 +4924,9 @@ jobs:
           set -o pipefail
           status=0
           guard_file=scripts/tests/health-step-log-privacy.sh
-          guard_pin=233d87a20a2f682dc20872059280198e1709163d45f1d372c4bca48fe7d2b701
+          guard_pin=799b54d54f545cf2cebb9b9c7ac2a10a81cd748cc5e2428f520eb67b28153228
           guard_exact=114
+          guard_floor=114
           log=/tmp/frp-health-step-log-privacy.$$.log
           trap 'rm -f "$log"' EXIT
           hasher=''
@@ -4970,11 +4973,12 @@ jobs:
             esac
           done <<< "$guard_log"
           [ "$ok_cnt" = "$guard_exact" ] || status=1
+          [ "$guard_exact" -ge "$guard_floor" ] || status=1
           [ "$fail_cnt" = "0" ] || status=1
           [ "$pin_hit" = "1" ] || status=1
           [ "$self_hit" = "1" ] || status=1
           [ "$res_hit" = "1" ] || status=1
           if [ "$status" != "0" ]; then
-            echo "::error::health-step-log-privacy failed (ok=$ok_cnt/$guard_exact fail=$fail_cnt pin=$pin_hit self=$self_hit result=$res_hit)"
+            echo "::error::health-step-log-privacy failed (ok=$ok_cnt/$guard_exact floor=$guard_floor fail=$fail_cnt pin=$pin_hit self=$self_hit result=$res_hit)"
             exit 1
           fi

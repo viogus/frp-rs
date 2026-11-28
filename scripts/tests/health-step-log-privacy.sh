@@ -202,8 +202,8 @@
 # yields no target), as is a command named only through a variable the block's
 # prelude does not set (`t=tee` written inside the body) — that one is the
 # counted bare-variable residual, not a refusal, and a fixed path behind it would
-# be invisible (measured: the live job's only two such words are `"$cand"` and
-# `$guard_hasher`, neither of which writes a log); a shell reading its script
+# be invisible (measured: the live job's only such words are `"$cand"`,
+# `$guard_hasher`, and `$hasher`, none of which writes a log); a shell reading its script
 # from stdin is not scanned; a quoted word carrying `>` that is not a command
 # text is a word, not a redirect (measured: no live line does this, and the live
 # `"… <none> …"` line must stay green, so the trade is deliberate); and `set -x`
@@ -343,10 +343,10 @@ cleanup() { rm -rf -- "$work"; }
 trap 'floor_check; cleanup; exit "$fails"' EXIT
 
 # --- self-identity ------------------------------------------------------------
-# The region pin pins the health job, not this file. Nothing pins this guard, so
-# its own digest is printed on the success path for the PR record and the round's
-# development-log entry, and a self-hash that cannot be computed (unreadable $0,
-# no hasher) is a failure rather than a skipped line.
+# The region pin pins the health job; the EOF step in `.github/workflows/ci.yml`
+# pins this file's sha256 and exact check count against its own printed
+# self-hash, and a self-hash that cannot be computed (unreadable $0, no hasher)
+# is a failure rather than a skipped line.
 self_path="$self_dir/$(basename -- "${BASH_SOURCE[0]}")"
 self_file_ok=0
 if [ -f "$self_path" ] && [ -r "$self_path" ]; then
