@@ -32,6 +32,7 @@ use crate::kex::{KexAlgorithm, KexAlgorithmImplementor};
 use crate::sshbuffer::PacketWriter;
 use crate::{
     ChannelId, ChannelParams, CryptoVec, Disconnect, Limits, auth, cipher, mac, msg, negotiation,
+    russh_util,
 };
 
 #[derive(Debug)]
@@ -192,7 +193,7 @@ impl<C> CommonSession<C> {
             last_channel_id: Wrapping(1),
             write: Vec::new(),
             write_cursor: 0,
-            last_rekey: russh_util::time::Instant::now(),
+            last_rekey: crate::russh_util::time::Instant::now(),
             server_compression: newkeys.names.server_compression,
             client_compression: newkeys.names.client_compression,
             decompress: crate::compression::Decompress::None,
@@ -900,7 +901,7 @@ mod tests {
             last_channel_id: Wrapping(0),
             write: Vec::new(),
             write_cursor: 0,
-            last_rekey: russh_util::time::Instant::now(),
+            last_rekey: crate::russh_util::time::Instant::now(),
             server_compression: Compression::None,
             client_compression: Compression::None,
             decompress: Decompress::None,

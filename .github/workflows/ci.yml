@@ -4835,7 +4835,7 @@ jobs:
       - name: cargo audit (dependency vulnerability scan)
         # No ignored advisories: all workspace dependencies (including opt-in
         # features) are clean. Policy in CLAUDE.md "Security audit" and deny.toml.
-        run: cargo audit
+        run: cargo audit -D warnings
       - name: cargo deny check (advisories + licenses + bans + sources)
         # --all-features so the graph matches Cargo.lock (which cargo audit
         # scans): opt-in deps (pprof, otel, mimalloc) are otherwise invisible to
