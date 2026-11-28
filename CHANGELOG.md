@@ -11,6 +11,20 @@ User-facing release notes for frp-rs.
 
 ## Unreleased
 
+### Fixes
+
+- **XTCP STUN RFC 5780 `OTHER-ADDRESS` / `CHANGED-ADDRESS` decoding and dual-probe
+  fallback (`frp-core/src/stun.rs`, `frp-client/src/nat_hole.rs`)**:
+  `parse_binding_response_full()` previously applied `XOR-MAPPED-ADDRESS` cookie
+  XORing to `OTHER-ADDRESS` (`0x802c`, RFC 5780 §7.4) and `CHANGED-ADDRESS`
+  (`0x0005`, RFC 3489 §11.2.3), producing an unreachable address and stalling the
+  second STUN request against RFC 5780 servers such as `stun.nextcloud.com:3478`
+  or `stun.miwifi.com:3478`. Both attributes now decode with plain
+  `MAPPED-ADDRESS` format (`OTHER-ADDRESS` taking precedence), STUN requests share
+  a deadline-bounded `tx_id`-matching loop matching Go frp's 3s timeout
+  (`STUN_RESPONSE_TIMEOUT`), and `stun_second_binding()` falls back once to the
+  primary STUN server if a distinct `OTHER-ADDRESS` is unreachable.
+
 ## v0.72.0 — re-release (2026-11-28)
 
 Supersedes the 2026-11-07 `v0.72.0` build (`75656016`) and the intermediate
