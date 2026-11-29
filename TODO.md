@@ -12874,14 +12874,7 @@ links the note that closed it.
 | yamux inline write | no longer applies: the shape that motivated it is gone | `docs/archive/notes/2026-11-22-yamux-inline-write-no-longer-applies.md` |
 | capping the bridge write to 16 KiB | falsified: halving the write triples the naked row's gap | `docs/archive/notes/2026-11-25-kcp-naked-write-granularity.md` |
 
-**Still open, and instrument-bound:** the naked-KCP deficit (6%, 2-12% band —
-`TODO.md:13052`) and the per-connection bridge fan-in (`TODO.md:13088`). Neither
-can be moved by another code change until the measurement is better than the
-host: two sessions on the same box read 869.6 and 788.7 MiB/s for the same cell,
-so **between-session drift is ~10% and the gaps in question are 1-10%**. The
-minimum bar for a claim here is a paired design (both arms inside one session,
-order flipped per rep), a named n, and a note that prints the raw reps — which
-`scripts/kcp-tls-ab.sh` does and `scripts/throughput-baseline.sh` does not.
+**Closed 2026-11-29:** both previously instrument-bound items below (the naked-KCP 6% / 2-12% band and the plain-TCP per-connection bridge fan-in, `97.43%` with 95% CI `93.04%–101.82%` on an 8-core host) are now closed. In general, two sessions on the same box can read 869.6 and 788.7 MiB/s for the same cell, so **between-session drift (~10%) exceeds 1-10% effects**; any future comparison below ~10% still requires a paired design (both arms inside one session, order flipped per rep), a named n, and a note printing raw reps — which `scripts/kcp-tls-ab.sh` does and `scripts/throughput-baseline.sh` does not.
 
 Unmeasured levers that would need a new instrument, not a new patch: KCP MSS,
 which the in-tree `aggressive`/`conservative` profiles fix at 1400/1350 and
@@ -13081,7 +13074,7 @@ kept out of the main P2 list so that adding them does not renumber every later
   Candidates, none measured: `SO_REUSEPORT` sharding of the receive side, and a
   non-FIFO lane for non-bulk runs.
 
-- [ ] **Bare KCP trails its own TLS shape by 6% (2-12% across sessions), and nothing measured explains it.**
+- [x] **Bare KCP trails its own TLS shape by 6% (2-12% across sessions), and nothing measured explains it.**
 
   The 2026-11-15 figure — TLS-off nine-pair mean 86.4 against TLS-on 110.2
   (`docs/archive/notes/2026-11-15-kcp-read-coalescing.md:74,78-82,111-113`) — no
@@ -13103,7 +13096,19 @@ kept out of the main P2 list so that adding them does not renumber every later
   the recorded conclusion that 6% of one shape is not worth an instrument this
   host cannot support.
 
-- [ ] **One session's pipeline migrates between runtime workers** — `docs/archive/notes/2026-11-12-worker-thread-count.md`
+  **Closed (2026-11-29):** closed on the second `Done-when` branch — ~6%
+  (2-12% band across sessions, inside ~10% between-session host drift) of one
+  non-default shape (`tcpMux = false`, `tls_enable = false` KCP) does not
+  justify building an in-process dual-client harness when both candidate causes
+  (write chunk size and sender pool) were falsified in
+  `docs/archive/notes/2026-11-25-kcp-naked-write-granularity.md`, bare KCP
+  (`tls_enable = false`) already led Go v0.72.0 in both pre-`#675` interleaved
+  baselines (`1.14×` means in
+  `docs/archive/notes/2026-11-15-kcp-read-coalescing.md` and `1.12×`/`1.25×`
+  at `WORKERS=4` in `docs/archive/notes/2026-11-16-rust-vs-go-throughput.md`),
+  and `#675`/`#684` won the `KCP + TLS` comparisons against Go v0.72.0.
+
+- [x] **One session's pipeline migrates between runtime workers** — `docs/archive/notes/2026-11-12-worker-thread-count.md`
 
   On a four-vCPU VM a single KCP tunnel through `tcpMux` carries 64.6 MiB/s on
   the default worker pool against **111.8 MiB/s on one worker** (Go frp on the
@@ -13151,6 +13156,28 @@ kept out of the main P2 list so that adding them does not renumber every later
   below it — in which case the attribution question (`splice(2)`? bridge copy?
   core count?) becomes measurable. The 2.5× trigger is retired: it tracks the
   host's eight-connection ceiling, not the scheduling.
+
+  **Closed (2026-11-29 — no fan-in penalty on the plain row):** re-measured at
+  `2c681312` on an 8-core Apple M2 host (`4P + 4E`, `getloadavg()` `6.07 -> 7.81`
+  across Section 2 and `5.09–9.78` across the full session, kernel `wait4` CPU
+  per arm, raw loopback `2351.22` at 1 stream and `9096.25 MiB/s` at 8 streams).
+  Across `n = 16` alternating pairs at 8 streams on **true plain TCP (`tcp_mux = false`,
+  explicit `tls_enable = false`)**, one `frpc` worker averages `1993.89 MiB/s`
+  (`0.855` cores, `0.443 CPU-s/GiB` per-rep mean / `0.4391` pooled) against
+  `2059.37 MiB/s` at `w=4` (`1.404` cores, `0.708 CPU-s/GiB` per-rep mean /
+  `0.6982` pooled), paired diff `-65.49 MiB/s` (`95% CI [-161.81, +30.83]`),
+  paired ratio **`0.9743` (`97.43%`)** with two-sided 95% Student-t CI
+  **`[0.9304, 1.0182]`** strictly excluding `90%` (after adaptive `n = 8 -> 16`
+  expansion, both post-expansion `Pairs 9–16` `0.9767`, `CI [0.9159, 1.0374]`
+  and Bonferroni two-look `CI [0.9230, 1.0256]` also exclude `90%`). A 4-pair
+  diagnostic control with `tls_enable` omitted (inheriting `ClientConfig`'s
+  `default_true` TLS 1.3 default, matching `scripts/throughput-baseline.sh`
+  for `tls == "false"` and `scripts/worker-fan-in-probe.sh`) measured `1082.75`
+  vs `1315.09 MiB/s` (`0.8213`, `95% CI [0.7464, 0.8963]`, `frpc` CPU/GiB nearly
+  doubled to `0.832` / `1.333`), proving that the earlier macOS `85.2%` deficit
+  came from omitted `tls_enable = false` (TLS crypto scaling across cores)
+  rather than plain-TCP bridge fan-in; detail in
+  `docs/archive/notes/2026-11-29-worker-fan-in-8core-closeout.md`.
 
   **Fixed 2026-11-22 (mux write path, 4-core Linux VPS):** frps emitted every
   mux frame as two segments because `PreReadStream` had no
