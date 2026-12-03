@@ -23,7 +23,7 @@ use frp_core::config::PluginConfig;
 use frp_core::transport::build_tls_acceptor_with_alpn;
 
 #[cfg(feature = "http2http")]
-use super::h2::{serve_h2_connection, Backend};
+use super::h2::{serve_h2_connection_shared, Backend, H2PluginShared};
 #[cfg(feature = "tls")]
 use super::serve_plugin;
 #[cfg(feature = "tls")]
@@ -62,8 +62,21 @@ pub async fn start_https2http_plugin(cfg: &PluginConfig) -> Result<PluginHandle,
         &[b"http/1.1"]
     };
     let tls_acceptor = build_tls_acceptor_with_alpn(&cfg.crt_file, &cfg.key_file, None, alpn)?;
-    let (backend_host, backend_port) = split_host_port(&target_addr);
-    let backend_host = backend_host.to_string();
+    #[cfg(feature = "http2http")]
+    let h2_shared = enable_h2.then(|| {
+        let (backend_host, backend_port) = split_host_port(&target_addr);
+        std::sync::Arc::new(H2PluginShared::new(
+            target_addr.clone(),
+            host_rewrite.clone(),
+            request_headers.clone(),
+            Backend::Plain {
+                host: backend_host.to_string(),
+                port: backend_port,
+            },
+        ))
+    });
+    #[cfg(not(feature = "http2http"))]
+    let h2_shared = ();
     serve_plugin(
         "https2http",
         (
@@ -71,11 +84,9 @@ pub async fn start_https2http_plugin(cfg: &PluginConfig) -> Result<PluginHandle,
             host_rewrite,
             request_headers,
             tls_acceptor,
-            backend_host,
-            backend_port,
-            enable_h2,
+            h2_shared,
         ),
-        |tcp, peer, (target, rewrite, headers, acceptor, _host, _port, _enable_h2)| async move {
+        |tcp, peer, (target, rewrite, headers, acceptor, _h2_shared)| async move {
             // M9: peer.ip() is always 127.0.0.1 (the plugin listener is
             // loopback); the real tunnel peer comes from StartWorkConn via
             // the work-conn registry (Go http_common.go:116-117).
@@ -90,13 +101,10 @@ pub async fn start_https2http_plugin(cfg: &PluginConfig) -> Result<PluginHandle,
                     {
                         // ALPN h2 negotiated → decode h2 frames and forward to the
                         // backend as HTTP/1.1 (Go http.Server + ReverseProxy).
-                        if _enable_h2 && tls.get_ref().1.alpn_protocol() == Some(b"h2") {
-                            let backend = Backend::Plain {
-                                host: _host,
-                                port: _port,
-                            };
-                            serve_h2_connection(tls, target, rewrite, headers, backend, real_peer)
-                                .await;
+                        if let Some(shared) =
+                            _h2_shared.filter(|_| tls.get_ref().1.alpn_protocol() == Some(b"h2"))
+                        {
+                            serve_h2_connection_shared(tls, shared, real_peer).await;
                         } else if let Err(e) =
                             handle_conn(tls, &target, &rewrite, &headers, real_peer).await
                         {

@@ -127,16 +127,60 @@ impl CfbState {
         }
     }
 
-    // Single-block loop kept intentionally under `-Oz`: empirically, calling
-    // `BlockCipherEncrypt::encrypt_blocks` (8-block batch) regressed 64 KiB
-    // decrypt throughput by `-49.1%` (`1.32 GiB/s -> 691 MiB/s` on Apple
-    // arm64) because `aes 0.9.4` `aarch64_aes::batch_enc_round` is not
-    // `#[inline]` and spills NEON registers under `minsize`.
+    // On aarch64, keep the single-block loop under `-Oz`: empirically measured
+    // `2.413 GiB/s -> 0.706 GiB/s` (`-70.7%`) even with `[profile.release.package.aes]
+    // opt-level = 3` because `aes 0.9.4` `aarch64_aes::batch_enc_round` spills
+    // NEON registers across crates under thin/minsize caller opt-level. On x86_64/x86
+    // (AES-NI 8-way pipeline), decrypting 8 blocks in parallel beats 1-block latency.
+    #[cfg(any(test, target_arch = "x86_64", target_arch = "x86"))]
+    #[inline]
+    fn decrypt_8_blocks(&mut self, data: &mut [u8]) -> usize {
+        use aes::cipher::BlockCipherEncrypt;
+        let mut blocks: [aes::Block; 8] = Default::default();
+        let mut i = 0;
+        while data.len() - i >= 128 {
+            let next_fb: [u8; 16] = data[i + 112..i + 128]
+                .try_into()
+                .expect("16-byte tail block guaranteed by len - i >= 128");
+            blocks[0] = self.feedback.into();
+            for (k, slot) in blocks[1..].iter_mut().enumerate() {
+                let s = i + k * 16;
+                let blk: [u8; 16] = data[s..s + 16]
+                    .try_into()
+                    .expect("16-byte input block guaranteed by len - i >= 128");
+                *slot = blk.into();
+            }
+            self.aes.encrypt_blocks(&mut blocks);
+            for (k, blk) in blocks.iter().enumerate() {
+                let s = i + k * 16;
+                let ks: [u8; 16] = (*blk).into();
+                let ks_u128 = u128::from_le_bytes(ks);
+                let ct_u128 = u128::from_le_bytes(
+                    data[s..s + 16]
+                        .try_into()
+                        .expect("16-byte input block guaranteed by len - i >= 128"),
+                );
+                data[s..s + 16].copy_from_slice(&(ks_u128 ^ ct_u128).to_le_bytes());
+            }
+            self.feedback = next_fb;
+            i += 128;
+        }
+        for blk in &mut blocks {
+            zeroize_bytes(blk.as_mut_slice());
+        }
+        i
+    }
+
     #[inline(always)]
     pub(crate) fn decrypt(&mut self, data: &mut [u8]) {
         let n = data.len();
         let mut i = 0;
         while i < n {
+            #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+            if self.used == 16 && n - i >= 128 {
+                i += self.decrypt_8_blocks(&mut data[i..]);
+                continue;
+            }
             if self.used >= 16 {
                 self.refill();
             }
@@ -1474,5 +1518,46 @@ mod tests {
         let mut decrypted = vec![0u8; expected.len()];
         reader.read_exact(&mut decrypted).await.unwrap();
         assert_eq!(&decrypted, &expected, "roundtrip should recover original");
+    }
+
+    #[test]
+    fn cfb_decrypt_8_blocks_matches_single_block_reference() {
+        let iv = [0x42u8; 16];
+        for len in [128usize, 129, 256, 511, 1008] {
+            let total = 16 + len;
+            let plain: Vec<u8> = (0..total)
+                .map(|idx| ((idx * 37 + 13) & 0xFF) as u8)
+                .collect();
+            let mut ct = plain.clone();
+            let mut enc = CfbState::new(&TEST_KEY, &iv);
+            enc.encrypt(&mut ct);
+
+            // Reference path: chunk < 128 bytes so even on x86_64 it stays on
+            // the single-block / partial-block reference implementation.
+            let mut ref_buf = ct.clone();
+            let mut ref_dec = CfbState::new(&TEST_KEY, &iv);
+            for chunk in ref_buf.chunks_mut(64) {
+                ref_dec.decrypt(chunk);
+            }
+
+            // 8-block fast path after consuming the first 16-byte block (used == 16).
+            let mut fast_buf = ct;
+            let mut fast_dec = CfbState::new(&TEST_KEY, &iv);
+            fast_dec.decrypt(&mut fast_buf[..16]);
+            assert_eq!(fast_dec.used, 16);
+            let consumed = fast_dec.decrypt_8_blocks(&mut fast_buf[16..]);
+            assert_eq!(consumed, (len / 128) * 128);
+            if 16 + consumed < total {
+                fast_dec.decrypt(&mut fast_buf[16 + consumed..]);
+            }
+
+            assert_eq!(fast_buf, plain, "plaintext mismatch for len={len}");
+            assert_eq!(fast_buf, ref_buf, "reference mismatch for len={len}");
+            assert_eq!(
+                fast_dec.feedback, ref_dec.feedback,
+                "feedback mismatch for len={len}"
+            );
+            assert_eq!(fast_dec.used, ref_dec.used, "used mismatch for len={len}");
+        }
     }
 }
