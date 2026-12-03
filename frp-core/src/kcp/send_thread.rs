@@ -230,9 +230,10 @@ fn run(rx: &Receiver<SendJob>) {
         const MAX_COALESCED_PACKETS: usize = 128;
         while job.packets.len() < MAX_COALESCED_PACKETS {
             match rx.try_recv() {
-                Ok(next) => {
+                Ok(mut next) => {
                     if Arc::ptr_eq(&next.socket, &job.socket) && next.peer == job.peer {
-                        job.packets.extend(next.packets);
+                        job.packets.append(&mut next.packets);
+                        crate::kcp::session::batch_pool_push(next.packets);
                     } else {
                         deferred = Some(next);
                         break;
@@ -252,19 +253,20 @@ fn send_run_blocking(
     socket: &UdpSocket,
     pool: &ArrayQueue<Vec<u8>>,
     peer: SocketAddr,
-    packets: Vec<Vec<u8>>,
+    mut packets: Vec<Vec<u8>>,
 ) {
-    let mut remaining = packets;
+    let mut idx = 0usize;
     let started = std::time::Instant::now();
-    while !remaining.is_empty() {
+    while idx < packets.len() {
         #[cfg(target_os = "linux")]
-        let sent = KcpSocket::send_udp_batch(socket, &remaining, peer);
+        let sent = KcpSocket::send_udp_batch(socket, &packets[idx..], peer);
         #[cfg(not(target_os = "linux"))]
         let sent = 0usize;
         if sent > 0 {
-            for pkt in remaining.drain(..sent) {
-                chunk_pool_push(pool, pkt);
+            for pkt in &mut packets[idx..idx + sent] {
+                chunk_pool_push(pool, std::mem::take(pkt));
             }
+            idx += sent;
             continue;
         }
         // Nothing went out: either the buffer is full (wait for room) or this
@@ -272,13 +274,13 @@ fn send_run_blocking(
         // spin here forever). On Linux use raw non-blocking `sendto` so the
         // sender thread never mutates Tokio's `ScheduledIo` readiness bits.
         #[cfg(target_os = "linux")]
-        let single_res = KcpSocket::send_udp_one(socket, &remaining[0], peer);
+        let single_res = KcpSocket::send_udp_one(socket, &packets[idx], peer);
         #[cfg(not(target_os = "linux"))]
-        let single_res = socket.try_send_to(&remaining[0], peer);
+        let single_res = socket.try_send_to(&packets[idx], peer);
         match single_res {
             Ok(_) => {
-                let pkt = remaining.remove(0);
-                chunk_pool_push(pool, pkt);
+                chunk_pool_push(pool, std::mem::take(&mut packets[idx]));
+                idx += 1;
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if stalled_out(started.elapsed()) {
@@ -287,23 +289,24 @@ fn send_run_blocking(
                     // holding every session on this socket hostage.
                     tracing::debug!(
                         peer = %peer,
-                        packets = remaining.len(),
+                        packets = packets.len() - idx,
                         "KCP SEND: giving up on a stalled run"
                     );
-                    for pkt in remaining.drain(..) {
-                        chunk_pool_push(pool, pkt);
+                    for pkt in &mut packets[idx..] {
+                        chunk_pool_push(pool, std::mem::take(pkt));
                     }
-                    return;
+                    break;
                 }
                 wait_writable(socket);
             }
             Err(e) => {
                 tracing::debug!(peer = %peer, error = %e, "KCP SEND: dropping datagram");
-                let pkt = remaining.remove(0);
-                chunk_pool_push(pool, pkt);
+                chunk_pool_push(pool, std::mem::take(&mut packets[idx]));
+                idx += 1;
             }
         }
     }
+    crate::kcp::session::batch_pool_push(packets);
 }
 
 /// Block until the socket reports room, or one [`WAIT_SLICE`] passes.

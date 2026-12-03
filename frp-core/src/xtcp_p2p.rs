@@ -74,6 +74,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Instant;
 
+use crossbeam_queue::ArrayQueue;
 use futures_util::FutureExt;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UdpSocket;
@@ -484,6 +485,8 @@ pub struct XtcpP2pStream {
     shutdown: bool,
     /// Data written via poll_write, waiting to be flushed to KCP.
     pending_send: Vec<u8>,
+    /// Shared pool for KCP outbound datagrams and incoming app-data chunks.
+    chunk_pool: Arc<ArrayQueue<Vec<u8>>>,
     /// Waker to signal when pending_send is drained (write backpressure).
     write_notify: Arc<Notify>,
     /// Stored HWM-park wait future (round 13 fix). The round-10 fix built
@@ -529,8 +532,11 @@ impl XtcpP2pStream {
     ) -> io::Result<Self> {
         debug_assert!(conv != 0, "KCP conv must be non-zero");
 
+        crate::kcp::tune_udp_buffers(&socket);
         let (read_tx, read_rx) = mpsc::channel(256);
-        let session = KcpSession::new(conv, peer_addr, kcp_config, read_tx);
+        let chunk_pool = Arc::new(ArrayQueue::new(256));
+        let session =
+            KcpSession::with_chunk_pool(conv, peer_addr, kcp_config, read_tx, chunk_pool.clone());
 
         let now = Instant::now();
         Ok(Self {
@@ -544,6 +550,7 @@ impl XtcpP2pStream {
             last_update: now,
             shutdown: false,
             pending_send: Vec::new(),
+            chunk_pool,
             write_notify: Arc::new(Notify::new()),
             hwm_wait_fut: None,
         })
@@ -584,22 +591,8 @@ impl XtcpP2pStream {
         // 2. Update KCP state machine → produce output packets.
         let out_packets = self.session.update(now_ms)?;
 
-        // 3. Send output packets (KCP data + ACKs) to peer via UDP.
-        for pkt in &out_packets {
-            // Non-blocking send: UDP send buffer is typically large enough.
-            // If it's full, we drop the packet (KCP retransmits).
-            match self.socket.try_send_to(pkt, self.peer_addr) {
-                Ok(_) => {}
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    tracing::debug!(
-                        peer = %self.peer_addr,
-                        len = pkt.len(),
-                        "XTCP P2P: UDP send would block, dropping KCP packet"
-                    );
-                }
-                Err(e) => return Err(e),
-            }
-        }
+        // 3. Send output packets (KCP data + ACKs) to peer via UDP, then recycle buffers.
+        self.send_kcp_packets(out_packets, "tick")?;
 
         // 4. Drain incoming UDP data and feed to KCP.
         let mut buf = [0u8; 2048];
@@ -636,6 +629,50 @@ impl XtcpP2pStream {
 
         self.last_update = Instant::now();
         Ok(())
+    }
+
+    /// Send produced KCP datagrams and return every buffer to `chunk_pool`.
+    fn send_kcp_packets(&self, mut out_packets: Vec<Vec<u8>>, phase: &str) -> io::Result<()> {
+        let mut result = Ok(());
+        for pkt in out_packets.drain(..) {
+            if result.is_ok() {
+                match self.socket.try_send_to(&pkt, self.peer_addr) {
+                    Ok(_) => {}
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        tracing::debug!(
+                            peer = %self.peer_addr,
+                            len = pkt.len(),
+                            phase,
+                            "XTCP P2P: UDP send would block, dropping KCP packet"
+                        );
+                    }
+                    Err(e) => result = Err(e),
+                }
+            }
+            crate::kcp::chunk_pool_push(&self.chunk_pool, pkt);
+        }
+        crate::kcp::session::batch_pool_push(out_packets);
+        result
+    }
+
+    /// Pull additional ready KCP chunks up to `buf.remaining()` so callers read
+    /// coalesced bursts without one `poll_read` wakeup per segment.
+    fn coalesce_read_rx(&mut self, buf: &mut ReadBuf<'_>) {
+        while buf.remaining() > 0 {
+            match self.read_rx.try_recv() {
+                Ok(more) => {
+                    let n = more.len().min(buf.remaining());
+                    buf.put_slice(&more[..n]);
+                    if n < more.len() {
+                        self.read_buffer = more;
+                        self.read_pos = n;
+                        break;
+                    }
+                    crate::kcp::chunk_pool_push(&self.chunk_pool, more);
+                }
+                Err(_) => break,
+            }
+        }
     }
 
     /// Run a KCP tick if enough time has passed.
@@ -676,6 +713,12 @@ impl AsyncRead for XtcpP2pStream {
             let n = remaining.len().min(buf.remaining());
             buf.put_slice(&remaining[..n]);
             self.read_pos += n;
+            if self.read_pos >= self.read_buffer.len() {
+                let old = std::mem::take(&mut self.read_buffer);
+                self.read_pos = 0;
+                crate::kcp::chunk_pool_push(&self.chunk_pool, old);
+                self.coalesce_read_rx(buf);
+            }
             return Poll::Ready(Ok(()));
         }
 
@@ -706,6 +749,9 @@ impl AsyncRead for XtcpP2pStream {
                 if n < data.len() {
                     self.read_buffer = data;
                     self.read_pos = n;
+                } else {
+                    crate::kcp::chunk_pool_push(&self.chunk_pool, data);
+                    self.coalesce_read_rx(buf);
                 }
                 Poll::Ready(Ok(()))
             }
@@ -719,12 +765,10 @@ impl AsyncRead for XtcpP2pStream {
     }
 }
 
-impl AsyncWrite for XtcpP2pStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
+impl XtcpP2pStream {
+    /// Enforce shutdown state and the `pending_send` high-water mark before
+    /// queueing outbound bytes in `poll_write` / `poll_write_vectored`.
+    fn prepare_poll_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if self.shutdown {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -785,6 +829,20 @@ impl AsyncWrite for XtcpP2pStream {
             self.hwm_wait_fut = None;
         }
 
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for XtcpP2pStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.prepare_poll_write(cx)?.is_pending() {
+            return Poll::Pending;
+        }
+
         // Accumulate send data — flush happens in drive_kcp.
         self.pending_send.extend_from_slice(buf);
 
@@ -810,6 +868,27 @@ impl AsyncWrite for XtcpP2pStream {
         }
 
         Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        if self.prepare_poll_write(cx)?.is_pending() {
+            return Poll::Pending;
+        }
+        let total: usize = bufs.iter().map(|b| b.len()).sum();
+        self.pending_send.reserve(total);
+        for b in bufs {
+            self.pending_send.extend_from_slice(b);
+        }
+        self.maybe_tick()?;
+        Poll::Ready(Ok(total))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -854,18 +933,7 @@ impl AsyncWrite for XtcpP2pStream {
             );
         }
 
-        for pkt in &out_packets {
-            match self.socket.try_send_to(pkt, self.peer_addr) {
-                Ok(_) => {}
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    tracing::debug!(
-                        peer = %self.peer_addr,
-                        "XTCP P2P: UDP send would block on flush"
-                    );
-                }
-                Err(e) => return Poll::Ready(Err(e)),
-            }
-        }
+        self.send_kcp_packets(out_packets, "flush")?;
 
         // Also drain any incoming data and push decoded KCP app data
         // to the read channel. MUST call recv_and_push after input —
@@ -1056,6 +1124,7 @@ pub async fn xtcp_p2p_connect_yamux(
     yamux_cfg.set_max_connection_receive_window(Some(6 * 1024 * 1024 * 64));
     yamux_cfg.set_max_num_streams(256);
     yamux_cfg.set_split_send_size(crate::mux::mux_split_size(*crate::buffer_pool::BUFFER_SIZE));
+    yamux_cfg.set_window_growth_seed_rtt(Some(std::time::Duration::from_millis(250)));
 
     let mode = if yamux_client {
         Mode::Client
@@ -1299,6 +1368,16 @@ impl tokio::io::AsyncWrite for XtcpP2pYamuxStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_flush(cx)

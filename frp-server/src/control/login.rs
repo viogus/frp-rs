@@ -994,19 +994,12 @@ pub(crate) async fn authenticate(
         let max_pool = state.server_config_snapshot.max_pool_count;
         let pool_count = capped_pool_count(login.pool_count, max_pool);
         info!(peer = ?peer, pool_count = pool_count, max_pool_count = max_pool, "Sending ReqWorkConn x{} through encrypted stream", pool_count);
-        for i in 0..pool_count {
-            // writer is already the encrypted write half (CipherStream or AeadStream).
-            if let Err(e) = write_ctl_msg(
-                &mut writer,
-                &FrpMessage::ReqWorkConn(msg::ReqWorkConn {}),
-                v2,
-            )
-            .await
-            {
-                warn!(peer = ?peer, error = %e, i = i, "Failed to send ReqWorkConn #{}/{}: {}", i, pool_count, e);
-                // Non-fatal — the pool will be replenished on demand.
-                break;
-            }
+        if let Err(e) = send_req_work_conn_batch(&mut writer, pool_count, v2).await {
+            // A failed or timed-out batch write can leave CipherStream/AeadStream
+            // framing mid-chunk; tear down instead of reusing a tainted writer.
+            warn!(peer = ?peer, error = %e, pool_count = pool_count, "Failed to send ReqWorkConn batch x{}: {}", pool_count, e);
+            unregister_control(&state, &run_id, control_id, false, false).await;
+            return Err(());
         }
     }
 
@@ -1080,6 +1073,48 @@ pub(crate) async fn authenticate(
         raw,
     ))
 }
+
+/// Write (and, on v2 AEAD streams, flush) the initial `ReqWorkConn` batch
+/// within `CTL_WRITE_TIMEOUT`. Errors can leave cipher/AEAD framing mid-chunk,
+/// so callers must tear down the control session rather than reusing `writer`.
+async fn send_req_work_conn_batch<W>(
+    writer: &mut W,
+    pool_count: usize,
+    v2: bool,
+) -> Result<(), frp_core::Error>
+where
+    W: AsyncWrite + Unpin + ?Sized,
+{
+    if pool_count == 0 {
+        return Ok(());
+    }
+    let frame: &[u8] = if v2 {
+        &super::REQ_WORK_CONN_V2_FRAME
+    } else {
+        &super::REQ_WORK_CONN_V1_FRAME
+    };
+    let mut batch = Vec::with_capacity(pool_count * frame.len());
+    for _ in 0..pool_count {
+        batch.extend_from_slice(frame);
+    }
+    let write = async {
+        tokio::io::AsyncWriteExt::write_all(writer, &batch)
+            .await
+            .map_err(|e| {
+                frp_core::Error::Transport(format!("write ReqWorkConn batch: {e}").into())
+            })?;
+        if v2 {
+            tokio::io::AsyncWriteExt::flush(writer).await.map_err(|e| {
+                frp_core::Error::Transport(format!("flush ReqWorkConn batch: {e}").into())
+            })?;
+        }
+        Ok::<(), frp_core::Error>(())
+    };
+    tokio::time::timeout(super::CTL_WRITE_TIMEOUT, write)
+        .await
+        .unwrap_or_else(|_| Err(frp_core::Error::Protocol("control write timed out".into())))
+}
+
 #[cfg(test)]
 mod auth_signal_tests {
     use std::io;
@@ -1586,6 +1621,99 @@ mod auth_signal_tests {
             next.is_err(),
             "pool_count = 0 must not prewarm work conns (Go control.go:446 min-only clamp)"
         );
+    }
+
+    struct PrewarmFailStream {
+        flush_count: usize,
+    }
+
+    impl tokio::io::AsyncRead for PrewarmFailStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for PrewarmFailStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.flush_count >= 1 {
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "injected prewarm write failure",
+                )))
+            } else {
+                Poll::Ready(Ok(buf.len()))
+            }
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.flush_count += 1;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn prewarm_batch_write_failure_returns_err_and_unregisters_control() {
+        let state = test_state();
+        let peer: std::net::SocketAddr = "127.0.0.1:12346".parse().unwrap();
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let login = frp_core::msg::Login {
+            version: None,
+            hostname: None,
+            os: None,
+            arch: None,
+            user: None,
+            run_id: Some("prewarm-fail-run-id".into()),
+            client_id: None,
+            pool_count: Some(3),
+            timestamp: Some(ts),
+            privilege_key: Some(frp_core::auth::generate_token("expected-token", ts)),
+            metas: None,
+            client_spec: None,
+            multiplexer: None,
+        };
+        let result = super::authenticate(
+            Box::new(PrewarmFailStream { flush_count: 0 }),
+            &login,
+            state.clone(),
+            Some(peer),
+            None,
+            false,
+            None,
+            false,
+            None,
+            true,
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "prewarm write failure must tear down authenticate"
+        );
+        assert!(
+            !state.run_id_to_ctl_tx.contains_key("prewarm-fail-run-id"),
+            "control registration must be rolled back after prewarm write failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_req_work_conn_batch_propagates_v2_flush_error() {
+        let mut writer = FlushWriter { fail_flush: true };
+        let res = super::send_req_work_conn_batch(&mut writer, 2, true).await;
+        assert!(res.is_err(), "v2 prewarm batch flush error must propagate");
     }
 
     #[tokio::test]

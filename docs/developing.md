@@ -336,7 +336,7 @@ optional:
 Do not pattern-match this table blindly; decide by asking what your type *is*.
 The neighbouring types show the branches that exist: `register_sk_index`
 (`frp-server/src/control/proxy_ops/registry.rs:132`) is for the secret-key routing of
-`stcp`/`xtcp`/`sudp`; `VhostManager` (`frp-server/src/vhost/router.rs:336`) for
+`stcp`/`xtcp`/`sudp`; `VhostManager` (`frp-server/src/vhost/router.rs:347`) for
 `http`/`https` domain routing; `TcpMuxManager` (`frp-server/src/tcpmux.rs:46`)
 for `tcpmux`. A type that routes by domain or by secret key belongs in the
 corresponding predicate; a type with a real remote port belongs in the port
@@ -358,7 +358,7 @@ the group, so missing one releases them while a sibling is still live:
 - the dashboard delete path, `cleanup_deleted_proxy_port`
   (`frp-server/src/dashboard.rs:1224-1225`);
 - the TCP-group load-balance filter in the pool dispatch path
-  (`frp-server/src/control/pool.rs:815`, in `handle_proxy_user_conn`).
+  (`frp-server/src/control/pool.rs:803`, in `handle_proxy_user_conn`).
 
 Those are the **tcp**-group sites; HTTP/HTTPS and TCPMux group members route
 through their own, separate predicates. The `kind_https` line at
@@ -390,7 +390,7 @@ without the change.
 **There are no listener traits.** This surprises people, so it is worth being
 literal: there is no `trait Listener` in `frp-server/src` or `frp-core/src`.
 Listeners are plain `tokio::spawn` tasks. The TCP accept loop is
-`listen_and_proxy` (`frp-server/src/control/proxy_ops/listener.rs:587`):
+`listen_and_proxy` (`frp-server/src/control/proxy_ops/listener.rs:600`):
 
 ```rust
 pub(crate) async fn listen_and_proxy(
@@ -426,10 +426,10 @@ peer branches. It has three *type* branches, a group branch, and a fall-through:
 - `tcp` (`frp-server/src/control/proxy_ops/listener.rs:379`, after the group branch at
   `:176`) — bind a per-proxy `TcpListener` via `bind_tcp_proxy_with_retry`, then
   spawn `listen_and_proxy` and record the handle. **Your TCP-like type goes here.**
-- the `} else {` fall-through (`frp-server/src/control/proxy_ops/listener.rs:413`) —
+- the `} else {` fall-through (`frp-server/src/control/proxy_ops/listener.rs:425`) —
   everything else, including `http` and `https`. There is no per-proxy listener:
   the shared VHost listener routes by host/domain
-  (`frp-server/src/vhost/router.rs:336`).
+  (`frp-server/src/vhost/router.rs:347`).
 
 Note the asymmetry: `http`/`https` are *not* a branch of their own, they fall
 through. A type that forgets to add itself lands here rather than hitting an `else`
@@ -437,7 +437,7 @@ that could have rejected it.
 
 **The listener site fails silently, and this is the trap worth internalising.**
 There is no `else` that errors. The fall-through branch
-(`frp-server/src/control/proxy_ops/listener.rs:418`) logs:
+(`frp-server/src/control/proxy_ops/listener.rs:430`) logs:
 
 ```
 "{} proxy '{}' registered (shared listener, port {})"
@@ -4070,7 +4070,7 @@ Three build-tier facts the tier names alone would hide. The dashboard is
 is default-on (`frp-server/Cargo.toml:43`). The `http-proxy` feature is
 **default-on** (`frp-server/Cargo.toml:42`), so the server-side
 `[[httpPlugins]]` manager is Keep; that same feature gates the frozen h2c module
-(`frp-server/src/vhost.rs:30`), so h2c's freeze is a code-review rule rather
+(`frp-server/src/vhost.rs:36`), so h2c's freeze is a code-review rule rather
 than a build gate — the frozen code still compiles into the default and tiny
 tiers, and splitting the feature is not part of this policy. Finally, one of
 the 10 Go-parity client plugins, `virtual_net`, is the TUN-backed path with no

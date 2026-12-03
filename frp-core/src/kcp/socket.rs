@@ -1237,15 +1237,16 @@ impl KcpSocket {
             // a bare ACK the peer retransmits for — and never send it from the
             // driver: two producers writing the same socket would reorder
             // segments against the queued runs.
-            Dispatch::QueueFull(job) => {
+            Dispatch::QueueFull(mut job) => {
                 tracing::debug!(
                     peer = %job.peer,
                     packets = job.packets.len(),
                     "KCP SEND: queue full, dropping run"
                 );
-                for pkt in job.packets {
+                for pkt in job.packets.drain(..) {
                     chunk_pool_push(pool, pkt);
                 }
+                super::session::batch_pool_push(job.packets);
             }
         }
     }
@@ -1261,7 +1262,7 @@ impl KcpSocket {
     fn send_packets(
         socket: &UdpSocket,
         pending_udp: &mut VecDeque<(SocketAddr, Vec<u8>)>,
-        packets: Vec<Vec<u8>>,
+        mut packets: Vec<Vec<u8>>,
         peer: SocketAddr,
         pool: &ArrayQueue<Vec<u8>>,
     ) {
@@ -1270,13 +1271,14 @@ impl KcpSocket {
         #[cfg(not(target_os = "linux"))]
         let sent = 0usize;
 
-        for (i, pkt) in packets.into_iter().enumerate() {
+        for (i, pkt) in packets.drain(..).enumerate() {
             if i < sent {
                 chunk_pool_push(pool, pkt);
             } else {
                 Self::send_udp_packet(socket, pending_udp, pkt, peer, pool);
             }
         }
+        super::session::batch_pool_push(packets);
     }
 
     /// Send a run of datagrams that all target the same peer.
@@ -1814,20 +1816,18 @@ fn recv_datagrams_into(
     batch: &mut RecvBatch,
 ) -> io::Result<usize> {
     batch.out.clear();
-    let slot = match slots.first_mut() {
-        Some(slot) => slot,
-        None => return Ok(0),
-    };
-    match socket.try_recv_from(slot) {
-        Ok((len, src)) => {
-            batch.out.push((0, 0, len, src));
-            Ok(1)
+    let limit = slots.len().min(RECV_BATCH);
+    for (idx, slot) in slots.iter_mut().enumerate().take(limit) {
+        match socket.try_recv_from(slot) {
+            Ok((len, src)) => batch.out.push((idx, 0, len, src)),
+            Err(e) if batch.out.is_empty() => return Err(e),
+            Err(_) => break,
         }
-        Err(e) => Err(e),
     }
+    Ok(batch.out.len())
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 fn recv_datagrams(
     socket: &UdpSocket,
     slots: &mut [Vec<u8>],
@@ -1904,7 +1904,7 @@ mod batch_tests;
 #[cfg(test)]
 mod drain_tests;
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod recv_batch_tests;
 
 #[cfg(test)]

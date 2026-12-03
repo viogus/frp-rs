@@ -1641,3 +1641,72 @@ async fn test_h2c_body_reader_line_limit_exact_boundary() {
     let err = r_err.read_line().await.unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 }
+
+#[tokio::test]
+async fn test_build_h2c_http1_request_head_matches_legacy_pipeline() {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)), 43210);
+    let empty_compiled = crate::vhost::PrecompiledRequestHeaders::compile(&[]);
+    let override_pairs = [
+        ("x-forwarded-for".to_string(), "10.0.0.1".to_string()),
+        ("host".to_string(), "override.internal".to_string()),
+        ("transfer-encoding".to_string(), "identity".to_string()),
+        ("x-custom".to_string(), "yes".to_string()),
+    ];
+    let compiled_overrides = crate::vhost::PrecompiledRequestHeaders::compile(&override_pairs);
+
+    type H2Case<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)], bool);
+    let cases: [H2Case<'_>; 3] = [
+        (
+            "GET",
+            "http://h2c.example.com/v1/items?a=1",
+            &[("x-pad", "  abc "), ("x-forwarded-host", "spoofed")],
+            true,
+        ),
+        (
+            "POST",
+            "http://h2c.example.com/submit",
+            &[("x-forwarded-for", "1.1.1.1"), ("forwarded", "for=9.9.9.9")],
+            true,
+        ),
+        (
+            "POST",
+            "http://h2c.example.com:8443/upload",
+            &[
+                ("trailer", "x-checksum, x-sig"),
+                ("x-forwarded-for", "1.1.1.1"),
+                ("x-forwarded-for", "2.2.2.2"),
+                ("x-forwarded-proto", "https"),
+                ("x-custom", "inbound"),
+            ],
+            false,
+        ),
+    ];
+
+    for (method, uri, headers, end_stream) in cases {
+        with_h2_request(method, uri, headers, end_stream, |req| {
+            let auth = req.uri().authority().map(|a| a.as_str()).unwrap_or("");
+            for rewrite in [None, Some("backend.local")] {
+                for compiled in [&empty_compiled, &compiled_overrides] {
+                    let single_pass =
+                        build_h2c_http1_request_head(req, rewrite, peer, auth, compiled);
+                    let legacy = crate::vhost::transform_non_connect_vhost_head(
+                        build_http1_request_head(req),
+                        rewrite,
+                        peer,
+                        auth,
+                        compiled,
+                    )
+                    .expect("legacy pipeline");
+                    assert_eq!(
+                        String::from_utf8_lossy(&single_pass),
+                        String::from_utf8_lossy(&legacy),
+                        "mismatch for {method} {uri} rewrite={rewrite:?}"
+                    );
+                }
+            }
+        })
+        .await;
+    }
+}

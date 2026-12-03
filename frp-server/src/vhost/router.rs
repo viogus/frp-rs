@@ -73,6 +73,17 @@ impl PrecompiledRequestHeaders {
             trimmed_line.len() >= p.len() && trimmed_line[..p.len()].eq_ignore_ascii_case(p)
         })
     }
+
+    #[cfg_attr(not(feature = "http-proxy"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn matches_override_name(&self, name: &str) -> bool {
+        let nb = name.as_bytes();
+        self.override_prefixes.iter().any(|p| {
+            p.len() == nb.len() + 1
+                && p[p.len() - 1] == b':'
+                && nb.eq_ignore_ascii_case(&p[..nb.len()])
+        })
+    }
 }
 
 /// Shared immutable configuration of a registered VHost route.

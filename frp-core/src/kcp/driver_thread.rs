@@ -22,7 +22,8 @@
 //! driver polling a socket that belongs to another reactor only pays an extra
 //! cross-reactor wakeup per burst (measured 30 % slower, not faster).
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use tokio::net::UdpSocket;
 use tokio::runtime::Builder;
@@ -168,13 +169,108 @@ pub(crate) async fn bind_driver(addr: &str, config: KcpConfig) -> std::io::Resul
     })
 }
 
-/// Bind a dial socket on a private runtime, hand its handle back to the
-/// caller (which registers the session first), then run the driver there for
-/// as long as it lives. The returned sender must be used to release the
-/// driver — dropping it unblocks the thread too. The returned receiver resolves
-/// when the driver's runtime has returned (its socket is closed by then; the
-/// OS thread finishes unwinding immediately afterwards) with `true` for a clean
-/// exit, so a caller can observe the driver and prove it does not leak.
+/// Max shared dial-driver worker threads (`min(available_parallelism, 4)`).
+/// Keeping dial drivers in a small fixed pool avoids spawning one OS thread +
+/// one Tokio runtime per outbound KCP dial when `tcpMux = false`.
+const MAX_DIAL_WORKERS: usize = 4;
+
+struct DialDriverRequest {
+    bind_addr: String,
+    config: KcpConfig,
+    ready_tx: oneshot::Sender<std::io::Result<KcpSocketHandle>>,
+    go_rx: oneshot::Receiver<()>,
+    done_tx: oneshot::Sender<bool>,
+}
+
+struct DialDriverPool {
+    workers: Vec<mpsc::UnboundedSender<DialDriverRequest>>,
+    next: AtomicUsize,
+}
+
+static DIAL_POOL: OnceLock<DialDriverPool> = OnceLock::new();
+
+impl DialDriverPool {
+    fn get() -> &'static DialDriverPool {
+        DIAL_POOL.get_or_init(|| {
+            let count = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, MAX_DIAL_WORKERS);
+            let mut workers = Vec::with_capacity(count);
+            for _ in 0..count {
+                if let Ok(tx) = spawn_dial_worker() {
+                    workers.push(tx);
+                }
+            }
+            DialDriverPool {
+                workers,
+                next: AtomicUsize::new(0),
+            }
+        })
+    }
+
+    fn dispatch(&self, req: DialDriverRequest) -> std::io::Result<()> {
+        if self.workers.is_empty() {
+            return Err(std::io::Error::other(
+                "no KCP dial driver worker threads available",
+            ));
+        }
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % self.workers.len();
+        let mut req = Some(req);
+        for offset in 0..self.workers.len() {
+            let idx = (start + offset) % self.workers.len();
+            if let Some(pending) = req.take() {
+                if let Err(send_err) = self.workers[idx].send(pending) {
+                    req = Some(send_err.0);
+                    continue;
+                }
+                return Ok(());
+            }
+        }
+        Err(std::io::Error::other("all KCP dial driver workers exited"))
+    }
+}
+
+fn spawn_dial_worker() -> std::io::Result<mpsc::UnboundedSender<DialDriverRequest>> {
+    let rt = build_runtime()?;
+    let (tx, mut rx) = mpsc::unbounded_channel::<DialDriverRequest>();
+    let _thread = std::thread::Builder::new()
+        .name("frp-kcp-dial-driver".to_string())
+        .spawn(move || {
+            rt.block_on(async move {
+                while let Some(req) = rx.recv().await {
+                    tokio::spawn(async move {
+                        let socket = match UdpSocket::bind(&req.bind_addr).await {
+                            Ok(socket) => socket,
+                            Err(e) => {
+                                let _ = req.ready_tx.send(Err(e));
+                                return;
+                            }
+                        };
+                        tune(&socket);
+                        let (kcp_socket, handle, _accept_rx) =
+                            KcpSocket::new(Arc::new(socket), req.config);
+                        if req.ready_tx.send(Ok(handle)).is_err() {
+                            return;
+                        }
+                        // The caller registers its session on `handle` before
+                        // the driver processes a datagram (matching `dial`).
+                        let _ = req.go_rx.await;
+                        kcp_socket.run().await;
+                        let _ = req.done_tx.send(true);
+                    });
+                }
+            });
+        })?;
+    Ok(tx)
+}
+
+/// Bind a dial socket on a shared single-threaded dial-driver worker runtime,
+/// hand its handle back to the caller (which registers the session first),
+/// then run the driver task there for as long as it lives. The returned sender
+/// must be used to release the driver — dropping it unblocks the task too. The
+/// returned receiver resolves with `true` once `kcp_socket.run()` returns, so a
+/// caller can observe the driver and prove it does not leak.
 pub(crate) async fn dial_driver(
     bind_addr: &str,
     config: KcpConfig,
@@ -183,50 +279,18 @@ pub(crate) async fn dial_driver(
     oneshot::Sender<()>,
     oneshot::Receiver<bool>,
 )> {
-    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<std::io::Result<KcpSocketHandle>>(1);
+    let (ready_tx, ready_rx) = oneshot::channel::<std::io::Result<KcpSocketHandle>>();
     let (go_tx, go_rx) = oneshot::channel::<()>();
     let (done_tx, done_rx) = oneshot::channel::<bool>();
-    let bind_addr = bind_addr.to_string();
-    let thread = std::thread::Builder::new()
-        .name("frp-kcp-driver".to_string())
-        .spawn(move || {
-            let rt = match build_runtime() {
-                Ok(rt) => rt,
-                Err(e) => {
-                    let _ = ready_tx.send(Err(e));
-                    let _ = done_tx.send(false);
-                    return;
-                }
-            };
-            rt.block_on(async move {
-                let socket = match UdpSocket::bind(&bind_addr).await {
-                    Ok(socket) => socket,
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e));
-                        return;
-                    }
-                };
-                tune(&socket);
-                let (kcp_socket, handle, _accept_rx) = KcpSocket::new(Arc::new(socket), config);
-                if ready_tx.send(Ok(handle)).is_err() {
-                    return;
-                }
-                // The caller registers its session on `handle` before the
-                // driver processes a datagram (the same ordering the in-runtime
-                // spawn uses, see `dial`).
-                let _ = go_rx.await;
-                kcp_socket.run().await;
-            });
-            // The driver is done; tell whoever is watching the handle. A run it
-            // already handed to a sender worker may still be writing on this
-            // socket for up to one stall budget, so "done" means the receive
-            // loop has stopped, not that the socket is idle. The thread handle
-            // itself is detached on purpose — the driver stops itself (see
-            // `KcpSocket::run`), and joining here would block the caller's
-            // runtime on a thread that may outlive a dropped stream.
-            let _ = done_tx.send(true);
-        })?;
-    drop(thread);
-    let handle = handshake(ready_rx).await?;
+    DialDriverPool::get().dispatch(DialDriverRequest {
+        bind_addr: bind_addr.to_string(),
+        config,
+        ready_tx,
+        go_rx,
+        done_tx,
+    })?;
+    let handle = ready_rx
+        .await
+        .map_err(|_| std::io::Error::other("KCP dial driver worker exited before binding"))??;
     Ok((handle, go_tx, done_rx))
 }

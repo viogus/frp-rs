@@ -509,7 +509,7 @@ impl SnappyDecompressor {
                     // over the same bytes after decoding — Go frp's
                     // `crc(r.decoded[:n]) != checksum` order.
                     let out_start = out.len();
-                    out.resize(out_start + decompressed_len, 0);
+                    crate::buffer_pool::extend_zeroes(out, decompressed_len);
                     let mut decoder = snap::raw::Decoder::new();
                     let written = match decoder.decompress(
                         compressed,

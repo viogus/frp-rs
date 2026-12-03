@@ -184,13 +184,41 @@ impl<R: tokio::io::AsyncRead + Unpin> TunnelPacketReader<R> {
 /// Snappy compression before AES-128-CFB encryption when enabled.
 #[cfg(feature = "vnet")]
 #[allow(clippy::large_enum_variant)]
-pub(crate) enum TunnelPacketWriter<W: tokio::io::AsyncWrite + Unpin> {
+#[cfg(feature = "vnet")]
+enum TunnelWriterInner<W: tokio::io::AsyncWrite + Unpin> {
     Plain(W),
     Encrypted(CipherWriter<W>),
 }
 
+/// Writes length-prefixed IP packets to a `virtual_net` tunnel, applying
+/// Snappy compression before AES-128-CFB encryption when enabled while reusing
+/// internal scratch buffers across packets.
+#[cfg(feature = "vnet")]
+#[allow(clippy::large_enum_variant)]
+pub(crate) struct TunnelPacketWriter<W: tokio::io::AsyncWrite + Unpin> {
+    inner: TunnelWriterInner<W>,
+    frame_buf: Vec<u8>,
+    comp_buf: Vec<u8>,
+}
+
 #[cfg(feature = "vnet")]
 impl<W: tokio::io::AsyncWrite + Unpin> TunnelPacketWriter<W> {
+    pub(crate) fn plain(writer: W) -> Self {
+        Self {
+            inner: TunnelWriterInner::Plain(writer),
+            frame_buf: Vec::new(),
+            comp_buf: Vec::new(),
+        }
+    }
+
+    pub(crate) fn encrypted(writer: CipherWriter<W>) -> Self {
+        Self {
+            inner: TunnelWriterInner::Encrypted(writer),
+            frame_buf: Vec::new(),
+            comp_buf: Vec::new(),
+        }
+    }
+
     pub(crate) async fn write_packet(
         &mut self,
         packet: &[u8],
@@ -209,30 +237,41 @@ impl<W: tokio::io::AsyncWrite + Unpin> TunnelPacketWriter<W> {
                 format!("vnet packet too large: {len} > {MAX_VNET_MESSAGE}"),
             ));
         }
-        let mut frame = Vec::with_capacity(4 + len as usize);
-        frame.extend_from_slice(&len.to_le_bytes());
-        frame.extend_from_slice(packet);
+        self.frame_buf.clear();
+        self.frame_buf.reserve(4 + len as usize);
+        self.frame_buf.extend_from_slice(&len.to_le_bytes());
+        self.frame_buf.extend_from_slice(packet);
         if use_compression {
-            let mut compressed = Vec::new();
-            frp_core::encryption::compress_into(&frame, &mut compressed)
+            self.comp_buf.clear();
+            frp_core::encryption::compress_into(&self.frame_buf, &mut self.comp_buf)
                 .map_err(std::io::Error::other)?;
-            self.write_all(&compressed).await
+            let res = match &mut self.inner {
+                TunnelWriterInner::Plain(w) => w.write_all(&self.comp_buf).await,
+                TunnelWriterInner::Encrypted(w) => w.write_all(&self.comp_buf).await,
+            };
+            if self.comp_buf.capacity() > 65_536 {
+                self.comp_buf = Vec::new();
+            }
+            if self.frame_buf.capacity() > 65_536 {
+                self.frame_buf = Vec::new();
+            }
+            res
         } else {
-            self.write_all(&frame).await
-        }
-    }
-
-    pub(crate) async fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
-        match self {
-            Self::Plain(w) => w.write_all(data).await,
-            Self::Encrypted(w) => w.write_all(data).await,
+            let res = match &mut self.inner {
+                TunnelWriterInner::Plain(w) => w.write_all(&self.frame_buf).await,
+                TunnelWriterInner::Encrypted(w) => w.write_all(&self.frame_buf).await,
+            };
+            if self.frame_buf.capacity() > 65_536 {
+                self.frame_buf = Vec::new();
+            }
+            res
         }
     }
 
     pub(crate) async fn flush(&mut self) -> std::io::Result<()> {
-        match self {
-            Self::Plain(w) => w.flush().await,
-            Self::Encrypted(w) => w.flush().await,
+        match &mut self.inner {
+            TunnelWriterInner::Plain(w) => w.flush().await,
+            TunnelWriterInner::Encrypted(w) => w.flush().await,
         }
     }
 }
@@ -467,14 +506,14 @@ async fn run_virtual_net_plugin_work_conn(
         // Audit B2: OS-RNG failure (IV generation) ends this tunnel setup
         // instead of aborting the process.
         match CipherWriter::new(work_w, enc_key) {
-            Ok(w) => TunnelPacketWriter::Encrypted(w),
+            Ok(w) => TunnelPacketWriter::encrypted(w),
             Err(e) => {
                 warn!(error = %e, "vnet tunnel: IV generation failed");
                 return;
             }
         }
     } else {
-        TunnelPacketWriter::Plain(work_w)
+        TunnelPacketWriter::plain(work_w)
     };
     // Eagerly send the encrypted writer's IV so the peer's CipherReader can
     // proceed even before the first return packet arrives.

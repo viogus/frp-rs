@@ -1298,4 +1298,17 @@ mod proptest_fuzz {
                 data.len());
         }
     }
+
+    #[test]
+    fn duplicate_push_segments_deduplicate_acklist_before_flush() {
+        let mut kcp = Kcp::new(42, PacketWriter::default());
+        let pkt_a = make_push(42, 0, 123, 0, b"hi");
+        let pkt_b = make_push(42, 1, 123, 0, b"yo");
+        for _ in 0..2500 {
+            kcp.input(&pkt_a).unwrap();
+            kcp.input(&pkt_b).unwrap();
+        }
+        assert_eq!(kcp.acklist.len(), 2);
+        assert!(kcp.acklist.capacity() < 512);
+    }
 }

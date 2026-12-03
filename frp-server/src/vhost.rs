@@ -13,11 +13,17 @@ mod head;
 mod https;
 pub use https::{extract_sni_from_client_hello, run_vhost_https_listener};
 mod router;
+#[cfg(feature = "http-proxy")]
+use forward::resolve_vhost_route;
+#[cfg(all(test, feature = "http-proxy"))]
+use forward::transform_non_connect_vhost_head;
 #[cfg(test)]
 use forward::VhostForward;
 #[cfg(test)]
 use forward::{inject_vhost_request_headers, rewrite_host_header};
 use forward::{resolve_vhost_request, sanitize_rewrite_host, VhostResolveError};
+#[cfg(feature = "http-proxy")]
+use router::PrecompiledRequestHeaders;
 #[cfg(test)]
 use router::{find_matching_route, sort_by_longest_location};
 pub use router::{
@@ -861,6 +867,11 @@ pub async fn run_vhost_http_listener(
                 if state.tcp_keepalive > 0 {
                     frp_core::transport::set_keepalive(&stream, state.tcp_keepalive as u64);
                 }
+                frp_core::transport::set_send_recv_buffer(
+                    &stream,
+                    state.tcp_send_buffer_size,
+                    state.tcp_recv_buffer_size,
+                );
                 let state = state.clone();
 
                 tokio::spawn(async move {

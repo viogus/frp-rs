@@ -46,6 +46,7 @@ struct VisitorConnCtx {
     user: String,
     run_id: String,
     transport: VisitorTransportConfig,
+    derived_key: Option<[u8; 16]>,
     use_encryption: bool,
     use_compression: bool,
 }
@@ -96,6 +97,8 @@ pub(crate) async fn run_visitor_listener(config: VisitorListenerConfig) {
         dial_timeout_secs,
         keepalive_secs,
         connect_bind_addr,
+        tcp_send_buffer_size,
+        tcp_recv_buffer_size,
         disable_custom_tls_first_byte,
         tls_cert_file,
         tls_key_file,
@@ -195,6 +198,8 @@ pub(crate) async fn run_visitor_listener(config: VisitorListenerConfig) {
     // Round-17 audit C: the per-connection payload used to clone ~16 Strings
     // + a VisitorTransportConfig on every accepted connection. All of it is
     // loop-invariant — build once, share via Arc, clone the Arc per conn.
+    let derived_key = (use_encryption && !secret_key.is_empty())
+        .then(|| frp_core::encryption::derive_key(&secret_key));
     let conn_cfg = Arc::new(VisitorConnCtx {
         server_addr,
         server_port,
@@ -220,12 +225,15 @@ pub(crate) async fn run_visitor_listener(config: VisitorListenerConfig) {
             dial_timeout_secs,
             keepalive_secs,
             connect_bind_addr,
+            tcp_send_buffer_size,
+            tcp_recv_buffer_size,
             disable_custom_tls_first_byte,
             tls_cert_file,
             tls_key_file,
             tls_use_system_ca,
             v2,
         },
+        derived_key,
         use_encryption,
         use_compression,
     });
@@ -242,6 +250,11 @@ pub(crate) async fn run_visitor_listener(config: VisitorListenerConfig) {
         match listener.accept().await {
             Ok((user_conn, peer)) => {
                 frp_core::transport::set_nodelay(&user_conn);
+                frp_core::transport::set_send_recv_buffer(
+                    &user_conn,
+                    conn_cfg.transport.tcp_send_buffer_size,
+                    conn_cfg.transport.tcp_recv_buffer_size,
+                );
                 debug!(name = %conn_cfg.name, peer = %peer, "Visitor '{}': user connection from {}", conn_cfg.name, peer);
 
                 // Round-17 audit C: one Arc clone per connection instead of the
@@ -285,6 +298,7 @@ pub(crate) async fn run_visitor_listener(config: VisitorListenerConfig) {
                     let transport: &VisitorTransportConfig = &conn_cfg.transport;
                     let use_encryption = conn_cfg.use_encryption;
                     let use_compression = conn_cfg.use_compression;
+                    let derived_key = conn_cfg.derived_key;
                     let fallback_timeout_ms = conn_cfg.fallback_timeout_ms;
 
                     // Dial options for STCP fallback (fresh connections only).
@@ -333,14 +347,12 @@ pub(crate) async fn run_visitor_listener(config: VisitorListenerConfig) {
                                     return; // drops the user connection unbridged
                                 }
                                 info!(visitor_name = %visitor_name, "Visitor '{}': XTCP P2P connected", visitor_name);
-                                let use_enc = use_encryption && !sk.is_empty();
                                 let (user_r, user_w) = user_conn
                                     .take()
                                     .expect("user_conn set Some above, not yet consumed")
                                     .into_split();
                                 let (p2p_r, p2p_w) = tokio::io::split(&mut p2p_stream);
-                                if use_enc {
-                                    let key = frp_core::encryption::derive_key(sk);
+                                if let Some(key) = derived_key {
                                     if !bridge_until_cancelled(
                                         visitor_name,
                                         "XTCP encrypted P2P",
@@ -489,57 +501,16 @@ pub(crate) async fn run_visitor_listener(config: VisitorListenerConfig) {
                             return; // drops the user connection unbridged
                         }
 
-                        let user = user_conn;
-                        let (user_r, user_w) = user.into_split();
-                        let (srv_r, srv_w) = match split_work_conn_halves(server_conn) {
-                            Ok(pair) => pair,
-                            Err(e) => {
-                                warn!(visitor_name = %visitor_name, error = e, "Visitor '{}': STCP relay could not split server conn: {}", visitor_name, e);
-                                return;
-                            }
-                        };
-                        let use_enc_relay = use_encryption && !sk.is_empty();
-                        if use_enc_relay {
-                            let key = frp_core::encryption::derive_key(sk);
-                            if !bridge_until_cancelled(
-                                visitor_name,
-                                "STCP fallback encrypted relay",
-                                "shutting down, aborting STCP fallback encrypted relay",
-                                &conn_cancel,
-                                frp_core::bridge::bridge_encrypted(
-                                    user_r,
-                                    user_w,
-                                    srv_r,
-                                    srv_w,
-                                    &key,
-                                    use_compression,
-                                    vec![],
-                                    None,
-                                    None,
-                                    false,
-                                ),
-                            )
-                            .await
-                            {}
-                        } else {
-                            if !bridge_until_cancelled(
-                                visitor_name,
-                                "STCP fallback relay",
-                                "shutting down, aborting STCP fallback relay",
-                                &conn_cancel,
-                                frp_core::bridge::bridge_plain(
-                                    user_r,
-                                    user_w,
-                                    srv_r,
-                                    srv_w,
-                                    use_compression,
-                                    vec![],
-                                    None,
-                                ),
-                            )
-                            .await
-                            {}
-                        }
+                        relay_stcp_user_server(
+                            visitor_name,
+                            &conn_cancel,
+                            user_conn,
+                            server_conn,
+                            derived_key,
+                            use_compression,
+                            "STCP fallback",
+                        )
+                        .await;
                     } else {
                         // --- STCP relay path (TCP-based visitors) ---
                         // Handles: stcp. SUDP is routed to the dedicated UDP
@@ -624,57 +595,16 @@ pub(crate) async fn run_visitor_listener(config: VisitorListenerConfig) {
                             return; // drops the user connection unbridged
                         }
 
-                        let user = user_conn;
-                        let (user_r, user_w) = user.into_split();
-                        let (srv_r, srv_w) = match split_work_conn_halves(server_conn) {
-                            Ok(pair) => pair,
-                            Err(e) => {
-                                warn!(visitor_name = %visitor_name, error = e, "Visitor '{}': STCP relay could not split server conn: {}", visitor_name, e);
-                                return;
-                            }
-                        };
-                        let use_enc_relay = use_encryption && !sk.is_empty();
-                        if use_enc_relay {
-                            let key = frp_core::encryption::derive_key(sk);
-                            if !bridge_until_cancelled(
-                                visitor_name,
-                                "STCP encrypted relay",
-                                "shutting down, aborting STCP encrypted relay",
-                                &conn_cancel,
-                                frp_core::bridge::bridge_encrypted(
-                                    user_r,
-                                    user_w,
-                                    srv_r,
-                                    srv_w,
-                                    &key,
-                                    use_compression,
-                                    vec![],
-                                    None,
-                                    None,
-                                    false,
-                                ),
-                            )
-                            .await
-                            {}
-                        } else {
-                            if !bridge_until_cancelled(
-                                visitor_name,
-                                "STCP relay",
-                                "shutting down, aborting STCP relay",
-                                &conn_cancel,
-                                frp_core::bridge::bridge_plain(
-                                    user_r,
-                                    user_w,
-                                    srv_r,
-                                    srv_w,
-                                    use_compression,
-                                    vec![],
-                                    None,
-                                ),
-                            )
-                            .await
-                            {}
-                        }
+                        relay_stcp_user_server(
+                            visitor_name,
+                            &conn_cancel,
+                            user_conn,
+                            server_conn,
+                            derived_key,
+                            use_compression,
+                            "STCP",
+                        )
+                        .await;
                     }
                 });
             }
@@ -684,5 +614,92 @@ pub(crate) async fn run_visitor_listener(config: VisitorListenerConfig) {
                 break;
             }
         }
+    }
+}
+
+/// Bridge a local visitor `TcpStream` with an STCP/XTCP-fallback server work
+/// connection, using kernel `splice(2)` / pooled TCP on plain uncompressed raw
+/// TCP streams and falling back to split `AsyncRead`/`AsyncWrite` bridging
+/// otherwise.
+async fn relay_stcp_user_server(
+    visitor_name: &str,
+    conn_cancel: &CancellationToken,
+    user: tokio::net::TcpStream,
+    server_conn: IoStream,
+    derived_key: Option<[u8; 16]>,
+    use_compression: bool,
+    context: &str,
+) {
+    if let Some(key) = derived_key {
+        let (user_r, user_w) = user.into_split();
+        let (srv_r, srv_w) = match split_work_conn_halves(server_conn) {
+            Ok(pair) => pair,
+            Err(e) => {
+                warn!(visitor_name = %visitor_name, error = e, "Visitor '{}': STCP relay could not split server conn: {}", visitor_name, e);
+                return;
+            }
+        };
+        let closed = format!("{context} encrypted relay");
+        let abort = format!("shutting down, aborting {context} encrypted relay");
+        let _ = bridge_until_cancelled(
+            visitor_name,
+            &closed,
+            &abort,
+            conn_cancel,
+            frp_core::bridge::bridge_encrypted(
+                user_r,
+                user_w,
+                srv_r,
+                srv_w,
+                &key,
+                use_compression,
+                vec![],
+                None,
+                None,
+                false,
+            ),
+        )
+        .await;
+    } else if !use_compression && server_conn.try_tcp().is_some() {
+        let srv = server_conn
+            .into_tcp()
+            .expect("try_tcp confirmed raw TCP above");
+        let closed = format!("{context} relay");
+        let abort = format!("shutting down, aborting {context} relay");
+        let _ = bridge_until_cancelled(
+            visitor_name,
+            &closed,
+            &abort,
+            conn_cancel,
+            frp_core::bridge::relay_tcp_fast(user, srv),
+        )
+        .await;
+    } else {
+        let (user_r, user_w) = user.into_split();
+        let (srv_r, srv_w) = match split_work_conn_halves(server_conn) {
+            Ok(pair) => pair,
+            Err(e) => {
+                warn!(visitor_name = %visitor_name, error = e, "Visitor '{}': STCP relay could not split server conn: {}", visitor_name, e);
+                return;
+            }
+        };
+        let closed = format!("{context} relay");
+        let abort = format!("shutting down, aborting {context} relay");
+        let _ = bridge_until_cancelled(
+            visitor_name,
+            &closed,
+            &abort,
+            conn_cancel,
+            frp_core::bridge::bridge_plain(
+                user_r,
+                user_w,
+                srv_r,
+                srv_w,
+                use_compression,
+                vec![],
+                None,
+            ),
+        )
+        .await;
     }
 }

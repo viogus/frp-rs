@@ -268,12 +268,6 @@ impl SshListener {
 
             tracing::info!(peer_address = %peer_addr, "SSH connection from {}", peer_addr);
 
-            // SSH terminal traffic is the canonical small-message workload — disable Nagle.
-            frp_core::transport::set_nodelay(&stream);
-            if self.state.tcp_keepalive > 0 {
-                frp_core::transport::set_keepalive(&stream, self.state.tcp_keepalive as u64);
-            }
-
             let state = self.state.clone();
             let server_token = self.server_token.clone();
             let authorized_keys = self.authorized_keys.clone();
@@ -319,6 +313,17 @@ impl SshListener {
                     }
                 }
             };
+
+            // SSH terminal traffic is the canonical small-message workload — disable Nagle.
+            frp_core::transport::set_nodelay(&stream);
+            if self.state.tcp_keepalive > 0 {
+                frp_core::transport::set_keepalive(&stream, self.state.tcp_keepalive as u64);
+            }
+            frp_core::transport::set_send_recv_buffer(
+                &stream,
+                self.state.tcp_send_buffer_size,
+                self.state.tcp_recv_buffer_size,
+            );
 
             tokio::spawn(async move {
                 let _ssh_permit = ssh_permit;

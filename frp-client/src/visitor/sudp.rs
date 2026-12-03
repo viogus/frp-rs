@@ -77,6 +77,8 @@ pub(crate) async fn run_sudp_visitor_listener(config: VisitorListenerConfig) {
         dial_timeout_secs,
         keepalive_secs,
         connect_bind_addr,
+        tcp_send_buffer_size,
+        tcp_recv_buffer_size,
         disable_custom_tls_first_byte,
         tls_cert_file,
         tls_key_file,
@@ -107,6 +109,34 @@ pub(crate) async fn run_sudp_visitor_listener(config: VisitorListenerConfig) {
         .unwrap_or_else(|_| "0.0.0.0:0".parse().unwrap());
     info!(visitor_name = %name, local_addr = %bound, "SUDP visitor '{}' listening on {} (lazy tunnel: no server connection until first datagram)", name, bound);
 
+    let cancel = CancellationToken::new();
+    let _cancel_guard = cancel.clone().drop_guard();
+    {
+        let cancel_w = cancel.clone();
+        let shutdown_w = shutdown.clone();
+        tokio::spawn(async move {
+            if shutdown_w.load(Ordering::Relaxed) {
+                cancel_w.cancel();
+                return;
+            }
+            let mut iv = tokio::time::interval(Duration::from_millis(100));
+            iv.tick().await;
+            loop {
+                tokio::select! {
+                    _ = cancel_w.cancelled() => break,
+                    _ = iv.tick() => {
+                        if shutdown_w.load(Ordering::Relaxed) {
+                            cancel_w.cancel();
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+    let derived_key = (use_encryption && !secret_key.is_empty())
+        .then(|| frp_core::encryption::derive_key(&secret_key));
+
     // Go sudp.go uses capacity-1024 channels for both directions.
     let (send_tx, mut send_rx) = mpsc::channel::<msg::UDPPacket>(1024);
     let (read_tx, mut read_rx) = mpsc::channel::<msg::UDPPacket>(1024);
@@ -120,12 +150,17 @@ pub(crate) async fn run_sudp_visitor_listener(config: VisitorListenerConfig) {
     let _reader_task = {
         let socket_r = socket.clone();
         let shutdown_r = shutdown.clone();
+        let cancel_r = cancel.clone();
         let name_r = name.clone();
         tokio::spawn(async move {
             loop {
+                if cancel_r.is_cancelled() || shutdown_r.load(Ordering::Relaxed) {
+                    info!(visitor_name = %name_r, "SUDP visitor '{}' reader shutting down", name_r);
+                    break;
+                }
                 tokio::select! {
                     biased;
-                    _ = wait_sudp_shutdown(&shutdown_r) => {
+                    _ = cancel_r.cancelled() => {
                         info!(visitor_name = %name_r, "SUDP visitor '{}' reader shutting down", name_r);
                         break;
                     }
@@ -153,6 +188,7 @@ pub(crate) async fn run_sudp_visitor_listener(config: VisitorListenerConfig) {
                                 } else {
                                     warn!(visitor_name = %name_r, "SUDP visitor '{}': UDPPacket without remote_addr, dropping", name_r);
                                 }
+                                frp_core::udp_binary::udp_payload_pool_push(up.content);
                             }
                             None => {
                                 debug!(visitor_name = %name_r, "SUDP visitor '{}' read channel closed", name_r);
@@ -172,15 +208,20 @@ pub(crate) async fn run_sudp_visitor_listener(config: VisitorListenerConfig) {
         let socket_l = socket.clone();
         let send_tx_l = send_tx.clone();
         let shutdown_l = shutdown.clone();
+        let cancel_l = cancel.clone();
         let name_l = name.clone();
         tokio::spawn(async move {
             let mut buf = vec![0u8; 65535];
             loop {
+                if cancel_l.is_cancelled() || shutdown_l.load(Ordering::Relaxed) {
+                    info!(visitor_name = %name_l, "SUDP visitor '{}' listener shutting down", name_l);
+                    break;
+                }
                 // Deliberately NOT biased: under heavy local UDP traffic the
                 // recv_from branch would always be ready and starve the
                 // shutdown poll.
                 tokio::select! {
-                    _ = wait_sudp_shutdown(&shutdown_l) => {
+                    _ = cancel_l.cancelled() => {
                         info!(visitor_name = %name_l, "SUDP visitor '{}' listener shutting down", name_l);
                         break;
                     }
@@ -188,8 +229,10 @@ pub(crate) async fn run_sudp_visitor_listener(config: VisitorListenerConfig) {
                         match result {
                             Ok((n, src)) => {
                                 debug!(visitor_name = %name_l, byte_count = n, src_addr = %src, "SUDP visitor '{}': received {} bytes from local {}", name_l, n, src);
+                                let mut content = frp_core::udp_binary::udp_payload_pool_pop(n);
+                                content.extend_from_slice(&buf[..n]);
                                 let pkt = msg::UDPPacket {
-                                    content: buf[..n].to_vec(),
+                                    content,
                                     local_addr: None, // SUDP: local_addr is always None (Go sudp.go)
                                     remote_addr: Some(msg::UdpAddr {
                                         ip: src.ip().to_string(),
@@ -222,6 +265,8 @@ pub(crate) async fn run_sudp_visitor_listener(config: VisitorListenerConfig) {
         dial_timeout_secs,
         keepalive_secs,
         connect_bind_addr,
+        tcp_send_buffer_size,
+        tcp_recv_buffer_size,
         disable_custom_tls_first_byte,
         tls_cert_file,
         tls_key_file,
@@ -234,7 +279,7 @@ pub(crate) async fn run_sudp_visitor_listener(config: VisitorListenerConfig) {
     // While the worker runs it consumes further datagrams. When the worker
     // exits (disconnect / 60s idle timeout) we return to the wait state and
     // the next datagram reconnects (Go sudp.go Run()/worker()).
-    let mut first_pkt = match sudp_next_datagram(&mut send_rx, &shutdown, &name).await {
+    let mut first_pkt = match sudp_next_datagram(&mut send_rx, &shutdown, &cancel, &name).await {
         Some(p) => p,
         None => {
             debug!(visitor_name = %name, "SUDP visitor '{}' send channel closed (listener exited)", name);
@@ -243,7 +288,7 @@ pub(crate) async fn run_sudp_visitor_listener(config: VisitorListenerConfig) {
     };
 
     loop {
-        if shutdown.load(Ordering::Relaxed) {
+        if cancel.is_cancelled() || shutdown.load(Ordering::Relaxed) {
             info!(visitor_name = %name, "SUDP visitor '{}' shutting down", name);
             return;
         }
@@ -270,7 +315,7 @@ pub(crate) async fn run_sudp_visitor_listener(config: VisitorListenerConfig) {
             Some(conn) => conn,
             None => {
                 warn!(visitor_name = %name, "SUDP visitor '{}': tunnel connect failed; dropping packet and waiting for the next datagram", name);
-                match sudp_next_datagram(&mut send_rx, &shutdown, &name).await {
+                match sudp_next_datagram(&mut send_rx, &shutdown, &cancel, &name).await {
                     Some(p) => {
                         first_pkt = p;
                         continue;
@@ -286,16 +331,16 @@ pub(crate) async fn run_sudp_visitor_listener(config: VisitorListenerConfig) {
             read_tx.clone(),
             &name,
             &shutdown,
-            use_encryption,
+            &cancel,
+            derived_key,
             use_compression,
-            &secret_key,
             v2,
             &udp_packet_codec,
         )
         .await;
         // Worker ended (disconnect / idle timeout): back to the wait state.
         debug!(visitor_name = %name, "SUDP visitor '{}': tunnel closed, waiting for the next datagram to reconnect", name);
-        match sudp_next_datagram(&mut send_rx, &shutdown, &name).await {
+        match sudp_next_datagram(&mut send_rx, &shutdown, &cancel, &name).await {
             Some(p) => first_pkt = p,
             None => return,
         }
@@ -312,11 +357,16 @@ pub(crate) async fn run_sudp_visitor_listener(config: VisitorListenerConfig) {
 async fn sudp_next_datagram(
     send_rx: &mut mpsc::Receiver<msg::UDPPacket>,
     shutdown: &Arc<AtomicBool>,
+    cancel: &CancellationToken,
     name: &str,
 ) -> Option<msg::UDPPacket> {
+    if cancel.is_cancelled() || shutdown.load(Ordering::Relaxed) {
+        info!(visitor_name = %name, "SUDP visitor '{}' shutting down", name);
+        return None;
+    }
     tokio::select! {
         biased;
-        _ = wait_sudp_shutdown(shutdown) => {
+        _ = cancel.cancelled() => {
             info!(visitor_name = %name, "SUDP visitor '{}' shutting down", name);
             None
         }
@@ -464,9 +514,9 @@ async fn run_sudp_worker(
     read_tx: mpsc::Sender<msg::UDPPacket>,
     visitor_name: &str,
     shutdown: &Arc<AtomicBool>,
-    use_encryption: bool,
+    cancel: &CancellationToken,
+    enc_key: Option<[u8; 16]>,
     use_compression: bool,
-    secret_key: &str,
     v2: bool,
     udp_packet_codec: &str,
 ) {
@@ -491,8 +541,6 @@ async fn run_sudp_worker(
     // the inner layer, CFB the outer — write plaintext → snappy → CFB →
     // socket. The V1 frame protocol (read_msg_v1/write_msg_v1) then runs over
     // the wrapped stream.
-    let use_enc = use_encryption && !secret_key.is_empty();
-    let enc_key = use_enc.then(|| frp_core::encryption::derive_key(secret_key));
     let srv_r: BoxedReadHalf = if use_compression {
         let inner: BoxedReadHalf = if let Some(key) = enc_key {
             Box::new(frp_core::cipher_stream::CipherReader::new(srv_r, key))
@@ -542,32 +590,32 @@ async fn run_sudp_worker(
     // `serde_json` Vec per datagram (perf audit TOP 2).
     let mut wire_scratch: Vec<u8> = Vec::new();
     // The first packet (which triggered the connect) is written immediately.
+    let first_msg = FrpMessage::UDPPacket(first_pkt);
     let first_write = if v2 {
         write_msg_v2_with_udp_codec(
             &mut srv_w,
-            &FrpMessage::UDPPacket(first_pkt),
+            &first_msg,
             udp_codec_opt,
             false,
             &mut wire_scratch,
         )
         .await
     } else {
-        write_v1_frame_scratch(
-            &mut srv_w,
-            &FrpMessage::UDPPacket(first_pkt),
-            &mut wire_scratch,
-        )
-        .await
+        write_v1_frame_scratch(&mut srv_w, &first_msg, &mut wire_scratch).await
     };
+    if let FrpMessage::UDPPacket(used) = first_msg {
+        frp_core::udp_binary::udp_payload_pool_push(used.content);
+    }
     if let Err(e) = first_write {
         warn!(visitor_name = %visitor_name, error = %e, "SUDP visitor '{}': write first UDPPacket failed: {}", visitor_name, e);
         return;
     }
     // Go sudp.go: a 60s idle tunnel (no traffic either way) tears down and
-    // the next datagram reconnects. Deadline is reset on every activity —
-    // NOT a fresh sleep() per loop iteration, which would never fire (the
-    // 100ms shutdown poll would always win the select and restart it).
-    let mut idle_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    // the next datagram reconnects. One pinned Sleep timer is reset on activity
+    // rather than recreating `sleep_until` on every select iteration.
+    let idle_sleep =
+        tokio::time::sleep_until(tokio::time::Instant::now() + Duration::from_secs(60));
+    tokio::pin!(idle_sleep);
     // Dedicated frame-read task (audit round-8 F13): the read owns `srv_r`
     // exclusively, so a frame that is only partially read when the local
     // branch wins the select below is never discarded — the old
@@ -577,6 +625,7 @@ async fn run_sudp_worker(
     // or after a read error, and its end reaches the loop via the channel.
     let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel(8);
     let shutdown_task = shutdown.clone();
+    let cancel_task = cancel.clone();
     let udp_codec_owned = udp_codec_opt.map(str::to_string);
     let reader_handle = tokio::spawn(async move {
         let mut srv_r = srv_r;
@@ -584,8 +633,12 @@ async fn run_sudp_worker(
         // alloc per UDP packet).
         let mut scratch = Vec::new();
         loop {
+            if cancel_task.is_cancelled() || shutdown_task.load(Ordering::Relaxed) {
+                break;
+            }
             tokio::select! {
-                _ = wait_sudp_shutdown(&shutdown_task) => break,
+                biased;
+                _ = cancel_task.cancelled() => break,
                 res = async {
                     if v2 {
                         read_msg_v2_with_udp_codec(&mut srv_r, udp_codec_owned.as_deref(), &mut scratch).await
@@ -616,11 +669,7 @@ async fn run_sudp_worker(
     // audit round 8.)
     let _reader_guard = SudpReaderAbort(reader_handle);
     loop {
-        // Fast-path shutdown check: the 100ms wait_sudp_shutdown poll below
-        // can be starved under sustained bidirectional traffic (unbiased
-        // select picks among ready branches), so check the flag directly on
-        // every iteration.
-        if shutdown.load(Ordering::Relaxed) {
+        if cancel.is_cancelled() || shutdown.load(Ordering::Relaxed) {
             info!(visitor_name = %visitor_name, "SUDP visitor '{}' shutting down", visitor_name);
             break;
         }
@@ -628,11 +677,11 @@ async fn run_sudp_worker(
         // flood) must not starve the read side (return traffic), and the
         // idle/shutdown branches must stay reachable.
         tokio::select! {
-            _ = wait_sudp_shutdown(shutdown) => {
+            _ = cancel.cancelled() => {
                 info!(visitor_name = %visitor_name, "SUDP visitor '{}' shutting down", visitor_name);
                 break;
             }
-            _ = tokio::time::sleep_until(idle_deadline) => {
+            _ = &mut idle_sleep => {
                 debug!(visitor_name = %visitor_name, "SUDP visitor '{}': 60s idle timeout, closing tunnel", visitor_name);
                 break;
             }
@@ -640,28 +689,58 @@ async fn run_sudp_worker(
                 match pkt {
                     Some(p) => {
                         let write = if v2 {
-                            write_msg_v2_with_udp_codec(
-                                &mut srv_w,
-                                &FrpMessage::UDPPacket(p),
-                                udp_codec_opt,
-                                false,
-                                &mut wire_scratch,
-                            )
-                            .await
+                            let mut next = Some(p);
+                            let mut written = 0usize;
+                            let mut write_err = None;
+                            while let Some(pkt_item) = next {
+                                let pkt_msg = FrpMessage::UDPPacket(pkt_item);
+                                let res = write_msg_v2_with_udp_codec(
+                                    &mut srv_w,
+                                    &pkt_msg,
+                                    udp_codec_opt,
+                                    true,
+                                    &mut wire_scratch,
+                                )
+                                .await;
+                                if let FrpMessage::UDPPacket(used) = pkt_msg {
+                                    frp_core::udp_binary::udp_payload_pool_push(used.content);
+                                }
+                                if let Err(e) = res {
+                                    write_err = Some(e);
+                                    break;
+                                }
+                                written += 1;
+                                next = if written < 16 {
+                                    send_rx.try_recv().ok()
+                                } else {
+                                    None
+                                };
+                            }
+                            match write_err {
+                                Some(e) => Err(e),
+                                None => tokio::io::AsyncWriteExt::flush(&mut srv_w)
+                                    .await
+                                    .map_err(|e| frp_core::Error::Protocol(format!("flush after write_msg_v2: {e}").into())),
+                            }
                         } else {
                             // V1 JSON: reuse the loop's shared scratch.
-                            write_v1_frame_scratch(
+                            let pkt_msg = FrpMessage::UDPPacket(p);
+                            let write = write_v1_frame_scratch(
                                 &mut srv_w,
-                                &FrpMessage::UDPPacket(p),
+                                &pkt_msg,
                                 &mut wire_scratch,
                             )
-                            .await
+                            .await;
+                            if let FrpMessage::UDPPacket(used) = pkt_msg {
+                                frp_core::udp_binary::udp_payload_pool_push(used.content);
+                            }
+                            write
                         };
                         if let Err(e) = write {
                             debug!(visitor_name = %visitor_name, error = %e, "SUDP visitor '{}': write UDPPacket failed: {}", visitor_name, e);
                             break;
                         }
-                        idle_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+                        idle_sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(60));
                     }
                     None => {
                         debug!(visitor_name = %visitor_name, "SUDP visitor '{}': send channel closed", visitor_name);
@@ -672,7 +751,7 @@ async fn run_sudp_worker(
             msg = frame_rx.recv() => {
                 match msg {
                     Some(Ok(FrpMessage::UDPPacket(up))) => {
-                        idle_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+                        idle_sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(60));
                         if read_tx.send(up).await.is_err() {
                             debug!(visitor_name = %visitor_name, "SUDP visitor '{}': reader loop dropped", visitor_name);
                             break;
@@ -704,15 +783,5 @@ struct SudpReaderAbort(tokio::task::JoinHandle<()>);
 impl Drop for SudpReaderAbort {
     fn drop(&mut self) {
         self.0.abort();
-    }
-}
-
-/// Polls `shutdown` every 100ms until it is set.
-async fn wait_sudp_shutdown(shutdown: &Arc<AtomicBool>) {
-    loop {
-        if shutdown.load(Ordering::Relaxed) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }

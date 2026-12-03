@@ -72,6 +72,11 @@ impl Service {
                                         ws_state.tcp_keepalive as u64,
                                     );
                                 }
+                                frp_core::transport::set_send_recv_buffer(
+                                    &stream,
+                                    ws_state.tcp_send_buffer_size,
+                                    ws_state.tcp_recv_buffer_size,
+                                );
                                 info!(addr = %addr, "New WebSocket connection from {}", addr);
                                 let state = ws_state.clone();
                                 spawn_boxed(Box::pin(async move {
@@ -159,7 +164,7 @@ impl Service {
 
                                                         ..Default::default()
                                                         };
-                                                        match mux::server_mux(IoStream::Tls(Box::new(tls_stream), addr), &mux_cfg, accept_deadline).await {
+                                                        match mux::server_mux_iostream(IoStream::Tls(Box::new(tls_stream), addr), &mux_cfg, accept_deadline).await {
                                                             Ok((control_stream, incoming)) => {
                                                                 let mut io = IoStream::Yamux(control_stream);
                                                                 tracing::info!(addr = ?addr, "Yamux over WS+TLS session established for {:?}", addr);
@@ -243,7 +248,7 @@ impl Service {
 
                                                 ..Default::default()
                                                 };
-                                                match mux::server_mux(stream, &mux_cfg, accept_deadline).await {
+                                                match mux::server_mux_iostream(stream, &mux_cfg, accept_deadline).await {
                                                     Ok((control_stream, incoming)) => {
                                                         let mut io = IoStream::Yamux(control_stream);
                                                         tracing::info!(addr = ?addr, "Yamux over WebSocket session established for {:?}", addr);
@@ -513,7 +518,7 @@ impl Service {
 
                                                     ..Default::default()
                                                     };
-                                                    match frp_core::mux::server_mux(tls_io, &mux_cfg, accept_deadline).await {
+                                                    match frp_core::mux::server_mux_iostream(tls_io, &mux_cfg, accept_deadline).await {
                                                         Ok((control_stream, incoming)) => {
                                                             let mut io = frp_core::transport::IoStream::Yamux(control_stream);
                                                             tracing::info!(peer = %peer, "KCP TLS+yamux session established for {}", peer);
@@ -725,7 +730,7 @@ impl Service {
 
                                             ..Default::default()
                                             };
-                                            match frp_core::mux::server_mux(stream, &mux_cfg, accept_deadline).await {
+                                            match frp_core::mux::server_mux_iostream(stream, &mux_cfg, accept_deadline).await {
                                                 Ok((control_stream, incoming)) => {
                                                     let mut io = frp_core::transport::IoStream::Yamux(control_stream);
                                                     tracing::info!(peer = %peer, "KCP yamux session established for {}", peer);

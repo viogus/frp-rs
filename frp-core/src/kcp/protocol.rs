@@ -429,6 +429,7 @@ impl<Output> Kcp<Output> {
                 .expect("rcv_buf non-empty — while !is_empty() loop guard");
             self.rcv_queue.push_back(seg);
         }
+        Self::shrink_empty_queue(&mut self.rcv_buf);
     }
 
     /// Receive data from the buffer.
@@ -460,6 +461,7 @@ impl<Output> Kcp<Output> {
         debug_assert_eq!(cur.position() as usize, peeksize);
 
         self.move_buf();
+        Self::shrink_empty_queue(&mut self.rcv_queue);
 
         // Fast recover: tell the remote our window size.
         if self.rcv_queue.len() < self.rcv_wnd as usize && recover {
@@ -614,6 +616,7 @@ impl<Output> Kcp<Output> {
             Some(seg) => seg.sn,
             None => self.snd_nxt,
         };
+        Self::shrink_empty_queue(&mut self.snd_buf);
     }
 
     fn parse_ack(&mut self, sn: u32) {
@@ -683,7 +686,36 @@ impl<Output> Kcp<Output> {
     }
 
     #[inline]
+    fn shrink_empty_queue<T>(q: &mut VecDeque<T>) {
+        const QUEUE_SHRINK_TRIGGER: usize = 512;
+        const QUEUE_RETAIN_CAP: usize = 128;
+        if q.is_empty() && q.capacity() > QUEUE_SHRINK_TRIGGER {
+            q.shrink_to(QUEUE_RETAIN_CAP);
+        }
+    }
+
+    #[inline]
     fn ack_push(&mut self, sn: u32, ts: u32) {
+        const ACKLIST_TAIL_SCAN: usize = 16;
+        if self
+            .acklist
+            .iter()
+            .rev()
+            .take(ACKLIST_TAIL_SCAN)
+            .any(|&item| item == (sn, ts))
+        {
+            return;
+        }
+        if self.acklist.len() > ACKLIST_TAIL_SCAN
+            && self
+                .acklist
+                .iter()
+                .rev()
+                .skip(ACKLIST_TAIL_SCAN)
+                .any(|&item| item == (sn, ts))
+        {
+            return;
+        }
         self.acklist.push_back((sn, ts));
     }
 
@@ -1169,6 +1201,7 @@ impl<Output: Write> Kcp<Output> {
             segment.encode(&mut self.buf);
         }
         self.acklist.clear();
+        Self::shrink_empty_queue(&mut self.acklist);
 
         Ok(())
     }
@@ -1258,6 +1291,7 @@ impl<Output: Write> Kcp<Output> {
                 None => break,
             }
         }
+        Self::shrink_empty_queue(&mut self.snd_queue);
 
         // Fast-resend threshold.
         let resent = if self.fastresend > 0 {

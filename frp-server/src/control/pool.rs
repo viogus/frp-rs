@@ -251,13 +251,7 @@ where
         // Proactive replenish: tell client to send replacement work conn.
         // Matches Go frp v0.70 GetWorkConn which always sends ReqWorkConn
         // after consuming from the pool channel (server/control.go:264).
-        if let Err(e) = write_ctl_msg(
-            writer,
-            &FrpMessage::ReqWorkConn(msg::ReqWorkConn {}),
-            ctx.v2,
-        )
-        .await
-        {
+        if let Err(e) = super::write_req_work_conn(writer, ctx.v2).await {
             warn!(error = %e, "Failed to send ReqWorkConn for pool replenish: {}", e);
             return Err(());
         }
@@ -283,13 +277,7 @@ where
         );
     } else {
         ctx.state.pool.misses.fetch_add(1, Ordering::Relaxed);
-        if let Err(e) = write_ctl_msg(
-            writer,
-            &FrpMessage::ReqWorkConn(msg::ReqWorkConn {}),
-            ctx.v2,
-        )
-        .await
-        {
+        if let Err(e) = super::write_req_work_conn(writer, ctx.v2).await {
             warn!(error = %e, "Failed to send ReqWorkConn: {}", e);
             return Err(());
         }
@@ -372,7 +360,7 @@ pub(crate) struct NatHoleWorkConnParams<'a> {
 ///
 /// NOTE: Go frp v0.70.1 server only writes NatHoleSid on the work connection
 /// (no StartWorkConn). See /tmp/frp-source/server/proxy/xtcp.go:88-92.
-/// The Rust frpc currently expects StartWorkConn first (frp-client/src/work_conn.rs:767),
+/// The Rust frpc currently expects StartWorkConn first (frp-client/src/work_conn.rs:806),
 /// so Go frps → Rust frpc XTCP is NOT compatible for the provider side.
 /// Rust frps sends both StartWorkConn (Rust frpc compat) + NatHoleSid
 /// (Go frpc compat) to support both.
@@ -1018,13 +1006,7 @@ pub(crate) async fn handle_udp_work_conn<W: AsyncWriteExt + Unpin>(
         return Ok(());
     }
     debug!(proxy_name = %proxy_name, "UDP proxy '{}' needs work connection", proxy_name);
-    if let Err(e) = write_ctl_msg(
-        writer,
-        &FrpMessage::ReqWorkConn(msg::ReqWorkConn {}),
-        ctx.v2,
-    )
-    .await
-    {
+    if let Err(e) = super::write_req_work_conn(writer, ctx.v2).await {
         warn!(error = %e, "Failed to send ReqWorkConn for UDP: {}", e);
         return Err(());
     }

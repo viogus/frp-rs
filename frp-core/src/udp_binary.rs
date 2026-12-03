@@ -719,19 +719,50 @@ fn parse_udp_packet_header(body: &[u8]) -> Result<DecodedHeader, String> {
 /// the take path to be reachable at all.
 pub const TAKE_PAYLOAD_THRESHOLD: usize = 32 * 1024;
 
+const UDP_SMALL_PAYLOAD_MAX: usize = 4096;
+const UDP_PAYLOAD_POOL_CAP: usize = 256;
+
+static UDP_PAYLOAD_POOL: std::sync::LazyLock<crossbeam_queue::ArrayQueue<Vec<u8>>> =
+    std::sync::LazyLock::new(|| crossbeam_queue::ArrayQueue::new(UDP_PAYLOAD_POOL_CAP));
+
+/// Borrow a pooled small UDP payload buffer (`<= 4 KiB`) or allocate one.
+pub fn udp_payload_pool_pop(min_cap: usize) -> Vec<u8> {
+    if min_cap <= UDP_SMALL_PAYLOAD_MAX {
+        if let Some(mut v) = UDP_PAYLOAD_POOL.pop() {
+            v.clear();
+            v.reserve(min_cap);
+            return v;
+        }
+    }
+    Vec::with_capacity(min_cap.max(2048))
+}
+
+/// Return a small UDP payload buffer (`<= 4 KiB` capacity) for reuse.
+pub fn udp_payload_pool_push(mut buf: Vec<u8>) {
+    if buf.capacity() == 0 || buf.capacity() > UDP_SMALL_PAYLOAD_MAX {
+        return;
+    }
+    buf.clear();
+    let _ = UDP_PAYLOAD_POOL.push(buf);
+}
+
 /// Copy-or-take the payload out of a decoded body.
 ///
 /// Steady-state path (review finding M2): copy the payload out and keep
-/// `body` in the caller's loop — no per-packet pool-buffer churn (one small
-/// payload copy remains; large datagrams move the buffer into the packet
-/// instead of copying). Only for payloads ≥ [`TAKE_PAYLOAD_THRESHOLD`] is
-/// the buffer moved into the packet; that buffer then never returns to the
-/// pool, so the pool drains at most one buffer per large datagram —
-/// acceptable, they are the rare case (UDP payloads are typically ≤
-/// 1.5 KiB MTU-sized).
+/// `body` in the caller's loop — no per-packet pool-buffer churn; small
+/// payloads (`<= 4 KiB`) reuse buffers from `UDP_PAYLOAD_POOL` so steady-state
+/// UDP forwarding stays allocation-free while `BUFFER_POOL` remains untouched.
+/// Only for payloads ≥ [`TAKE_PAYLOAD_THRESHOLD`] is the buffer moved into
+/// the packet.
 fn take_or_copy_payload(body: &mut Vec<u8>, payload_len: usize, payload_offset: usize) -> Vec<u8> {
     if payload_len < TAKE_PAYLOAD_THRESHOLD {
-        body[payload_offset..payload_offset + payload_len].to_vec()
+        if payload_len <= UDP_SMALL_PAYLOAD_MAX {
+            let mut out = udp_payload_pool_pop(payload_len);
+            out.extend_from_slice(&body[payload_offset..payload_offset + payload_len]);
+            out
+        } else {
+            body[payload_offset..payload_offset + payload_len].to_vec()
+        }
     } else {
         // The trailing-bytes check guarantees `payload_offset + payload_len
         // == body.len()`, so the payload is exactly the buffer tail: move it

@@ -366,6 +366,11 @@ pub async fn run_tcpmux_listener(
         if state.tcp_keepalive > 0 {
             frp_core::transport::set_keepalive(&stream, state.tcp_keepalive as u64);
         }
+        frp_core::transport::set_send_recv_buffer(
+            &stream,
+            state.tcp_send_buffer_size,
+            state.tcp_recv_buffer_size,
+        );
         let state = state.clone();
 
         tokio::spawn(async move {

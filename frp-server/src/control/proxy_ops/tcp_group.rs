@@ -42,10 +42,6 @@ pub(super) async fn tcp_group_listener(
             result = listener.accept() => {
                 match result {
                     Ok((conn, _addr)) => {
-                        frp_core::transport::set_nodelay(&conn);
-                        if state.tcp_keepalive > 0 {
-                            frp_core::transport::set_keepalive(&conn, state.tcp_keepalive as u64);
-                        }
                         // Check if group still has members before dispatching
                         if state.proxy_manager.group_len(&group_name).await == 0 {
                             info!(group = %group_name, "TCP group '{}' has no members, stopping listener", group_name);
@@ -104,6 +100,18 @@ pub(super) async fn tcp_group_listener(
                                 .get(&backend_run_id)
                                 .map(|c| c.tx.clone());
                             if let Some(tx) = ctl_tx {
+                                frp_core::transport::set_nodelay(&conn);
+                                if state.tcp_keepalive > 0 {
+                                    frp_core::transport::set_keepalive(
+                                        &conn,
+                                        state.tcp_keepalive as u64,
+                                    );
+                                }
+                                frp_core::transport::set_send_recv_buffer(
+                                    &conn,
+                                    state.tcp_send_buffer_size,
+                                    state.tcp_recv_buffer_size,
+                                );
                                 // send().await: same backpressure rationale as
                                 // listen_and_proxy — the group accept loop
                                 // stalls until the backend control handler
