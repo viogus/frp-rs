@@ -866,7 +866,7 @@ pub fn frps_binary() -> String {
 }
 
 /// The listener line `frp-server/src/dashboard.rs` emits **after** its
-/// `TcpListener::bind` succeeds (`frp-server/src/dashboard.rs:3181` plain, `:3168` TLS). It is
+/// `TcpListener::bind` succeeds (`frp-server/src/dashboard.rs:3184` plain, `:3171` TLS). It is
 /// a plain byte string in a `--features dashboard` artifact and absent from a
 /// no-dashboard one — measured at the head of `fix/harness-hazards` across
 /// `cargo test -p frps`: `grep -ac` 1 → 0 and `strings | grep -c` 2 → 0 (the

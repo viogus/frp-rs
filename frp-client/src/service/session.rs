@@ -773,13 +773,59 @@ impl Service {
             .unwrap_or_default();
         let server_scopes = self.server_auth_scopes.read().await.clone();
 
+        #[cfg(feature = "quic")]
+        let wc_quic_conn = quic_conn.clone();
+        #[cfg(not(feature = "quic"))]
+        let wc_quic_conn = ();
+
+        let wc_session = Arc::new(crate::work_conn::WorkConnSessionConfig {
+            server_addr: wc_server_addr,
+            server_port: wc_server_port,
+            protocol: protocol.clone(),
+            run_id: run_id.clone(),
+            proxy_info_map: self.proxy_info_map.clone(),
+            enc_key: self.encryption_key,
+            auth_cfg: self.auth_cfg.clone(),
+            tls_enable: wc_tls_enable,
+            tls_server_name: wc_tls_server_name,
+            tls_ca_file: wc_tls_ca_file,
+            tls_skip_verify: cfg_local.tls_skip_verify,
+            tls_use_system_ca: wc_tls_use_system_ca,
+            tls_cert_file: wc_tls_cert_file,
+            tls_key_file: wc_tls_key_file,
+            dns_server: wc_dns_server,
+            yamux: yamux.clone(),
+            quic_conn: wc_quic_conn,
+            v2,
+            oidc_client: self.oidc_client.clone(),
+            udp_packet_size: wc_udp_packet_size,
+            proxy_metrics: self.proxy_metrics.clone(),
+            client_auth_scopes: client_scopes.clone(),
+            server_auth_scopes: server_scopes.clone(),
+            disable_custom_tls_first_byte: wc_disable_custom_tls_first_byte,
+            keepalive_secs: wc_keepalive_secs,
+            tcp_send_buffer_size: cfg_local.tcp_send_buffer_size,
+            tcp_recv_buffer_size: cfg_local.tcp_recv_buffer_size,
+            kcp_dead_link: wc_kcp_dead_link,
+            kcp_liveness_probe: wc_kcp_liveness_probe,
+            kcp_sender_thread: wc_kcp_sender_thread,
+            bind_addr: wc_bind_addr,
+            proxy_url: wc_proxy_url,
+            dial_timeout_secs: wc_dial_timeout_secs,
+            xtcp_tx: self.xtcp_tx.clone(),
+            session_alive: session_alive.clone(),
+            udp_packet_codec: udp_codec.clone(),
+            #[cfg(feature = "vnet")]
+            vnet_controller: self.vnet_controller.clone(),
+            #[cfg(feature = "vnet")]
+            vnet_tun_tx: self.vnet_tun_tx.clone(),
+        });
+
         Ok(Some(SessionCtx {
             control_stream: Some(control_stream),
             run_id,
             yamux,
             v2,
-            #[cfg(feature = "quic")]
-            quic_conn,
             ping_interval,
             ping_retry_backoff: None,
             last_pong,
@@ -787,26 +833,8 @@ impl Service {
             hb_timeout_dur,
             hb_watchdog_active,
             session_alive,
-            wc_server_addr,
-            wc_server_port,
-            wc_tls_enable,
-            wc_tls_server_name,
-            wc_tls_ca_file,
-            wc_tls_use_system_ca,
-            wc_tls_cert_file,
-            wc_tls_key_file,
-            wc_dns_server,
-            wc_udp_packet_size,
+            wc_session: Some(wc_session),
             wc_udp_packet_codec: udp_codec,
-            wc_disable_custom_tls_first_byte,
-            wc_keepalive_secs,
-            wc_kcp_dead_link,
-            wc_kcp_liveness_probe,
-            wc_kcp_sender_thread,
-            wc_bind_addr,
-            wc_proxy_url,
-            wc_dial_timeout_secs,
-            protocol: protocol.clone(),
             client_scopes,
             server_scopes,
             shutdown_flag: Arc::new(AtomicBool::new(false)),
@@ -823,7 +851,7 @@ impl Service {
             reader: None,
             visitor_shutdown: None,
             visitor_handles: Vec::new(),
-            work_conn_handles: Vec::new(),
+            work_conn_handles: tokio::task::JoinSet::new(),
             control_writer_handle: None,
             pending_xtcp: std::collections::HashMap::new(),
             xtcp_sockets: Default::default(),
@@ -1274,26 +1302,14 @@ impl Service {
                 count = work_conn_handles.len(),
                 "Aborting work-conn tasks at session teardown"
             );
-            for h in &work_conn_handles {
-                h.abort();
-            }
-            // Abort only lands at the task's next await point; bound the
-            // join so teardown can never hang on a stuck task (same
-            // pattern as shutdown_visitor_tasks). On timeout, report the
-            // stragglers and continue — the aborted tasks finish on their
-            // own.
-            let joined = tokio::time::timeout(
-                Duration::from_secs(5),
-                futures_util::future::join_all(work_conn_handles.iter_mut()),
-            )
+            work_conn_handles.abort_all();
+            let joined = tokio::time::timeout(Duration::from_secs(5), async {
+                while work_conn_handles.join_next().await.is_some() {}
+            })
             .await;
             if joined.is_err() {
-                let unfinished = work_conn_handles
-                    .iter()
-                    .filter(|h| !h.is_finished())
-                    .count();
                 warn!(
-                    count = unfinished,
+                    count = work_conn_handles.len(),
                     "Work-conn teardown timed out after 5s; continuing without waiting for unfinished task(s)"
                 );
             }
@@ -1440,6 +1456,7 @@ impl Service {
                 config_path: self.config_file.clone(),
                 store: self.store_source.clone(),
                 web_server_tls_enable_seen: Arc::new(std::sync::atomic::AtomicU8::new(seeded)),
+                web_server_tls_enable_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             };
             let admin_auth_user = cfg_snapshot.web_server.user.clone();
             let admin_auth_pwd = cfg_snapshot.web_server.password.clone();

@@ -46,6 +46,23 @@ impl Service {
                                 result = listener.accept() => {
                                     match result {
                                         Ok((stream, addr)) => {
+                                let permit = ws_state.conn_semaphore.as_ref()
+                                    .and_then(|s| s.clone().try_acquire_owned().ok());
+                                if permit.is_none() && ws_state.conn_semaphore.is_some() {
+                                    warn!(addr = %addr, "Max connections reached, rejecting WebSocket from {}", addr);
+                                    continue;
+                                }
+                                let rate_wait = if rate_limiter_enabled {
+                                    ws_state.accept_rate_limiter.try_acquire().err()
+                                } else {
+                                    None
+                                };
+                                if let Some(wait) = rate_wait {
+                                    warn!(addr = %addr, wait_ms = wait.as_millis(), "accept rate limit reached, delaying WebSocket {}ms", wait.as_millis());
+                                    drop(permit);
+                                    tokio::time::sleep(wait).await;
+                                    continue;
+                                }
                                 // Disable Nagle for low-latency small-message RTT
                                 // (Go frp parity: control path uses NoDelay(true)).
                                 frp_core::transport::set_nodelay(&stream);
@@ -57,23 +74,6 @@ impl Service {
                                 }
                                 info!(addr = %addr, "New WebSocket connection from {}", addr);
                                 let state = ws_state.clone();
-                                let permit = state.conn_semaphore.as_ref()
-                                    .and_then(|s| s.clone().try_acquire_owned().ok());
-                                if permit.is_none() && state.conn_semaphore.is_some() {
-                                    warn!(addr = %addr, "Max connections reached, rejecting WebSocket from {}", addr);
-                                    continue;
-                                }
-                                let rate_wait = if rate_limiter_enabled {
-                                    state.accept_rate_limiter.try_acquire().err()
-                                } else {
-                                    None
-                                };
-                                if let Some(wait) = rate_wait {
-                                    warn!(addr = %addr, wait_ms = wait.as_millis(), "accept rate limit reached, delaying WebSocket {}ms", wait.as_millis());
-                                    drop(permit);
-                                    tokio::time::sleep(wait).await;
-                                    continue;
-                                }
                                 spawn_boxed(Box::pin(async move {
                                     let _permit = permit;
                                     // Single absolute deadline covering the initial read phase
@@ -367,17 +367,15 @@ impl Service {
                             result = listener.accept() => {
                                 match result {
                                     Ok(stream) => {
-                                        tracing::debug!("KCP ACCEPT: got stream, spawning handler");
-                                        let state = kcp_state.clone();
                                         let addr = stream.peer_addr;
-                                        let permit = state.conn_semaphore.as_ref()
+                                        let permit = kcp_state.conn_semaphore.as_ref()
                                             .and_then(|s| s.clone().try_acquire_owned().ok());
-                                        if permit.is_none() && state.conn_semaphore.is_some() {
+                                        if permit.is_none() && kcp_state.conn_semaphore.is_some() {
                                             warn!(addr = %addr, "Max connections reached, rejecting KCP from {}", addr);
                                             continue;
                                         }
                                         let rate_wait = if rate_limiter_enabled {
-                                            state.accept_rate_limiter.try_acquire().err()
+                                            kcp_state.accept_rate_limiter.try_acquire().err()
                                         } else {
                                             None
                                         };
@@ -387,6 +385,8 @@ impl Service {
                                             tokio::time::sleep(wait).await;
                                             continue;
                                         }
+                                        tracing::debug!("KCP ACCEPT: got stream, spawning handler");
+                                        let state = kcp_state.clone();
                                         spawn_boxed(Box::pin(async move {
                                             let _permit = permit;
                                             // Absolute deadline for the post-handshake read
@@ -928,16 +928,15 @@ impl Service {
                             result = listener.accept() => {
                                 match result {
                                     Ok(conn) => {
-                                        let state = quic_state.clone();
                                         let quic_addr = conn.remote_address();
-                                        let permit = state.conn_semaphore.as_ref()
+                                        let permit = quic_state.conn_semaphore.as_ref()
                                             .and_then(|s| s.clone().try_acquire_owned().ok());
-                                        if permit.is_none() && state.conn_semaphore.is_some() {
+                                        if permit.is_none() && quic_state.conn_semaphore.is_some() {
                                             warn!(addr = %quic_addr, "Max connections reached, rejecting QUIC from {}", quic_addr);
                                             continue;
                                         }
                                         let rate_wait = if rate_limiter_enabled {
-                                            state.accept_rate_limiter.try_acquire().err()
+                                            quic_state.accept_rate_limiter.try_acquire().err()
                                         } else {
                                             None
                                         };
@@ -947,6 +946,7 @@ impl Service {
                                             tokio::time::sleep(wait).await;
                                             continue;
                                         }
+                                        let state = quic_state.clone();
                                         spawn_boxed(Box::pin(async move {
                                             let _permit = permit;
                                             // Accept first bidirectional stream (control channel).

@@ -744,7 +744,7 @@ async fn skipped_ping_rearms_interval_on_two_second_backoff() {
         server_additional_auth_scopes: None,
     });
     // The OIDC config carries no `auth.token`, so `AuthConfig.token` is empty
-    // and the control-stream key is derive_key("") (frp-client/src/service.rs:671 + frp-client/src/service/session.rs:698).
+    // and the control-stream key is derive_key("") (frp-client/src/service.rs:641 + frp-client/src/service/session.rs:698).
     let enc_key = frp_core::encryption::derive_key("");
     let pong = FrpMessage::Pong(msg::Pong { error: None });
 

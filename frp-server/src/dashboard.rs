@@ -848,29 +848,25 @@ async fn handle_clients(
     State(state): State<Arc<AppState>>,
     Query(query): Query<ClientsQuery>,
 ) -> Json<Vec<ClientEntry>> {
-    let registry = state.client_registry.list();
-    let mut clients = Vec::with_capacity(registry.len());
     // Go: `status := strings.ToLower(ctx.Query("status"))` before the
     // filter (server/http/controller.go:95) — matchStatusFilter then
     // fail-opens on anything but the exact online/offline tokens, so an
     // uppercase "ONLINE" must narrow to online like the lowercase form.
     let status = query.status.to_lowercase();
-    for info in registry {
-        // Go filter semantics: `info.ClientID()` (resolved raw-or-run id),
-        // `info.User`, `info.RunID` — case-sensitive; status lowercased on
-        // the query side only.
+    let registry = state.client_registry.list_filtered(|info| {
         if !query.user.is_empty() && info.user != query.user {
-            continue;
+            return false;
         }
         if !query.client_id.is_empty() && info.client_id() != query.client_id {
-            continue;
+            return false;
         }
         if !query.run_id.is_empty() && info.run_id != query.run_id {
-            continue;
+            return false;
         }
-        if !match_status_filter(info.online, &status) {
-            continue;
-        }
+        match_status_filter(info.online, &status)
+    });
+    let mut clients = Vec::with_capacity(registry.len());
+    for info in registry {
         let ctl = if info.run_id.is_empty() {
             None
         } else {
@@ -1266,43 +1262,46 @@ async fn handle_store_proxy_delete(
 
     let run_id = proxy.run_id.clone();
 
-    // Clean up sk_index (indexed by proxy_name)
-    if let Some(key) = proxy.sk_index_key() {
-        state.xtcp.sk_index.remove(key);
-    }
-    // Clean up VHost and TCPMux routes. HTTP/HTTPS group members share one
-    // route: remove from the group first, drop the route with the OWNER's
-    // name when the group empties (same lifecycle as handle_close_proxy).
-    if (proxy.proxy_type == "http" || proxy.proxy_type == "https")
-        && proxy.group.as_deref().filter(|g| !g.is_empty()).is_some()
-    {
-        if let Some(owner) = state
-            .http_group_ctl
-            .unregister_member(
-                proxy.group.as_deref().unwrap_or_default(),
-                &proxy.name,
-                proxy.proxy_type == "https",
-            )
-            .await
-        {
-            state.vhost_manager.unregister(&owner).await;
+    // Clean up STCP/XTCP/SUDP sk_index (indexed by proxy_name)
+    if matches!(proxy.proxy_type.as_str(), "stcp" | "xtcp" | "sudp") {
+        if let Some(key) = proxy.sk_index_key() {
+            state.xtcp.sk_index.remove(key);
         }
-    } else {
-        state.vhost_manager.unregister(&name).await;
     }
-    // TCPMux group members share one route (owned by the FIRST member):
-    // remove from the group first; only drop the route when the group
-    // empties (M2, mirrors the HTTP group branch above).
-    if proxy.proxy_type == "tcpmux" && proxy.group.as_deref().filter(|g| !g.is_empty()).is_some() {
-        if let Some(owner) = state
-            .tcpmux_group_ctl
-            .unregister_member(proxy.group.as_deref().unwrap_or_default(), &proxy.name)
-            .await
-        {
-            state.tcpmux_manager.unregister(&owner).await;
+    // Clean up VHost and TCPMux routes (gated by proxy_type). HTTP/HTTPS group
+    // members share one route: remove from the group first, drop the route with
+    // the OWNER's name when the group empties (same lifecycle as handle_close_proxy).
+    if proxy.proxy_type == "http" || proxy.proxy_type == "https" {
+        if proxy.group.as_deref().filter(|g| !g.is_empty()).is_some() {
+            if let Some(owner) = state
+                .http_group_ctl
+                .unregister_member(
+                    proxy.group.as_deref().unwrap_or_default(),
+                    &proxy.name,
+                    proxy.proxy_type == "https",
+                )
+                .await
+            {
+                state.vhost_manager.unregister(&owner).await;
+            }
+        } else {
+            state.vhost_manager.unregister(&name).await;
         }
-    } else {
-        state.tcpmux_manager.unregister(&name).await;
+    } else if proxy.proxy_type == "tcpmux" {
+        // TCPMux group members share one route (owned by the FIRST member):
+        // remove from the group first; only drop the route when the group
+        // empties (M2, mirrors the HTTP group branch above).
+        if proxy.group.as_deref().filter(|g| !g.is_empty()).is_some() {
+            if let Some(owner) = state
+                .tcpmux_group_ctl
+                .unregister_member(proxy.group.as_deref().unwrap_or_default(), &proxy.name)
+                .await
+            {
+                state.tcpmux_manager.unregister(&owner).await;
+            }
+        } else {
+            state.tcpmux_manager.unregister(&name).await;
+        }
     }
     if crate::control::remove_proxy_and_release_client_counts(&state, &proxy).await {
         state.proxy_metrics.remove(&name);
@@ -1347,41 +1346,42 @@ async fn handle_proxies_delete(
     let mut deleted = Vec::new();
     for name in &body.proxies {
         if let Some(proxy) = state.proxy_manager.get(name).await {
-            if let Some(key) = proxy.sk_index_key() {
-                state.xtcp.sk_index.remove(key);
-            }
-            if (proxy.proxy_type == "http" || proxy.proxy_type == "https")
-                && proxy.group.as_deref().filter(|g| !g.is_empty()).is_some()
-            {
-                if let Some(owner) = state
-                    .http_group_ctl
-                    .unregister_member(
-                        proxy.group.as_deref().unwrap_or_default(),
-                        &proxy.name,
-                        proxy.proxy_type == "https",
-                    )
-                    .await
-                {
-                    state.vhost_manager.unregister(&owner).await;
+            if matches!(proxy.proxy_type.as_str(), "stcp" | "xtcp" | "sudp") {
+                if let Some(key) = proxy.sk_index_key() {
+                    state.xtcp.sk_index.remove(key);
                 }
-            } else {
-                state.vhost_manager.unregister(name).await;
             }
-            // TCPMux group members share one route (owned by the FIRST
-            // member): remove from the group first; only drop the route
-            // when the group empties (M2).
-            if proxy.proxy_type == "tcpmux"
-                && proxy.group.as_deref().filter(|g| !g.is_empty()).is_some()
-            {
-                if let Some(owner) = state
-                    .tcpmux_group_ctl
-                    .unregister_member(proxy.group.as_deref().unwrap_or_default(), &proxy.name)
-                    .await
-                {
-                    state.tcpmux_manager.unregister(&owner).await;
+            if proxy.proxy_type == "http" || proxy.proxy_type == "https" {
+                if proxy.group.as_deref().filter(|g| !g.is_empty()).is_some() {
+                    if let Some(owner) = state
+                        .http_group_ctl
+                        .unregister_member(
+                            proxy.group.as_deref().unwrap_or_default(),
+                            &proxy.name,
+                            proxy.proxy_type == "https",
+                        )
+                        .await
+                    {
+                        state.vhost_manager.unregister(&owner).await;
+                    }
+                } else {
+                    state.vhost_manager.unregister(name).await;
                 }
-            } else {
-                state.tcpmux_manager.unregister(name).await;
+            } else if proxy.proxy_type == "tcpmux" {
+                // TCPMux group members share one route (owned by the FIRST
+                // member): remove from the group first; only drop the route
+                // when the group empties (M2).
+                if proxy.group.as_deref().filter(|g| !g.is_empty()).is_some() {
+                    if let Some(owner) = state
+                        .tcpmux_group_ctl
+                        .unregister_member(proxy.group.as_deref().unwrap_or_default(), &proxy.name)
+                        .await
+                    {
+                        state.tcpmux_manager.unregister(&owner).await;
+                    }
+                } else {
+                    state.tcpmux_manager.unregister(name).await;
+                }
             }
             if crate::control::remove_proxy_and_release_client_counts(&state, &proxy).await {
                 state.proxy_metrics.remove(name);
@@ -2621,17 +2621,22 @@ mod v2 {
 
         // Go: iterate client registry (online AND offline) for clientCount,
         // then proxy stats for proxyCount.
-        let registry = state.client_registry.list();
+        let mut client_counts_by_user: HashMap<String, usize> = HashMap::new();
+        state
+            .client_registry
+            .count_by_user(&mut client_counts_by_user);
         let proxies = state.proxy_manager.list().await;
-        let mut user_map: HashMap<String, UserResp> = HashMap::new();
-        for info in &registry {
-            let user = info.user.clone();
-            let e = user_map.entry(user.clone()).or_insert_with(|| UserResp {
-                user: user.clone(),
-                client_count: 0,
-                proxy_count: 0,
-            });
-            e.client_count += 1;
+        let mut user_map: HashMap<String, UserResp> =
+            HashMap::with_capacity(client_counts_by_user.len());
+        for (user, count) in client_counts_by_user {
+            user_map.insert(
+                user.clone(),
+                UserResp {
+                    user,
+                    client_count: count,
+                    proxy_count: 0,
+                },
+            );
         }
         for p in &proxies {
             let user = p.user.clone();
@@ -2660,26 +2665,27 @@ mod v2 {
         let (page, size) = parse_page(q.page, q.page_size)?;
         validate_status(q.status.as_deref().unwrap_or(""))?;
 
-        let mut items = Vec::new();
-        for info in state.client_registry.list() {
+        let status_filter = q.status.as_deref().unwrap_or("");
+        let filtered = state.client_registry.list_filtered(|info| {
             if let Some(ref u) = q.user {
                 if !u.is_empty() && info.user != u.as_str() {
-                    continue;
+                    return false;
                 }
             }
             if let Some(ref cid) = q.client_id {
                 if !cid.is_empty() && info.client_id() != cid.as_str() {
-                    continue;
+                    return false;
                 }
             }
             if let Some(ref rid) = q.run_id {
                 if !rid.is_empty() && info.run_id != rid.as_str() {
-                    continue;
+                    return false;
                 }
             }
-            if !match_status(info.online, q.status.as_deref().unwrap_or("")) {
-                continue;
-            }
+            match_status(info.online, status_filter)
+        });
+        let mut items = Vec::with_capacity(filtered.len());
+        for info in filtered {
             let entry = ClientEntry::from_info(&info);
             if let Some(ref search) = q.q {
                 let hay = [
@@ -3072,10 +3078,7 @@ pub async fn run_dashboard(
         "/metrics",
         get(move || {
             let state = state_for_metrics.clone();
-            async move {
-                crate::metrics::prom::sync_from_state(&state).await;
-                crate::metrics::prom::render_metrics_text()
-            }
+            async move { crate::metrics::prom::scrape_metrics_text(&state).await }
         }),
     );
     let metrics_route = apply_admin_auth(metrics_route, &auth_user, &auth_password);

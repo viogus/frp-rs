@@ -95,6 +95,10 @@ impl StoreSource {
         Ok(())
     }
 
+    pub fn has_proxy(&self, name: &str) -> bool {
+        self.lock_inner().proxies.contains_key(name)
+    }
+
     pub fn get_proxy(&self, name: &str) -> Option<ProxyConfig> {
         self.lock_inner().proxies.get(name).cloned()
     }

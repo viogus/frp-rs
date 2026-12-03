@@ -1772,7 +1772,7 @@ jobs:
           guard_subject=scripts/tests/pathline-cite-guard.sh
           guard_subject_pin=fab581a500a64cf2dfe4f65272da18ecbacd0eee76b778528b47f1eb44fdad45
           guard_data_file=scripts/tests/pathline-cite-expectations.txt
-          guard_data_pin=414394aef29a861d13041c27a59518c58153db36d6d782c8bfa06c8ab5be8379
+          guard_data_pin=0081a36b4d3461818b13753f68020d46e0303fda9a393242c7153773d121d76b
           guard_exact=118
           guard_floor=118
           guard_canary='witness M1: one-line insert reddened notes.md:1'
@@ -2231,7 +2231,7 @@ jobs:
       # frpc/tests/cli_inputs.rs under `--features admin` — "Run frpc's CLI-input
       # tests with the admin feature". The `admin` flag changes the linked
       # client: the child binds its `[webServer]` and announces it
-      # (`frp-client/src/service/session.rs:1427`), which is what made the pre-fix
+      # (`frp-client/src/service/session.rs:1443`), which is what made the pre-fix
       # assertion in `a_config_file_named_after_a_subcommand_stays_a_config_file`
       # a false positive. Re-derived on this tree with
       # `cargo test -p frpc --features admin --test cli_inputs -- --list`.
@@ -3023,7 +3023,7 @@ jobs:
       - name: Run frpc's log-completion spawn test (the client control)
         # `frpc/tests/log_completion.rs` is the **control** for the empty-CLI-value
         # rule the `frps` log-completion step below pins. The client has never
-        # overlaid its flags onto the loaded config — `frpc/src/main.rs:599-621`
+        # overlaid its flags onto the loaded config — `frpc/src/main.rs:601-623`
         # passes the CLI's `--log-level` value straight to `resolve_log_level` — so "an empty
         # `--log-level` leaves the file's `[log] level` alone" is the outcome it
         # has always had, on both the `-c` and the `--config-dir` lane. The file
@@ -3516,11 +3516,11 @@ jobs:
           echo "frpc admin config-GET guard ok: $n tests listed (expected $want, floor $want_floor), 0 failed"
       - name: Run frpc's `web_server.tls.enable` warning-delivery tests with the admin feature
         # The `admin`-on half of the `frpc` warning-delivery pair, and the only
-        # lane that witnesses the `--config-dir` call site (`frpc/src/main.rs:696`)
+        # lane that witnesses the `--config-dir` call site (`frpc/src/main.rs:698`)
         # in an admin build: the step above this one runs the same file with
         # `admin` off (the no-dashboard clause expected), and the admin config-GET
         # step runs a different file, so before this step a hardcoded `false` at
-        # `frpc/src/main.rs:801` survived every lane in CI. Same three-check guard shape as its
+        # `frpc/src/main.rs:803` survived every lane in CI. Same three-check guard shape as its
         # siblings, with the admin build already warm from the step above.
         shell: bash
         run: |
@@ -3557,7 +3557,7 @@ jobs:
         # `a_config_file_named_after_a_subcommand_stays_a_config_file` was
         # invisible in this configuration. That hid a red: it read run mode's own
         # admin bind line (`frpc admin server starting on 127.0.0.1:<port>`,
-        # `frp-client/src/service/session.rs:1427`) as a dial of the config's
+        # `frp-client/src/service/session.rs:1443`) as a dial of the config's
         # `[webServer]` port.
         #
         # Scoped to the one target that needs the flag rather than the whole
@@ -4377,8 +4377,8 @@ jobs:
       - name: Run the admin-without-TLS warning-delivery lane
         # The third answer of `WebServerTlsEnableReader::from_features`. `admin`
         # compiles the client's admin server; `tls` gates the acceptor that
-        # server builds (`frp-client/src/admin.rs:1264`, with the
-        # `not(feature = "tls")` discard arm at `frp-client/src/admin.rs:1279`). The step above
+        # server builds (`frp-client/src/admin.rs:1327`, with the
+        # `not(feature = "tls")` discard arm at `frp-client/src/admin.rs:1342`). The step above
         # (`--features admin`, frp-client's defaults) always has `tls`, and the
         # `--no-default-features --all-targets` lanes have neither feature — so
         # until this step no lane EXECUTED `reload_warning_delivery` in the third
@@ -4924,7 +4924,7 @@ jobs:
           set -o pipefail
           status=0
           guard_file=scripts/tests/health-step-log-privacy.sh
-          guard_pin=410e741e086ad1b7eca920c8bb5856e24d4cecef054c4a7a10055901a9c70129
+          guard_pin=3c9f466e1c02dce3336871802250936d79d8466fc8c7a1b99dd2d68b7c9bff56
           guard_exact=114
           guard_floor=114
           log=/tmp/frp-health-step-log-privacy.$$.log

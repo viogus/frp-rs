@@ -7,8 +7,6 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::UdpSocket;
-#[cfg(feature = "vnet")]
-use tokio::sync::Mutex;
 use tokio::sync::{mpsc, RwLock};
 use tracing::{debug, info, warn};
 
@@ -41,9 +39,6 @@ use udp::{
     UDP_SESSION_CAP, UDP_SESSION_IDLE_TIMEOUT, UDP_SESSION_IDLE_TIMEOUT_MS,
     UDP_WORK_CONN_PING_INTERVAL,
 };
-
-#[cfg(feature = "vnet")]
-type VnetTunMap = Arc<Mutex<HashMap<String, Option<Box<dyn frp_vnet::tun::TunDevice>>>>>;
 
 /// Per-proxy TUN delivery channels (shared type — `Arc<[u8]>` elements so a
 /// fanned-out packet is shared by refcount rather than copied per peer).
@@ -266,19 +261,20 @@ pub(crate) fn scope_requires_auth(
     client_scopes.iter().any(|s| s == scope) || server_scopes.iter().any(|s| s == scope)
 }
 
-/// Configuration for spawning a work connection.
-pub(crate) struct WorkConnConfig {
+/// Session-invariant parameters shared by `Arc` across every work connection
+/// task spawned during a single client control session.
+pub(crate) struct WorkConnSessionConfig {
     pub server_addr: String,
     pub server_port: u16,
     pub protocol: frp_core::transport::TransportProtocol,
     pub run_id: String,
     pub proxy_info_map: Arc<RwLock<HashMap<String, ProxyRuntimeInfo>>>,
     pub enc_key: [u8; 16],
-    pub pool_id: i32,
     pub auth_cfg: Arc<AuthConfig>,
     pub tls_enable: bool,
     pub tls_server_name: String,
     pub tls_ca_file: Option<String>,
+    pub tls_skip_verify: bool,
     pub tls_use_system_ca: bool,
     pub tls_cert_file: Option<String>,
     pub tls_key_file: Option<String>,
@@ -295,12 +291,12 @@ pub(crate) struct WorkConnConfig {
     pub server_auth_scopes: Vec<String>,
     pub disable_custom_tls_first_byte: bool,
     /// Dial-time TCP keepalive interval in seconds (socket-level, forwarded
-    /// to `DialOptions.keepalive_secs` → socket2 SO_KEEPALIVE). This is the
-    /// transport layer Go frp enables on control/work conns; it is NOT the
-    /// UDP work-conn application-level pinger, whose interval is the fixed
-    /// `UDP_WORK_CONN_PING_INTERVAL` (30s Go parity) and never reads this
-    /// field (audit F1).
+    /// to `DialOptions.keepalive_secs` → socket2 SO_KEEPALIVE).
     pub keepalive_secs: u64,
+    /// Socket SO_SNDBUF for outbound TCP work-conn dials (0 = OS default).
+    pub tcp_send_buffer_size: u32,
+    /// Socket SO_RCVBUF for outbound TCP work-conn dials (0 = OS default).
+    pub tcp_recv_buffer_size: u32,
     /// Retransmission bound for KCP sessions this work connection dials
     /// (`[transport.kcp] deadLink`), forwarded to the dial options.
     pub kcp_dead_link: u32,
@@ -319,88 +315,74 @@ pub(crate) struct WorkConnConfig {
     /// Negotiated UDPPacket codec for V2 data planes (`"binary-v1"` or
     /// empty; Go frp v0.71.0). Passed to UDP/SUDP work-conn bridges.
     pub udp_packet_codec: String,
-    /// Test-only probe: each spawned work-conn task increments this counter when
-    /// it starts. Always `None` in production configs.
-    pub spawned_counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
-    #[cfg(feature = "vnet")]
-    pub vnet_tuns: VnetTunMap,
     #[cfg(feature = "vnet")]
     pub vnet_controller: Arc<frp_vnet::controller::ClientVnetController>,
     #[cfg(feature = "vnet")]
     pub vnet_tun_tx: VnetTunTxMap,
 }
 
-/// Bundled parameters for work connection transport acquisition.
-/// Extracted from `connect_yamux_or_dial` to keep the argument count manageable.
-struct WorkConnDialConfig<'a> {
-    yamux: &'a Option<Arc<YamuxSession>>,
-    label: &'a str,
-    server_addr: &'a str,
-    server_port: u16,
-    protocol: &'a frp_core::transport::TransportProtocol,
-    tls_enable: bool,
-    tls_server_name: &'a str,
-    tls_ca_file: &'a Option<String>,
-    tls_use_system_ca: bool,
-    tls_cert_file: &'a Option<String>,
-    tls_key_file: &'a Option<String>,
-    disable_custom_tls_first_byte: bool,
-    keepalive_secs: u64,
-    kcp_dead_link: u32,
-    kcp_liveness_probe: bool,
-    kcp_sender_thread: bool,
-    bind_addr: &'a Option<String>,
-    proxy_url: &'a str,
-    dial_timeout_secs: u64,
+/// Configuration for spawning one work connection task.
+pub(crate) struct WorkConnConfig {
+    pub session: Arc<WorkConnSessionConfig>,
+    pub pool_id: i32,
+    /// Test-only probe: each spawned work-conn task increments this counter when
+    /// it starts. Always `None` in production configs.
+    pub spawned_counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
-/// Bind a fresh UDP socket connected to the local service address (Go frp
-/// compat: each wrapper binds its own socket). Used both at session start
-/// and to rebuild the socket after a hot reload changes the target address.
+/// Build `DialOptions` for a standalone work connection, forwarding every
+/// session-level transport/TLS/buffer/DNS setting explicitly (no `..Default::default()`).
+fn build_work_conn_dial_options(cfg: &WorkConnSessionConfig) -> DialOptions {
+    DialOptions {
+        server_addr: cfg.server_addr.clone(),
+        server_port: cfg.server_port,
+        protocol: cfg.protocol.clone(),
+        tls_enable: cfg.tls_enable,
+        tls_server_name: cfg.tls_server_name.clone(),
+        tls_ca_file: cfg.tls_ca_file.clone(),
+        tls_skip_verify: cfg.tls_skip_verify,
+        tls_use_system_ca: cfg.tls_use_system_ca,
+        tls_cert_file: cfg.tls_cert_file.clone(),
+        tls_key_file: cfg.tls_key_file.clone(),
+        dns_server: cfg.dns_server.clone(),
+        dial_timeout_secs: cfg.dial_timeout_secs,
+        disable_custom_tls_first_byte: cfg.disable_custom_tls_first_byte,
+        keepalive_secs: cfg.keepalive_secs,
+        bind_addr: cfg.bind_addr.clone(),
+        tcp_send_buffer_size: cfg.tcp_send_buffer_size,
+        tcp_recv_buffer_size: cfg.tcp_recv_buffer_size,
+        kcp_dead_link: cfg.kcp_dead_link,
+        kcp_liveness_probe: cfg.kcp_liveness_probe,
+        kcp_sender_thread: cfg.kcp_sender_thread,
+        proxy_url: if cfg.proxy_url.is_empty() {
+            None
+        } else {
+            Some(cfg.proxy_url.clone())
+        },
+        v2: cfg.v2,
+    }
+}
+
 /// Shared yamux-or-dial path for work connection transport acquisition.
-/// Used by both QUIC and non-QUIC branches.
-async fn connect_yamux_or_dial(cfg: &WorkConnDialConfig<'_>) -> Option<IoStream> {
-    if let Some(ref yamux) = *cfg.yamux {
+async fn connect_yamux_or_dial(cfg: &WorkConnSessionConfig, label: &str) -> Option<IoStream> {
+    if let Some(ref yamux) = cfg.yamux {
         match yamux.open_stream().await {
             Some(stream) => {
-                debug!(label = %cfg.label, "Work conn {} opened yamux stream", cfg.label);
+                debug!(label = %label, "Work conn {} opened yamux stream", label);
                 Some(IoStream::Yamux(stream))
             }
             None => {
-                warn!(label = %cfg.label, "Work conn {}: yamux open stream failed, session closed?", cfg.label);
+                warn!(label = %label, "Work conn {}: yamux open stream failed, session closed?", label);
                 None
             }
         }
     } else {
-        debug!(label = %cfg.label, "Work conn {} dialing server", cfg.label);
-        let opts = DialOptions {
-            server_addr: cfg.server_addr.to_string(),
-            server_port: cfg.server_port,
-            protocol: cfg.protocol.clone(),
-            tls_enable: cfg.tls_enable,
-            tls_server_name: cfg.tls_server_name.to_string(),
-            tls_ca_file: cfg.tls_ca_file.clone(),
-            tls_use_system_ca: cfg.tls_use_system_ca,
-            tls_cert_file: cfg.tls_cert_file.clone(),
-            tls_key_file: cfg.tls_key_file.clone(),
-            disable_custom_tls_first_byte: cfg.disable_custom_tls_first_byte,
-            keepalive_secs: cfg.keepalive_secs,
-            kcp_dead_link: cfg.kcp_dead_link,
-            kcp_liveness_probe: cfg.kcp_liveness_probe,
-            kcp_sender_thread: cfg.kcp_sender_thread,
-            bind_addr: cfg.bind_addr.clone(),
-            proxy_url: if cfg.proxy_url.is_empty() {
-                None
-            } else {
-                Some(cfg.proxy_url.to_string())
-            },
-            dial_timeout_secs: cfg.dial_timeout_secs,
-            ..Default::default()
-        };
+        debug!(label = %label, "Work conn {} dialing server", label);
+        let opts = build_work_conn_dial_options(cfg);
         match dial_server(&opts).await {
             Ok(io) => Some(io),
             Err(e) => {
-                debug!(label = %cfg.label, error = %e, "Work conn {} dial failed: {}", cfg.label, e);
+                debug!(label = %label, error = %e, "Work conn {} dial failed: {}", label, e);
                 None
             }
         }
@@ -626,710 +608,667 @@ async fn run_virtual_net_plugin_work_conn(
 /// Returns the task's `JoinHandle`. The session (`handle_req_work_conn`)
 /// tracks it and aborts it at teardown: a standalone work conn owns its
 /// own connection to the server and must not outlive its session.
+/// Spawn a single work connection task into a session-owned `JoinSet`.
+pub(crate) fn spawn_work_conn_into(set: &mut tokio::task::JoinSet<()>, cfg: WorkConnConfig) {
+    set.spawn(run_work_conn(cfg));
+}
+
+/// Spawn a standalone work connection task and return its `JoinHandle`.
+#[cfg(test)]
 pub(crate) fn spawn_work_conn(cfg: WorkConnConfig) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        if let Some(counter) = &cfg.spawned_counter {
-            counter.fetch_add(1, Ordering::SeqCst);
-        }
+    tokio::spawn(run_work_conn(cfg))
+}
 
-        let WorkConnConfig {
-            server_addr,
-            server_port,
-            protocol,
-            run_id,
-            proxy_info_map,
-            enc_key,
-            pool_id,
-            auth_cfg,
-            tls_enable,
-            tls_server_name,
-            tls_ca_file,
-            tls_use_system_ca,
-            tls_cert_file,
-            tls_key_file,
-            dns_server,
-            yamux,
-            quic_conn: _quic_conn,
-            v2,
-            oidc_client,
-            udp_packet_size,
-            proxy_metrics,
-            client_auth_scopes: client_scopes,
-            server_auth_scopes: server_scopes,
-            disable_custom_tls_first_byte,
-            keepalive_secs,
-            kcp_dead_link,
-            kcp_liveness_probe,
-            kcp_sender_thread,
-            bind_addr,
-            proxy_url,
-            dial_timeout_secs,
-            xtcp_tx,
-            session_alive,
-            udp_packet_codec,
-            spawned_counter: _spawned_counter,
-            #[cfg(feature = "vnet")]
-                vnet_tuns: _vnet_tuns,
-            #[cfg(feature = "vnet")]
-            vnet_controller,
-            #[cfg(feature = "vnet")]
-            vnet_tun_tx,
-        } = cfg;
+async fn run_work_conn(cfg: WorkConnConfig) {
+    if let Some(counter) = &cfg.spawned_counter {
+        counter.fetch_add(1, Ordering::SeqCst);
+    }
 
-        let label = if pool_id >= 0 {
-            format!("pool-{}", pool_id)
-        } else {
-            "on-demand".to_string()
-        };
+    let pool_id = cfg.pool_id;
+    let session = cfg.session;
+    let WorkConnSessionConfig {
+        server_addr: _,
+        server_port: _,
+        protocol: _,
+        run_id,
+        proxy_info_map,
+        enc_key,
+        auth_cfg,
+        tls_enable: _,
+        tls_server_name: _,
+        tls_ca_file: _,
+        tls_skip_verify: _,
+        tls_use_system_ca: _,
+        tls_cert_file: _,
+        tls_key_file: _,
+        dns_server,
+        yamux: _,
+        quic_conn: _quic_conn,
+        v2,
+        oidc_client,
+        udp_packet_size,
+        proxy_metrics,
+        client_auth_scopes: client_scopes,
+        server_auth_scopes: server_scopes,
+        disable_custom_tls_first_byte: _,
+        keepalive_secs: _,
+        tcp_send_buffer_size: _,
+        tcp_recv_buffer_size: _,
+        kcp_dead_link: _,
+        kcp_liveness_probe: _,
+        kcp_sender_thread: _,
+        bind_addr: _,
+        proxy_url: _,
+        dial_timeout_secs,
+        xtcp_tx,
+        session_alive,
+        udp_packet_codec,
+        #[cfg(feature = "vnet")]
+        vnet_controller,
+        #[cfg(feature = "vnet")]
+        vnet_tun_tx,
+    } = &*session;
+    let v2 = *v2;
+    let enc_key = *enc_key;
+    let dial_timeout_secs = *dial_timeout_secs;
+    let udp_packet_size = *udp_packet_size;
 
-        // Acquire the underlying transport stream.
-        // Priority: QUIC multi-stream > TcpMux yamux > direct dial.
-        // Go frp compat: QUIC work connections open new streams on the
-        // existing QUIC connection (multi-stream-per-connection).
-        #[cfg(feature = "quic")]
-        let mut work = if let Some(ref quic) = _quic_conn {
-            match quic.open_bi().await {
-                Ok(stream) => {
-                    debug!(label = %label, "Work conn {} opened QUIC stream", label);
-                    IoStream::Quic(stream)
-                }
-                Err(e) => {
-                    warn!(label = %label, error = %e, "Work conn {}: QUIC open_bi failed: {}", label, e);
-                    return;
-                }
+    let label = if pool_id >= 0 {
+        format!("pool-{}", pool_id)
+    } else {
+        "on-demand".to_string()
+    };
+
+    // Acquire the underlying transport stream.
+    // Priority: QUIC multi-stream > TcpMux yamux > direct dial.
+    // Go frp compat: QUIC work connections open new streams on the
+    // existing QUIC connection (multi-stream-per-connection).
+    #[cfg(feature = "quic")]
+    let mut work = if let Some(ref quic) = *_quic_conn {
+        match quic.open_bi().await {
+            Ok(stream) => {
+                debug!(label = %label, "Work conn {} opened QUIC stream", label);
+                IoStream::Quic(stream)
             }
-        } else {
-            let dial_cfg = WorkConnDialConfig {
-                yamux: &yamux,
-                label: &label,
-                server_addr: &server_addr,
-                server_port,
-                protocol: &protocol,
-                tls_enable,
-                tls_server_name: &tls_server_name,
-                tls_ca_file: &tls_ca_file,
-                tls_use_system_ca,
-                tls_cert_file: &tls_cert_file,
-                tls_key_file: &tls_key_file,
-                disable_custom_tls_first_byte,
-                keepalive_secs,
-                kcp_dead_link,
-                kcp_liveness_probe,
-                kcp_sender_thread,
-                bind_addr: &bind_addr,
-                proxy_url: &proxy_url,
-                dial_timeout_secs,
-            };
-            match connect_yamux_or_dial(&dial_cfg).await {
-                Some(io) => io,
-                None => return,
-            }
-        };
-
-        #[cfg(not(feature = "quic"))]
-        let dial_cfg = WorkConnDialConfig {
-            yamux: &yamux,
-            label: &label,
-            server_addr: &server_addr,
-            server_port,
-            protocol: &protocol,
-            tls_enable,
-            tls_server_name: &tls_server_name,
-            tls_ca_file: &tls_ca_file,
-            tls_use_system_ca,
-            tls_cert_file: &tls_cert_file,
-            tls_key_file: &tls_key_file,
-            disable_custom_tls_first_byte,
-            keepalive_secs,
-            kcp_dead_link,
-            kcp_liveness_probe,
-            kcp_sender_thread,
-            bind_addr: &bind_addr,
-            proxy_url: &proxy_url,
-            dial_timeout_secs,
-        };
-        #[cfg(not(feature = "quic"))]
-        let mut work = match connect_yamux_or_dial(&dial_cfg).await {
-            Some(io) => io,
-            None => return,
-        };
-
-        // Send NewWorkConn — required for both yamux and raw transports.
-        // Go frps needs the run_id and auth to associate the stream.
-        {
-            let mut nwc_msg = msg::NewWorkConn {
-                run_id: Some(run_id.clone()),
-                timestamp: None,
-                privilege_key: None,
-            };
-            let requires_auth = scope_requires_auth(&client_scopes, &server_scopes, "NewWorkConns");
-            if requires_auth {
-                if let Some(ref oidc) = oidc_client {
-                    if let Err(e) = oidc.set_new_work_conn(&mut nwc_msg).await {
-                        warn!(label = %label, error = %e, "Work conn {} OIDC NewWorkConn auth failed: {}", label, e);
-                        return;
-                    }
-                } else {
-                    let timestamp = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as i64;
-                    match auth_cfg.try_generate_login_key(timestamp) {
-                        Ok(key) => {
-                            nwc_msg.privilege_key = Some(key);
-                            nwc_msg.timestamp = Some(timestamp);
-                        }
-                        Err(e) => {
-                            warn!(label = %label, error = %e, "Work conn {} token source failed: {}", label, e);
-                            return;
-                        }
-                    }
-                }
-            }
-            // Write V2 magic before NewWorkConn on work connection streams.
-            // Both Go frp and Rust frp write V2 magic on yamux work conn
-            // streams, matching Go frp's messageConnector.Connect() which
-            // calls WriteMagicIfV2 before returning the stream.
-            if v2 {
-                if let Err(e) = frp_core::protocol::write_v2_magic(&mut work).await {
-                    warn!(label = %label, error = %e, "Work conn {} failed to write V2 magic: {}", label, e);
-                    return;
-                }
-            }
-            let nwc = FrpMessage::NewWorkConn(nwc_msg);
-            let write_result = if v2 {
-                work.write_v2_frame(&nwc).await
-            } else {
-                work.write_v1_frame(&nwc).await
-            };
-            if let Err(e) = write_result {
-                warn!(label = %label, error = %e, "Work conn {} failed to send NewWorkConn: {}", label, e);
+            Err(e) => {
+                warn!(label = %label, error = %e, "Work conn {}: QUIC open_bi failed: {}", label, e);
                 return;
             }
-            debug!(label = %label, "Work conn {} sent NewWorkConn, waiting for StartWorkConn", label);
         }
+    } else {
+        match connect_yamux_or_dial(&session, &label).await {
+            Some(io) => io,
+            None => return,
+        }
+    };
 
-        // Read StartWorkConn
-        let swc_result = read_start_work_conn_with_timeout(
-            &mut work,
-            v2,
-            start_work_conn_timeout(dial_timeout_secs),
-        )
-        .await;
-        match swc_result {
-            Ok(FrpMessage::StartWorkConn(swc)) => {
-                // Go parity (client/control.go InWorkConn): the server's
-                // rejection of a work conn arrives as StartWorkConn with an
-                // Error field set — log it and close instead of looking the
-                // proxy up and bridging a rejected conn. Go gates on
-                // `startMsg.Error != ""` (client/control.go:152), so an
-                // EMPTY error string is a normal assignment — the filter
-                // below mirrors that: `Some("")` must not be treated as a
-                // rejection.
-                if let Some(err) = swc.error.as_deref().filter(|e| !e.is_empty()) {
-                    warn!(label = %label, error = %err, "Work conn {} StartWorkConn contains error: {}", label, err);
+    #[cfg(not(feature = "quic"))]
+    let mut work = match connect_yamux_or_dial(&session, &label).await {
+        Some(io) => io,
+        None => return,
+    };
+
+    // Send NewWorkConn — required for both yamux and raw transports.
+    // Go frps needs the run_id and auth to associate the stream.
+    {
+        let mut nwc_msg = msg::NewWorkConn {
+            run_id: Some(run_id.clone()),
+            timestamp: None,
+            privilege_key: None,
+        };
+        let requires_auth = scope_requires_auth(client_scopes, server_scopes, "NewWorkConns");
+        if requires_auth {
+            if let Some(ref oidc) = oidc_client {
+                if let Err(e) = oidc.set_new_work_conn(&mut nwc_msg).await {
+                    warn!(label = %label, error = %e, "Work conn {} OIDC NewWorkConn auth failed: {}", label, e);
                     return;
                 }
-                let proxy_name = &swc.proxy_name;
-                debug!(label = %label, proxy_name = %proxy_name, "Work conn {} assigned to proxy '{}'", label, proxy_name);
-                // proxy_info_map uses wire names (with {user}. prefix) —
-                // look up directly without stripping.
-                let proxy_name = proxy_name.to_string();
-
-                // Look up the proxy runtime info
-                let info = {
-                    let map = proxy_info_map.read().await;
-                    map.get(&proxy_name).cloned()
-                };
-                let info = match info {
-                    Some(info) => info,
-                    None => {
-                        warn!(label = %label, proxy_name = %proxy_name, "Work conn {}: unknown proxy '{}'", label, proxy_name);
+            } else {
+                let timestamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64;
+                match auth_cfg.try_generate_login_key(timestamp) {
+                    Ok(key) => {
+                        nwc_msg.privilege_key = Some(key);
+                        nwc_msg.timestamp = Some(timestamp);
+                    }
+                    Err(e) => {
+                        warn!(label = %label, error = %e, "Work conn {} token source failed: {}", label, e);
                         return;
                     }
-                };
+                }
+            }
+        }
+        // Write V2 magic before NewWorkConn on work connection streams.
+        // Both Go frp and Rust frp write V2 magic on yamux work conn
+        // streams, matching Go frp's messageConnector.Connect() which
+        // calls WriteMagicIfV2 before returning the stream.
+        if v2 {
+            if let Err(e) = frp_core::protocol::write_v2_magic(&mut work).await {
+                warn!(label = %label, error = %e, "Work conn {} failed to write V2 magic: {}", label, e);
+                return;
+            }
+        }
+        let nwc = FrpMessage::NewWorkConn(nwc_msg);
+        let write_result = if v2 {
+            work.write_v2_frame(&nwc).await
+        } else {
+            work.write_v1_frame(&nwc).await
+        };
+        if let Err(e) = write_result {
+            warn!(label = %label, error = %e, "Work conn {} failed to send NewWorkConn: {}", label, e);
+            return;
+        }
+        debug!(label = %label, "Work conn {} sent NewWorkConn, waiting for StartWorkConn", label);
+    }
 
-                // Go frp v0.71.0 parity (client/proxy/proxy_wrapper.go
-                // InWorkConn, lines 266-277): a work conn is bridged only
-                // when the proxy phase is Running — otherwise the conn is
-                // closed unbridged. A StartWorkConn racing a stop/reload
-                // (phase WaitStart/StartErr/Closed/...) must not bridge to
-                // the local service. Unknown proxies are handled above.
-                if info.phase != ProxyPhase::Running {
-                    warn!(label = %label, proxy_name = %proxy_name, phase = %info.phase.as_str(), "Work conn {}: proxy '{}' not running (phase {}), closing work conn", label, proxy_name, info.phase.as_str());
+    // Read StartWorkConn
+    let swc_result = read_start_work_conn_with_timeout(
+        &mut work,
+        v2,
+        start_work_conn_timeout(dial_timeout_secs),
+    )
+    .await;
+    match swc_result {
+        Ok(FrpMessage::StartWorkConn(swc)) => {
+            // Go parity (client/control.go InWorkConn): the server's
+            // rejection of a work conn arrives as StartWorkConn with an
+            // Error field set — log it and close instead of looking the
+            // proxy up and bridging a rejected conn. Go gates on
+            // `startMsg.Error != ""` (client/control.go:152), so an
+            // EMPTY error string is a normal assignment — the filter
+            // below mirrors that: `Some("")` must not be treated as a
+            // rejection.
+            if let Some(err) = swc.error.as_deref().filter(|e| !e.is_empty()) {
+                warn!(label = %label, error = %err, "Work conn {} StartWorkConn contains error: {}", label, err);
+                return;
+            }
+            let proxy_name = &swc.proxy_name;
+            debug!(label = %label, proxy_name = %proxy_name, "Work conn {} assigned to proxy '{}'", label, proxy_name);
+            // proxy_info_map uses wire names (with {user}. prefix) —
+            // look up directly without stripping.
+            let proxy_name = proxy_name.to_string();
+
+            // Look up the proxy runtime info
+            let info = {
+                let map = proxy_info_map.read().await;
+                map.get(&proxy_name).cloned()
+            };
+            let info = match info {
+                Some(info) => info,
+                None => {
+                    warn!(label = %label, proxy_name = %proxy_name, "Work conn {}: unknown proxy '{}'", label, proxy_name);
                     return;
                 }
+            };
 
-                if info.proxy_type == "xtcp" {
-                    // XTCP proxy: after StartWorkConn, the next data on the work
-                    // connection is either a NatHoleSid frame (XTCP notification)
-                    // or raw bridge data (STCP fallback).
-                    //
-                    // Rust frps embeds nat_hole_sid in StartWorkConn JSON (new).
-                    // Go frps sends a separate NatHoleSid V1 frame after (old).
-                    // Check the embedded field first, then fall back to byte-peek.
-                    if let Some(sid) = swc.nat_hole_sid.clone() {
-                        if sid.is_empty() {
-                            // STCP fallback marker from Rust frps.
-                            // nat_hole_sid: Some("") (empty string) signals
-                            // that this work conn is for STCP bridging, not
-                            // XTCP notification. No dummy frame follows —
-                            // the StartWorkConn payload is immediately
-                            // followed by bridge data.
-                            debug!(label = %label, proxy_name = %proxy_name, "XTCP work conn {}: STCP fallback for '{}'", label, proxy_name);
-                            // Fall through to bridging
-                        } else {
-                            debug!(label = %label, proxy_name = %proxy_name, "XTCP work conn {}: NatHoleSid in StartWorkConn for '{}'", label, proxy_name);
-                            // send().await: backpressure is correct here —
-                            // if the control loop cannot drain XTCP notifications,
-                            // the work connection should wait rather than silently
-                            // drop the notification (which would hang the visitor).
-                            let _ = xtcp_tx
-                                .send(XtcpNotification {
-                                    sid,
-                                    proxy_name: proxy_name.clone(),
-                                })
-                                .await;
-                            return; // XTCP notification: work conn consumed
-                        }
+            // Go frp v0.71.0 parity (client/proxy/proxy_wrapper.go
+            // InWorkConn, lines 266-277): a work conn is bridged only
+            // when the proxy phase is Running — otherwise the conn is
+            // closed unbridged. A StartWorkConn racing a stop/reload
+            // (phase WaitStart/StartErr/Closed/...) must not bridge to
+            // the local service. Unknown proxies are handled above.
+            if info.phase != ProxyPhase::Running {
+                warn!(label = %label, proxy_name = %proxy_name, phase = %info.phase.as_str(), "Work conn {}: proxy '{}' not running (phase {}), closing work conn", label, proxy_name, info.phase.as_str());
+                return;
+            }
+
+            if info.proxy_type == "xtcp" {
+                // XTCP proxy: after StartWorkConn, the next data on the work
+                // connection is either a NatHoleSid frame (XTCP notification)
+                // or raw bridge data (STCP fallback).
+                //
+                // Rust frps embeds nat_hole_sid in StartWorkConn JSON (new).
+                // Go frps sends a separate NatHoleSid V1 frame after (old).
+                // Check the embedded field first, then fall back to byte-peek.
+                if let Some(sid) = swc.nat_hole_sid.clone() {
+                    if sid.is_empty() {
+                        // STCP fallback marker from Rust frps.
+                        // nat_hole_sid: Some("") (empty string) signals
+                        // that this work conn is for STCP bridging, not
+                        // XTCP notification. No dummy frame follows —
+                        // the StartWorkConn payload is immediately
+                        // followed by bridge data.
+                        debug!(label = %label, proxy_name = %proxy_name, "XTCP work conn {}: STCP fallback for '{}'", label, proxy_name);
+                        // Fall through to bridging
+                    } else {
+                        debug!(label = %label, proxy_name = %proxy_name, "XTCP work conn {}: NatHoleSid in StartWorkConn for '{}'", label, proxy_name);
+                        // send().await: backpressure is correct here —
+                        // if the control loop cannot drain XTCP notifications,
+                        // the work connection should wait rather than silently
+                        // drop the notification (which would hang the visitor).
+                        let _ = xtcp_tx
+                            .send(XtcpNotification {
+                                sid,
+                                proxy_name: proxy_name.clone(),
+                            })
+                            .await;
+                        return; // XTCP notification: work conn consumed
                     }
+                }
 
-                    // No embedded sid. Could be Go frps XTCP notification
-                    // (separate NatHoleSid V1 frame with type byte 0x35 follows)
-                    // or STCP fallback (bridge data follows).
-                    // Byte-peek: read 1 byte, check if it's NatHoleSid type.
-                    if !v2 {
-                        use tokio::io::AsyncReadExt;
-                        // Round 6 (LOW B3): the three probe reads below
-                        // (1-byte peek, 8-byte header, length payload) were
-                        // UNBOUNDED — a Go frps that sends StartWorkConn and
-                        // then goes silent would park this task (and its fd)
-                        // forever, since nothing else ever reads this conn.
-                        // Each step gets the same dial-phase timeout as the
-                        // StartWorkConn read; a timeout falls into the same
-                        // recovery as a read failure (wrap consumed bytes as
-                        // bridge data, or EOF-bridge for a timeout before any
-                        // byte arrived).
-                        let probe_timeout = start_work_conn_timeout(dial_timeout_secs);
-                        let mut peek = [0u8; 1];
-                        match tokio::time::timeout(probe_timeout, work.read_exact(&mut peek)).await
-                        {
-                            Ok(Ok(_)) if peek[0] == msg::TYPE_NAT_HOLE_SID => {
-                                // Likely Go frps NatHoleSid V1 frame.
-                                // Read remaining 8 header bytes + payload.
-                                let mut header = [0u8; 8];
-                                let mut consumed = vec![msg::TYPE_NAT_HOLE_SID];
-                                match tokio::time::timeout(
-                                    probe_timeout,
-                                    work.read_exact(&mut header),
-                                )
+                // No embedded sid. Could be Go frps XTCP notification
+                // (separate NatHoleSid V1 frame with type byte 0x35 follows)
+                // or STCP fallback (bridge data follows).
+                // Byte-peek: read 1 byte, check if it's NatHoleSid type.
+                if !v2 {
+                    use tokio::io::AsyncReadExt;
+                    // Round 6 (LOW B3): the three probe reads below
+                    // (1-byte peek, 8-byte header, length payload) were
+                    // UNBOUNDED — a Go frps that sends StartWorkConn and
+                    // then goes silent would park this task (and its fd)
+                    // forever, since nothing else ever reads this conn.
+                    // Each step gets the same dial-phase timeout as the
+                    // StartWorkConn read; a timeout falls into the same
+                    // recovery as a read failure (wrap consumed bytes as
+                    // bridge data, or EOF-bridge for a timeout before any
+                    // byte arrived).
+                    let probe_timeout = start_work_conn_timeout(dial_timeout_secs);
+                    let mut peek = [0u8; 1];
+                    match tokio::time::timeout(probe_timeout, work.read_exact(&mut peek)).await {
+                        Ok(Ok(_)) if peek[0] == msg::TYPE_NAT_HOLE_SID => {
+                            // Likely Go frps NatHoleSid V1 frame.
+                            // Read remaining 8 header bytes + payload.
+                            let mut header = [0u8; 8];
+                            let mut consumed = vec![msg::TYPE_NAT_HOLE_SID];
+                            match tokio::time::timeout(probe_timeout, work.read_exact(&mut header))
                                 .await
-                                {
-                                    Ok(Ok(_)) => {
-                                        consumed.extend_from_slice(&header);
-                                        let length = i64::from_be_bytes(header);
-                                        if (0..=frp_core::protocol::V1_MAX_MSG_LENGTH)
-                                            .contains(&length)
+                            {
+                                Ok(Ok(_)) => {
+                                    consumed.extend_from_slice(&header);
+                                    let length = i64::from_be_bytes(header);
+                                    if (0..=frp_core::protocol::V1_MAX_MSG_LENGTH).contains(&length)
+                                    {
+                                        let mut payload = vec![0u8; length as usize];
+                                        // B3: payload read bounded like the
+                                        // peek/header reads above.
+                                        if tokio::time::timeout(
+                                            probe_timeout,
+                                            work.read_exact(&mut payload),
+                                        )
+                                        .await
+                                        .is_ok_and(|r| r.is_ok())
                                         {
-                                            let mut payload = vec![0u8; length as usize];
-                                            // B3: payload read bounded like the
-                                            // peek/header reads above.
-                                            if tokio::time::timeout(
-                                                probe_timeout,
-                                                work.read_exact(&mut payload),
-                                            )
-                                            .await
-                                            .is_ok_and(|r| r.is_ok())
-                                            {
-                                                consumed.extend_from_slice(&payload);
-                                                match serde_json::from_slice::<msg::NatHoleSid>(
-                                                    &payload,
-                                                ) {
-                                                    Ok(sid_msg) => {
-                                                        if let Some(sid) = sid_msg.sid {
-                                                            debug!(label = %label, proxy_name = %proxy_name, "XTCP work conn {}: NatHoleSid (Go frps) for '{}'", label, proxy_name);
-                                                            let _ = xtcp_tx
-                                                                .send(XtcpNotification {
-                                                                    sid,
-                                                                    proxy_name: proxy_name.clone(),
-                                                                })
-                                                                .await;
-                                                            return;
-                                                        }
-                                                        // sid=None: STCP fallback (Go frps — unlikely)
-                                                        debug!(label = %label, "XTCP work conn {}: NatHoleSid without sid (Go frps STCP fallback)", label);
-                                                        // Fall through to bridging — no pre-read needed (NatHoleSid consumed).
+                                            consumed.extend_from_slice(&payload);
+                                            match serde_json::from_slice::<msg::NatHoleSid>(
+                                                &payload,
+                                            ) {
+                                                Ok(sid_msg) => {
+                                                    if let Some(sid) = sid_msg.sid {
+                                                        debug!(label = %label, proxy_name = %proxy_name, "XTCP work conn {}: NatHoleSid (Go frps) for '{}'", label, proxy_name);
+                                                        let _ = xtcp_tx
+                                                            .send(XtcpNotification {
+                                                                sid,
+                                                                proxy_name: proxy_name.clone(),
+                                                            })
+                                                            .await;
+                                                        return;
                                                     }
-                                                    _ => {
-                                                        // Parsed as non-NatHoleSid — bridge data with a
-                                                        // very unlikely 0x35 collision. Wrap consumed bytes.
-                                                        work = IoStream::BufferedRead(
-                                                            consumed,
-                                                            0,
-                                                            Box::new(work),
-                                                        );
-                                                    }
+                                                    // sid=None: STCP fallback (Go frps — unlikely)
+                                                    debug!(label = %label, "XTCP work conn {}: NatHoleSid without sid (Go frps STCP fallback)", label);
+                                                    // Fall through to bridging — no pre-read needed (NatHoleSid consumed).
                                                 }
-                                            } else {
-                                                // Payload read failed — wrap consumed header bytes.
-                                                work = IoStream::BufferedRead(
-                                                    consumed,
-                                                    0,
-                                                    Box::new(work),
-                                                );
+                                                _ => {
+                                                    // Parsed as non-NatHoleSid — bridge data with a
+                                                    // very unlikely 0x35 collision. Wrap consumed bytes.
+                                                    work = IoStream::BufferedRead(
+                                                        consumed,
+                                                        0,
+                                                        Box::new(work),
+                                                    );
+                                                }
                                             }
                                         } else {
-                                            // Invalid V1 length — wrap consumed header bytes.
+                                            // Payload read failed — wrap consumed header bytes.
                                             work =
                                                 IoStream::BufferedRead(consumed, 0, Box::new(work));
                                         }
-                                    }
-                                    Ok(Err(_)) | Err(_) => {
-                                        // Header read failed after 0x35 (EOF, or
-                                        // B3 probe timeout) — wrap the 1 peeked byte.
+                                    } else {
+                                        // Invalid V1 length — wrap consumed header bytes.
                                         work = IoStream::BufferedRead(consumed, 0, Box::new(work));
                                     }
                                 }
-                            }
-                            Ok(Ok(_)) => {
-                                // Not 0x35 — STCP fallback. Wrap the peeked byte
-                                // as pre-read bridge data.
-                                work = IoStream::BufferedRead(vec![peek[0]], 0, Box::new(work));
-                            }
-                            Ok(Err(_)) => {
-                                // EOF after StartWorkConn — bridge will get 0 bytes.
-                            }
-                            Err(_) => {
-                                // B3 probe timeout before any byte arrived —
-                                // nothing consumed, same recovery as EOF.
+                                Ok(Err(_)) | Err(_) => {
+                                    // Header read failed after 0x35 (EOF, or
+                                    // B3 probe timeout) — wrap the 1 peeked byte.
+                                    work = IoStream::BufferedRead(consumed, 0, Box::new(work));
+                                }
                             }
                         }
+                        Ok(Ok(_)) => {
+                            // Not 0x35 — STCP fallback. Wrap the peeked byte
+                            // as pre-read bridge data.
+                            work = IoStream::BufferedRead(vec![peek[0]], 0, Box::new(work));
+                        }
+                        Ok(Err(_)) => {
+                            // EOF after StartWorkConn — bridge will get 0 bytes.
+                        }
+                        Err(_) => {
+                            // B3 probe timeout before any byte arrived —
+                            // nothing consumed, same recovery as EOF.
+                        }
                     }
-                    // V2: read one frame and check for NatHoleSid.
-                    // Rust frps sends a V2 NatHoleSid frame after StartWorkConn
-                    // for XTCP notification (separate frame for Go frp compat).
-                    // Go frp v0.69.1 doesn't support V2 XTCP, so this is
-                    // Rust↔Rust only.
-                    if v2 {
-                        use frp_core::protocol::{read_v2_frame_raw, V2_FRAME_TYPE_MESSAGE};
-                        let mut peek_buf = Vec::new();
-                        match read_v2_frame_raw(&mut work).await {
-                            Ok((V2_FRAME_TYPE_MESSAGE, flags, payload)) => {
-                                peek_buf.extend_from_slice(&V2_FRAME_TYPE_MESSAGE.to_be_bytes());
-                                peek_buf.extend_from_slice(&flags.to_be_bytes());
-                                peek_buf.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-                                peek_buf.extend_from_slice(&payload);
-                                if payload.len() >= 2 {
-                                    let type_id = u16::from_be_bytes([payload[0], payload[1]]);
-                                    if type_id == msg::V2_TYPE_NAT_HOLE_SID {
-                                        if let Ok(sid_msg) =
-                                            serde_json::from_slice::<msg::NatHoleSid>(&payload[2..])
-                                        {
-                                            if let Some(sid) = sid_msg.sid {
-                                                if !sid.is_empty() {
-                                                    debug!(label = %label, proxy_name = %proxy_name, "XTCP work conn {}: NatHoleSid (V2) for '{}'", label, proxy_name);
-                                                    let _ = xtcp_tx
-                                                        .send(XtcpNotification {
-                                                            sid,
-                                                            proxy_name: proxy_name.clone(),
-                                                        })
-                                                        .await;
-                                                    return;
-                                                }
+                }
+                // V2: read one frame and check for NatHoleSid.
+                // Rust frps sends a V2 NatHoleSid frame after StartWorkConn
+                // for XTCP notification (separate frame for Go frp compat).
+                // Go frp v0.69.1 doesn't support V2 XTCP, so this is
+                // Rust↔Rust only.
+                if v2 {
+                    use frp_core::protocol::{read_v2_frame_raw, V2_FRAME_TYPE_MESSAGE};
+                    let mut peek_buf = Vec::new();
+                    match read_v2_frame_raw(&mut work).await {
+                        Ok((V2_FRAME_TYPE_MESSAGE, flags, payload)) => {
+                            peek_buf.extend_from_slice(&V2_FRAME_TYPE_MESSAGE.to_be_bytes());
+                            peek_buf.extend_from_slice(&flags.to_be_bytes());
+                            peek_buf.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                            peek_buf.extend_from_slice(&payload);
+                            if payload.len() >= 2 {
+                                let type_id = u16::from_be_bytes([payload[0], payload[1]]);
+                                if type_id == msg::V2_TYPE_NAT_HOLE_SID {
+                                    if let Ok(sid_msg) =
+                                        serde_json::from_slice::<msg::NatHoleSid>(&payload[2..])
+                                    {
+                                        if let Some(sid) = sid_msg.sid {
+                                            if !sid.is_empty() {
+                                                debug!(label = %label, proxy_name = %proxy_name, "XTCP work conn {}: NatHoleSid (V2) for '{}'", label, proxy_name);
+                                                let _ = xtcp_tx
+                                                    .send(XtcpNotification {
+                                                        sid,
+                                                        proxy_name: proxy_name.clone(),
+                                                    })
+                                                    .await;
+                                                return;
                                             }
-                                            // sid=None or empty: STCP fallback — replay frame
                                         }
+                                        // sid=None or empty: STCP fallback — replay frame
                                     }
                                 }
-                                // Not a NatHoleSid with non-empty sid — replay for STCP bridging
-                                work = IoStream::BufferedRead(peek_buf, 0, Box::new(work));
                             }
-                            Ok((frame_type, flags, payload)) => {
-                                // Non-Message frame type — replay for STCP bridging
-                                peek_buf.extend_from_slice(&frame_type.to_be_bytes());
-                                peek_buf.extend_from_slice(&flags.to_be_bytes());
-                                peek_buf.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-                                peek_buf.extend_from_slice(&payload);
-                                work = IoStream::BufferedRead(peek_buf, 0, Box::new(work));
-                            }
-                            Err(_) => {
-                                // Not a V2 frame — raw bridge data for STCP fallback.
-                                // read_v2_frame_raw already consumed some bytes; the
-                                // stream is in an indeterminate state. Fall through to
-                                // bridging — the bridge will get an error or partial data.
-                            }
+                            // Not a NatHoleSid with non-empty sid — replay for STCP bridging
+                            work = IoStream::BufferedRead(peek_buf, 0, Box::new(work));
+                        }
+                        Ok((frame_type, flags, payload)) => {
+                            // Non-Message frame type — replay for STCP bridging
+                            peek_buf.extend_from_slice(&frame_type.to_be_bytes());
+                            peek_buf.extend_from_slice(&flags.to_be_bytes());
+                            peek_buf.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                            peek_buf.extend_from_slice(&payload);
+                            work = IoStream::BufferedRead(peek_buf, 0, Box::new(work));
+                        }
+                        Err(_) => {
+                            // Not a V2 frame — raw bridge data for STCP fallback.
+                            // read_v2_frame_raw already consumed some bytes; the
+                            // stream is in an indeterminate state. Fall through to
+                            // bridging — the bridge will get an error or partial data.
                         }
                     }
-
-                    // Fall through to normal bridging for STCP fallback
                 }
 
-                #[cfg(feature = "vnet")]
-                if info.proxy_type == "vnet" {
-                    // VnetController is spawned in the service layer after TUN
-                    // creation. The work connection for vnet proxies carries
-                    // StartWorkConn for connection lifecycle signaling;
-                    // VnetPackets flow on the control connection.
-                    info!(label = %label, proxy_name = %proxy_name, "vnet work conn established (controller in service layer)");
-                    return;
-                }
+                // Fall through to normal bridging for STCP fallback
+            }
 
-                #[cfg(feature = "vnet")]
-                if info.plugin == "virtual_net" {
-                    info!(label = %label, proxy_name = %proxy_name, "Work conn {} handed to virtual_net plugin controller", label);
-                    let use_enc = swc.use_encryption.unwrap_or(info.use_encryption);
-                    let use_comp = swc.use_compression.unwrap_or(info.use_compression);
-                    run_virtual_net_plugin_work_conn(
-                        work,
-                        proxy_name.clone(),
-                        vnet_controller,
-                        vnet_tun_tx,
-                        use_enc,
-                        use_comp,
-                        enc_key,
-                    )
-                    .await;
-                    return;
-                }
+            #[cfg(feature = "vnet")]
+            if info.proxy_type == "vnet" {
+                // VnetController is spawned in the service layer after TUN
+                // creation. The work connection for vnet proxies carries
+                // StartWorkConn for connection lifecycle signaling;
+                // VnetPackets flow on the control connection.
+                info!(label = %label, proxy_name = %proxy_name, "vnet work conn established (controller in service layer)");
+                return;
+            }
 
-                if info.proxy_type == "udp" || info.proxy_type == "sudp" {
-                    // UDP/SUDP proxy: bridge work conn ↔ local UDP service.
-                    // Each distinct remote visitor gets its own ephemeral
-                    // local socket inside run_udp_work_conn (Go frp
-                    // per-remote semantics), so no session-scoped shared
-                    // socket is needed here — reload changes to
-                    // local_addr/encryption apply naturally on the next
-                    // work conn.
-                    let is_sudp = info.proxy_type == "sudp";
-                    // Provider-segment encryption honors the proxy config for
-                    // UDP and SUDP alike (Go frp three-stage model): the work
-                    // conn stream is wrapped in CipherReader/CipherWriter with
-                    // the token-derived key inside run_udp_work_conn. SUDP
-                    // compression stays off (the per-packet compression model
-                    // is not unified with Go's stream compression).
-                    let use_enc = info.use_encryption;
-                    let use_comp = info.use_compression && !is_sudp;
+            #[cfg(feature = "vnet")]
+            if info.plugin == "virtual_net" {
+                info!(label = %label, proxy_name = %proxy_name, "Work conn {} handed to virtual_net plugin controller", label);
+                let use_enc = swc.use_encryption.unwrap_or(info.use_encryption);
+                let use_comp = swc.use_compression.unwrap_or(info.use_compression);
+                run_virtual_net_plugin_work_conn(
+                    work,
+                    proxy_name.clone(),
+                    vnet_controller.clone(),
+                    vnet_tun_tx.clone(),
+                    use_enc,
+                    use_comp,
+                    enc_key,
+                )
+                .await;
+                return;
+            }
 
-                    info!(label = %label, proxy_name = %proxy_name, use_enc = %use_enc, use_comp = %use_comp,
+            if info.proxy_type == "udp" || info.proxy_type == "sudp" {
+                // UDP/SUDP proxy: bridge work conn ↔ local UDP service.
+                // Each distinct remote visitor gets its own ephemeral
+                // local socket inside run_udp_work_conn (Go frp
+                // per-remote semantics), so no session-scoped shared
+                // socket is needed here — reload changes to
+                // local_addr/encryption apply naturally on the next
+                // work conn.
+                let is_sudp = info.proxy_type == "sudp";
+                // Provider-segment encryption honors the proxy config for
+                // UDP and SUDP alike (Go frp three-stage model): the work
+                // conn stream is wrapped in CipherReader/CipherWriter with
+                // the token-derived key inside run_udp_work_conn. SUDP
+                // compression stays off (the per-packet compression model
+                // is not unified with Go's stream compression).
+                let use_enc = info.use_encryption;
+                let use_comp = info.use_compression && !is_sudp;
+
+                info!(label = %label, proxy_name = %proxy_name, use_enc = %use_enc, use_comp = %use_comp,
                         "Work conn {} bridging UDP for '{}' (enc={}, comp={})",
                         label, proxy_name, use_enc, use_comp);
 
-                    run_udp_work_conn(
-                        work,
-                        proxy_name.clone(),
-                        info.local_addr.clone(),
-                        enc_key,
-                        use_enc,
-                        use_comp,
-                        v2,
-                        session_alive.clone(),
-                        udp_packet_size,
-                        info.proxy_protocol_version.clone(),
-                        info.bandwidth_limiter.clone(),
-                        udp_packet_codec.clone(),
-                    )
-                    .await;
-                } else {
-                    // Check if session is still alive before bridging
-                    if !session_alive.load(Ordering::Acquire) {
-                        debug!(label = %label, "Work conn {}: session dead, skipping bridge", label);
-                        return;
-                    }
-                    // TCP/HTTP/STCP: connect to local TCP service and bridge.
-                    //
-                    // M9 (Go http_common.go:116-117 parity): hand the
-                    // https2http/https2https plugins the real tunnel peer —
-                    // their listener is loopback, so without this
-                    // X-Forwarded-For would carry 127.0.0.1. Pre-bind an
-                    // ephemeral loopback port and register it BEFORE `connect`
-                    // sends SYN so the plugin accept handler hits immediately
-                    // on first lookup with zero race and zero sleep.
-                    let mut _plugin_peer_guard: Option<crate::plugin::PluginPeerGuard> = None;
-                    let real_plugin_peer =
-                        if matches!(info.plugin.as_str(), "https2http" | "https2https") {
-                            match (swc.src_addr.as_deref(), swc.src_port) {
-                                (Some(src), Some(src_port)) => src
-                                    .parse::<std::net::IpAddr>()
-                                    .ok()
-                                    .map(|ip| std::net::SocketAddr::new(ip, src_port)),
-                                _ => None,
-                            }
-                        } else {
-                            None
-                        };
-                    let local_res = if let (Some(real_peer), Ok(target_addr)) = (
-                        real_plugin_peer,
-                        info.local_addr.parse::<std::net::SocketAddr>(),
-                    ) {
-                        if target_addr.is_ipv4() && target_addr.ip().is_loopback() {
-                            match tokio::net::TcpSocket::new_v4().and_then(|sock| {
-                                sock.bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))?;
-                                let dialer_port = sock.local_addr()?.port();
-                                Ok((sock, dialer_port))
-                            }) {
-                                Ok((sock, dialer_port)) => {
-                                    _plugin_peer_guard = Some(crate::plugin::register_plugin_peer(
-                                        dialer_port,
-                                        real_peer,
-                                    ));
-                                    match tokio::time::timeout(
-                                        std::time::Duration::from_secs(10),
-                                        sock.connect(target_addr),
-                                    )
-                                    .await
-                                    {
-                                        Ok(Ok(s)) => {
-                                            frp_core::transport::set_nodelay(&s);
-                                            Ok(s)
-                                        }
-                                        Ok(Err(e)) => {
-                                            _plugin_peer_guard = None;
-                                            Err(frp_core::Error::Transport(
-                                                format!(
-                                                    "connect to local plugin {target_addr}: {e}"
-                                                )
+                run_udp_work_conn(
+                    work,
+                    proxy_name.clone(),
+                    info.local_addr.clone(),
+                    enc_key,
+                    use_enc,
+                    use_comp,
+                    v2,
+                    session_alive.clone(),
+                    udp_packet_size,
+                    info.proxy_protocol_version.clone(),
+                    info.bandwidth_limiter.clone(),
+                    udp_packet_codec.clone(),
+                )
+                .await;
+            } else {
+                // Check if session is still alive before bridging
+                if !session_alive.load(Ordering::Acquire) {
+                    debug!(label = %label, "Work conn {}: session dead, skipping bridge", label);
+                    return;
+                }
+                // TCP/HTTP/STCP: connect to local TCP service and bridge.
+                //
+                // M9 (Go http_common.go:116-117 parity): hand the
+                // https2http/https2https plugins the real tunnel peer —
+                // their listener is loopback, so without this
+                // X-Forwarded-For would carry 127.0.0.1. Pre-bind an
+                // ephemeral loopback port and register it BEFORE `connect`
+                // sends SYN so the plugin accept handler hits immediately
+                // on first lookup with zero race and zero sleep.
+                let mut _plugin_peer_guard: Option<crate::plugin::PluginPeerGuard> = None;
+                let real_plugin_peer =
+                    if matches!(info.plugin.as_str(), "https2http" | "https2https") {
+                        match (swc.src_addr.as_deref(), swc.src_port) {
+                            (Some(src), Some(src_port)) => src
+                                .parse::<std::net::IpAddr>()
+                                .ok()
+                                .map(|ip| std::net::SocketAddr::new(ip, src_port)),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                let local_res = if let (Some(real_peer), Ok(target_addr)) = (
+                    real_plugin_peer,
+                    info.local_addr.parse::<std::net::SocketAddr>(),
+                ) {
+                    if target_addr.is_ipv4() && target_addr.ip().is_loopback() {
+                        match tokio::net::TcpSocket::new_v4().and_then(|sock| {
+                            sock.bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))?;
+                            let dialer_port = sock.local_addr()?.port();
+                            Ok((sock, dialer_port))
+                        }) {
+                            Ok((sock, dialer_port)) => {
+                                _plugin_peer_guard = Some(crate::plugin::register_plugin_peer(
+                                    dialer_port,
+                                    real_peer,
+                                ));
+                                match tokio::time::timeout(
+                                    std::time::Duration::from_secs(10),
+                                    sock.connect(target_addr),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(s)) => {
+                                        frp_core::transport::set_nodelay(&s);
+                                        Ok(s)
+                                    }
+                                    Ok(Err(e)) => {
+                                        _plugin_peer_guard = None;
+                                        Err(frp_core::Error::Transport(
+                                            format!("connect to local plugin {target_addr}: {e}")
                                                 .into(),
-                                            ))
-                                        }
-                                        Err(_) => {
-                                            _plugin_peer_guard = None;
-                                            Err(frp_core::Error::Transport(
-                                                format!(
-                                                    "connect to local plugin {target_addr}: timed out"
-                                                )
-                                                .into(),
-                                            ))
-                                        }
+                                        ))
+                                    }
+                                    Err(_) => {
+                                        _plugin_peer_guard = None;
+                                        Err(frp_core::Error::Transport(
+                                            format!(
+                                                "connect to local plugin {target_addr}: timed out"
+                                            )
+                                            .into(),
+                                        ))
                                     }
                                 }
-                                Err(_) => {
-                                    proxy::connect_local_with_dns(
-                                        &info.local_addr,
-                                        dns_server.as_deref(),
-                                    )
-                                    .await
-                                }
                             }
-                        } else {
-                            proxy::connect_local_with_dns(&info.local_addr, dns_server.as_deref())
+                            Err(_) => {
+                                proxy::connect_local_with_dns(
+                                    &info.local_addr,
+                                    dns_server.as_deref(),
+                                )
                                 .await
+                            }
                         }
                     } else {
                         proxy::connect_local_with_dns(&info.local_addr, dns_server.as_deref()).await
-                    };
-                    match local_res {
-                        Ok(mut local) => {
-                            // Fallback post-connect registration when pre-bind
-                            // did not run (e.g. non-IPv4 or hostname target).
-                            // F5: the guard stays bound at this arm scope so it
-                            // lives until the bridge exits.
-                            if _plugin_peer_guard.is_none() {
-                                if let Some(real_peer) = real_plugin_peer {
-                                    if let Ok(dialer_local) = local.local_addr() {
-                                        _plugin_peer_guard =
-                                            Some(crate::plugin::register_plugin_peer(
-                                                dialer_local.port(),
-                                                real_peer,
-                                            ));
+                    }
+                } else {
+                    proxy::connect_local_with_dns(&info.local_addr, dns_server.as_deref()).await
+                };
+                match local_res {
+                    Ok(mut local) => {
+                        // Fallback post-connect registration when pre-bind
+                        // did not run (e.g. non-IPv4 or hostname target).
+                        // F5: the guard stays bound at this arm scope so it
+                        // lives until the bridge exits.
+                        if _plugin_peer_guard.is_none() {
+                            if let Some(real_peer) = real_plugin_peer {
+                                if let Ok(dialer_local) = local.local_addr() {
+                                    _plugin_peer_guard = Some(crate::plugin::register_plugin_peer(
+                                        dialer_local.port(),
+                                        real_peer,
+                                    ));
+                                }
+                            }
+                        }
+                        // Write PROXY protocol header if configured. Go
+                        // parity (client/proxy/proxy.go:183-197,210,
+                        // f6688e2): the header is only emitted when the
+                        // source address is non-empty AND the source
+                        // port is non-zero; an empty destination address
+                        // defaults to "127.0.0.1" (Go net.ResolveTCPAddr
+                        // with the pre-set localhost default) and both
+                        // addresses are resolved as IpAddr. A resolution
+                        // failure logs and skips the header (Go closes
+                        // the conn — the header is informational,
+                        // dropping it keeps the data plane alive).
+                        let src_port = swc.src_port.unwrap_or(0);
+                        if !info.proxy_protocol_version.is_empty()
+                            && swc.src_addr.is_some()
+                            && src_port != 0
+                        {
+                            if let Some(ref src) = swc.src_addr {
+                                let dst = swc.dst_addr.as_deref().unwrap_or("127.0.0.1");
+                                if info.proxy_protocol_version == "v1" {
+                                    match frp_core::proxy_protocol::build_proxy_protocol_v1(
+                                        src,
+                                        dst,
+                                        src_port,
+                                        swc.dst_port.unwrap_or(0),
+                                    ) {
+                                        Ok(header) => {
+                                            if let Err(e) = local.write_all(header.as_bytes()).await
+                                            {
+                                                warn!(error = %e, "Failed to write PROXY v1 header: {}", e);
+                                            }
+                                        }
+                                        Err(e) => {
+                                            warn!(error = %e, "Failed to build PROXY v1 header (skipping): {}", e);
+                                        }
+                                    }
+                                } else if info.proxy_protocol_version == "v2" {
+                                    match frp_core::proxy_protocol::build_proxy_protocol_v2(
+                                        src,
+                                        dst,
+                                        src_port,
+                                        swc.dst_port.unwrap_or(0),
+                                    ) {
+                                        Ok(header) => {
+                                            if let Err(e) = local.write_all(&header).await {
+                                                warn!(error = %e, "Failed to write PROXY v2 header: {}", e);
+                                            }
+                                        }
+                                        Err(e) => {
+                                            warn!(error = %e, "Failed to build PROXY v2 header: {}", e);
+                                        }
                                     }
                                 }
                             }
-                            // Write PROXY protocol header if configured. Go
-                            // parity (client/proxy/proxy.go:183-197,210,
-                            // f6688e2): the header is only emitted when the
-                            // source address is non-empty AND the source
-                            // port is non-zero; an empty destination address
-                            // defaults to "127.0.0.1" (Go net.ResolveTCPAddr
-                            // with the pre-set localhost default) and both
-                            // addresses are resolved as IpAddr. A resolution
-                            // failure logs and skips the header (Go closes
-                            // the conn — the header is informational,
-                            // dropping it keeps the data plane alive).
-                            let src_port = swc.src_port.unwrap_or(0);
-                            if !info.proxy_protocol_version.is_empty()
-                                && swc.src_addr.is_some()
-                                && src_port != 0
-                            {
-                                if let Some(ref src) = swc.src_addr {
-                                    let dst = swc.dst_addr.as_deref().unwrap_or("127.0.0.1");
-                                    if info.proxy_protocol_version == "v1" {
-                                        match frp_core::proxy_protocol::build_proxy_protocol_v1(
-                                            src,
-                                            dst,
-                                            src_port,
-                                            swc.dst_port.unwrap_or(0),
-                                        ) {
-                                            Ok(header) => {
-                                                if let Err(e) =
-                                                    local.write_all(header.as_bytes()).await
-                                                {
-                                                    warn!(error = %e, "Failed to write PROXY v1 header: {}", e);
-                                                }
-                                            }
-                                            Err(e) => {
-                                                warn!(error = %e, "Failed to build PROXY v1 header (skipping): {}", e);
-                                            }
-                                        }
-                                    } else if info.proxy_protocol_version == "v2" {
-                                        match frp_core::proxy_protocol::build_proxy_protocol_v2(
-                                            src,
-                                            dst,
-                                            src_port,
-                                            swc.dst_port.unwrap_or(0),
-                                        ) {
-                                            Ok(header) => {
-                                                if let Err(e) = local.write_all(&header).await {
-                                                    warn!(error = %e, "Failed to write PROXY v2 header: {}", e);
-                                                }
-                                            }
-                                            Err(e) => {
-                                                warn!(error = %e, "Failed to build PROXY v2 header: {}", e);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            // Respect StartWorkConn's use_encryption/use_compression
-                            // if explicitly set (Some), otherwise fall back to
-                            // proxy info. This allows the server to disable
-                            // encryption for XTCP STCP fallback work connections
-                            // to avoid the dual-CipherWriter deadlock.
-                            let use_enc = swc.use_encryption.unwrap_or(info.use_encryption);
-                            let use_comp = swc.use_compression.unwrap_or(info.use_compression);
-                            let enc = if use_enc { Some(&enc_key) } else { None };
-                            proxy::bridge_streams(proxy::BridgeStreamsParams {
-                                local,
-                                work,
-                                name: &proxy_name,
-                                use_encryption: use_enc,
-                                use_compression: use_comp,
-                                enc_key: enc,
-                                bw_limiter: info.bandwidth_limiter.as_ref(),
-                                metrics: proxy_metrics,
-                            })
-                            .await;
                         }
-                        Err(e) => {
-                            warn!(label = %label, local_addr = %info.local_addr, error = %e, "Work conn {}: failed to connect to local {}: {}", label, info.local_addr, e);
-                        }
+                        // Respect StartWorkConn's use_encryption/use_compression
+                        // if explicitly set (Some), otherwise fall back to
+                        // proxy info. This allows the server to disable
+                        // encryption for XTCP STCP fallback work connections
+                        // to avoid the dual-CipherWriter deadlock.
+                        let use_enc = swc.use_encryption.unwrap_or(info.use_encryption);
+                        let use_comp = swc.use_compression.unwrap_or(info.use_compression);
+                        let enc = if use_enc { Some(&enc_key) } else { None };
+                        proxy::bridge_streams(proxy::BridgeStreamsParams {
+                            local,
+                            work,
+                            name: &proxy_name,
+                            use_encryption: use_enc,
+                            use_compression: use_comp,
+                            enc_key: enc,
+                            bw_limiter: info.bandwidth_limiter.as_ref(),
+                            metrics: proxy_metrics.clone(),
+                        })
+                        .await;
+                    }
+                    Err(e) => {
+                        warn!(label = %label, local_addr = %info.local_addr, error = %e, "Work conn {}: failed to connect to local {}: {}", label, info.local_addr, e);
                     }
                 }
             }
-            Ok(other) => {
-                warn!(label = %label, v1_type = ?other.v1_type_byte(), "Work conn {}: unexpected message: {:?}", label, other.v1_type_byte());
-            }
-            Err(e) => {
-                debug!(label = %label, error = %e, "Work conn {}: read error: {}", label, e);
-            }
         }
+        Ok(other) => {
+            warn!(label = %label, v1_type = ?other.v1_type_byte(), "Work conn {}: unexpected message: {:?}", label, other.v1_type_byte());
+        }
+        Err(e) => {
+            debug!(label = %label, error = %e, "Work conn {}: read error: {}", label, e);
+        }
+    }
 
-        debug!(label = %label, "Work conn {} completed", label);
+    debug!(label = %label, "Work conn {} completed", label);
 
-        // Pool replenishment is server-driven (ReqWorkConn), matching Go frp
-        // v0.70. The client does NOT auto-spawn replacements — if it did,
-        // concurrent completions could push the pool past server pool_cap
-        // before the server can refuse, wasting TCP/TLS/yamux setup.
-    })
+    // Pool replenishment is server-driven (ReqWorkConn), matching Go frp
+    // v0.70. The client does NOT auto-spawn replacements — if it did,
+    // concurrent completions could push the pool past server pool_cap
+    // before the server can refuse, wasting TCP/TLS/yamux setup.
 }
 
 #[cfg(test)]
@@ -1471,48 +1410,73 @@ mod tests {
         let quic_conn = ();
 
         WorkConnConfig {
-            server_addr: "127.0.0.1".to_string(),
-            server_port: 1,
-            protocol: frp_core::transport::TransportProtocol::Tcp,
-            run_id: "burst-test-run-id".to_string(),
-            proxy_info_map: Arc::new(RwLock::new(HashMap::new())),
-            enc_key: [0; 16],
+            session: Arc::new(WorkConnSessionConfig {
+                server_addr: "127.0.0.1".to_string(),
+                server_port: 1,
+                protocol: frp_core::transport::TransportProtocol::Tcp,
+                run_id: "burst-test-run-id".to_string(),
+                proxy_info_map: Arc::new(RwLock::new(HashMap::new())),
+                enc_key: [0; 16],
+                auth_cfg: Arc::new(AuthConfig::with_token("test-token")),
+                tls_enable: false,
+                tls_server_name: String::new(),
+                tls_ca_file: None,
+                tls_skip_verify: false,
+                tls_use_system_ca: false,
+                tls_cert_file: None,
+                tls_key_file: None,
+                dns_server: None,
+                yamux: None,
+                quic_conn,
+                v2: false,
+                oidc_client: None,
+                udp_packet_size: 65535,
+                proxy_metrics: Arc::new(frp_core::metrics::ProxyMetricsRegistry::new()),
+                client_auth_scopes: Vec::new(),
+                server_auth_scopes: Vec::new(),
+                disable_custom_tls_first_byte: true,
+                keepalive_secs: 0,
+                tcp_send_buffer_size: 0,
+                tcp_recv_buffer_size: 0,
+                kcp_dead_link: frp_core::KCP_DEAD_LINK_DEFAULT,
+                kcp_liveness_probe: true,
+                kcp_sender_thread: true,
+                bind_addr: None,
+                proxy_url: String::new(),
+                dial_timeout_secs: 1,
+                xtcp_tx,
+                session_alive,
+                udp_packet_codec: String::new(),
+                #[cfg(feature = "vnet")]
+                vnet_controller: Arc::new(frp_vnet::controller::ClientVnetController::new()),
+                #[cfg(feature = "vnet")]
+                vnet_tun_tx: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            }),
             pool_id,
-            auth_cfg: Arc::new(AuthConfig::with_token("test-token")),
-            tls_enable: false,
-            tls_server_name: String::new(),
-            tls_ca_file: None,
-            tls_use_system_ca: false,
-            tls_cert_file: None,
-            tls_key_file: None,
-            dns_server: None,
-            yamux: None,
-            quic_conn,
-            v2: false,
-            oidc_client: None,
-            udp_packet_size: 65535,
-            proxy_metrics: Arc::new(frp_core::metrics::ProxyMetricsRegistry::new()),
-            client_auth_scopes: Vec::new(),
-            server_auth_scopes: Vec::new(),
-            disable_custom_tls_first_byte: true,
-            keepalive_secs: 0,
-            kcp_dead_link: frp_core::KCP_DEAD_LINK_DEFAULT,
-            kcp_liveness_probe: true,
-            kcp_sender_thread: true,
-            bind_addr: None,
-            proxy_url: String::new(),
-            dial_timeout_secs: 1,
-            xtcp_tx,
-            session_alive,
-            udp_packet_codec: String::new(),
             spawned_counter,
-            #[cfg(feature = "vnet")]
-            vnet_tuns: Arc::new(Mutex::new(HashMap::new())),
-            #[cfg(feature = "vnet")]
-            vnet_controller: Arc::new(frp_vnet::controller::ClientVnetController::new()),
-            #[cfg(feature = "vnet")]
-            vnet_tun_tx: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
+    }
+
+    #[test]
+    fn build_work_conn_dial_options_forwards_all_transport_fields() {
+        let (xtcp_tx, _xtcp_rx) = mpsc::channel(1);
+        let session_alive = Arc::new(AtomicBool::new(true));
+        let mut wc = test_work_conn_config(-1, xtcp_tx, session_alive, None);
+        {
+            let s = Arc::get_mut(&mut wc.session).unwrap();
+            s.dns_server = Some("9.9.9.9:53".to_string());
+            s.tls_enable = true;
+            s.tls_skip_verify = true;
+            s.tls_use_system_ca = true;
+            s.tcp_send_buffer_size = 262_144;
+            s.tcp_recv_buffer_size = 524_288;
+        }
+        let opts = build_work_conn_dial_options(&wc.session);
+        assert_eq!(opts.dns_server.as_deref(), Some("9.9.9.9:53"));
+        assert!(opts.tls_skip_verify);
+        assert!(opts.tls_use_system_ca);
+        assert_eq!(opts.tcp_send_buffer_size, 262_144);
+        assert_eq!(opts.tcp_recv_buffer_size, 524_288);
     }
 
     #[test]
@@ -1642,12 +1606,15 @@ printf '%s' \"$2\"\n";
         let (xtcp_tx, _xtcp_rx) = mpsc::channel(1);
         let session_alive = Arc::new(AtomicBool::new(true));
         let mut cfg = test_work_conn_config(-1, xtcp_tx, session_alive, None);
-        cfg.server_port = port;
-        cfg.run_id = "nwc-oidc-run-id".to_string();
-        cfg.oidc_client = Some(Arc::new(oidc));
-        // Only an advertised NewWorkConns scope makes the client authenticate
-        // this frame at all (Go parity: scope_requires_auth).
-        cfg.client_auth_scopes = vec!["NewWorkConns".to_string()];
+        {
+            let s = Arc::get_mut(&mut cfg.session).unwrap();
+            s.server_port = port;
+            s.run_id = "nwc-oidc-run-id".to_string();
+            s.oidc_client = Some(Arc::new(oidc));
+            // Only an advertised NewWorkConns scope makes the client authenticate
+            // this frame at all (Go parity: scope_requires_auth).
+            s.client_auth_scopes = vec!["NewWorkConns".to_string()];
+        }
 
         let handle = spawn_work_conn(cfg);
 

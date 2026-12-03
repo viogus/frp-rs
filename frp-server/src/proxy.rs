@@ -1,10 +1,18 @@
 use dashmap::DashMap;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::sync::Mutex;
 use tokio::sync::RwLock;
 use tokio::time::{Duration, Instant};
+
+#[inline]
+fn udp_port_of(info: &ProxyInfo) -> Option<u16> {
+    if info.proxy_type == "udp" || info.proxy_type == "sudp" {
+        info.remote_port
+    } else {
+        None
+    }
+}
 
 /// Maximum consecutive failures before a group backend is marked unhealthy.
 const MAX_CONSECUTIVE_FAILURES: u32 = 3;
@@ -202,11 +210,15 @@ pub struct ProxyManager {
     /// Sharded lock-free map (dashmap): per-proxy lookups on every
     /// NewWorkConn dispatch no longer contend on one global read lock.
     proxies: DashMap<String, Arc<ProxyInfo>>,
+    /// Reverse UDP/SUDP index: bound port → proxy names holding that port.
+    /// Keeps `udp_port_has_other_owner` O(owners_on_port) instead of scanning
+    /// every registered proxy.
+    udp_ports: DashMap<u16, HashSet<String>>,
     by_client: RwLock<HashMap<String, HashMap<String, Arc<ProxyInfo>>>>,
     /// group name → sorted list of proxy names (for round-robin selection)
     groups: RwLock<HashMap<String, Vec<String>>>,
-    /// Per-group round-robin counters. Incremented on each selection.
-    group_counters: Mutex<HashMap<String, u64>>,
+    /// Per-group lock-free round-robin counters. Incremented on each selection.
+    group_counters: DashMap<String, AtomicU64>,
     /// Per-proxy health state for group load balancing.
     /// Keyed by proxy name (same as `proxies` keys).
     group_health: RwLock<HashMap<String, GroupMemberHealth>>,
@@ -226,12 +238,51 @@ impl ProxyManager {
     pub fn new() -> Self {
         Self {
             proxies: DashMap::new(),
+            udp_ports: DashMap::new(),
             by_client: RwLock::new(HashMap::new()),
             groups: RwLock::new(HashMap::new()),
-            group_counters: Mutex::new(HashMap::new()),
+            group_counters: DashMap::new(),
             group_health: RwLock::new(HashMap::new()),
             health_tracking_active: AtomicBool::new(false),
         }
+    }
+
+    fn index_udp_port(&self, name: &str, port: u16) {
+        self.udp_ports
+            .entry(port)
+            .or_default()
+            .insert(name.to_string());
+    }
+
+    fn unindex_udp_port_if_not_live(&self, name: &str, old_port: u16) {
+        if self.proxies.get(name).and_then(|r| udp_port_of(&r)) == Some(old_port) {
+            return;
+        }
+        if let dashmap::mapref::entry::Entry::Occupied(mut entry) = self.udp_ports.entry(old_port) {
+            entry.get_mut().remove(name);
+            if entry.get().is_empty() {
+                entry.remove();
+            }
+        }
+    }
+
+    /// True if a live UDP/SUDP proxy not in `exclude` still holds `port`.
+    pub fn udp_port_has_other_owner(&self, port: u16, exclude: &HashSet<String>) -> bool {
+        self.udp_ports
+            .get(&port)
+            .is_some_and(|owners| owners.iter().any(|name| !exclude.contains(name)))
+    }
+
+    #[inline]
+    fn next_group_seq(&self, group: &str) -> u64 {
+        // String key alloc happens only on the first selection for a group.
+        if let Some(counter) = self.group_counters.get(group) {
+            return counter.fetch_add(1, Ordering::Relaxed);
+        }
+        self.group_counters
+            .entry(group.to_string())
+            .or_insert_with(|| AtomicU64::new(0))
+            .fetch_add(1, Ordering::Relaxed)
     }
 
     /// Readiness probe. With the DashMap migration the registry has no global
@@ -298,6 +349,23 @@ impl ProxyManager {
                 None
             }
         };
+        if let Some(ref old) = replaced {
+            if let Some(old_port) = udp_port_of(old) {
+                self.unindex_udp_port_if_not_live(&name, old_port);
+            }
+        }
+        #[cfg(feature = "dashboard")]
+        crate::metrics::prom::proxy_registered(
+            &name,
+            &info.proxy_type,
+            replaced.as_ref().map(|o| o.proxy_type.as_str()),
+        );
+        if let Some(new_port) = udp_port_of(&info) {
+            self.index_udp_port(&name, new_port);
+            if self.proxies.get(&name).and_then(|r| udp_port_of(&r)) != Some(new_port) {
+                self.unindex_udp_port_if_not_live(&name, new_port);
+            }
+        }
         // Group index migration: a replaced entry moving to a different
         // group must leave its old group (cleaning up the group and its
         // round-robin counter when empty, mirroring remove()). A
@@ -310,12 +378,7 @@ impl ProxyManager {
                         members.retain(|n| n != &name);
                         if members.is_empty() {
                             groups.remove(old_group);
-                            // Clean up stale round-robin counter
-                            let mut counters = self
-                                .group_counters
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            counters.remove(old_group);
+                            self.group_counters.remove(old_group);
                         }
                     }
                 }
@@ -486,6 +549,9 @@ impl ProxyManager {
 
     /// Index cleanup after a proxy entry was removed from `proxies`.
     async fn cleanup_removed(&self, name: &str, info: Arc<ProxyInfo>) {
+        if let Some(old_port) = udp_port_of(&info) {
+            self.unindex_udp_port_if_not_live(name, old_port);
+        }
         // A concurrent register() may have re-inserted a proxy under the
         // same name between our remove and the index cleanup below
         // (register() only touches `proxies` first, then the indexes).
@@ -504,12 +570,7 @@ impl ProxyManager {
                     members.retain(|n| n != name);
                     if members.is_empty() {
                         groups.remove(group);
-                        // Clean up stale round-robin counter
-                        let mut counters = self
-                            .group_counters
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        counters.remove(group);
+                        self.group_counters.remove(group);
                     }
                 }
             }
@@ -534,90 +595,97 @@ impl ProxyManager {
     ///
     /// `proxies` is a sharded DashMap, so it no longer participates in the
     /// global tokio-lock ordering. The remaining canonical order is:
+    ///
     ///   1. `self.by_client` (tokio RwLock)
     ///   2. `self.groups` (tokio RwLock)
-    ///   3. `self.group_counters` (std Mutex)
+    ///
+    /// `proxies`, `udp_ports`, and `group_counters` are sharded `DashMap`s
+    /// touched strictly without nesting or `.await`s.
     ///
     /// The by_client entry is removed first (taking proxies out of
-    /// visibility), then the DashMap sweep via `retain` runs synchronously,
-    /// and finally group + health indexes are cleaned up. Each lock is held
-    /// one at a time and never across the other's acquisition, so no
-    /// drop/reacquire dance is needed.
+    /// visibility), then only that client's proxies are removed O(k) from
+    /// `proxies` and `udp_ports`, and finally group + health indexes are
+    /// cleaned up. Each lock is held one at a time and never across another
+    /// acquisition.
     ///
     /// **Do not** reorder these locks without verifying the full call graph
     /// for cycles. The existing callers acquire in this order; changing it
     /// risks deadlock with `register`, `unregister`, or `select_group_backend`.
-    pub async fn remove_client(&self, run_id: &str) {
+    pub async fn remove_client(&self, run_id: &str) -> Vec<String> {
         let mut by_client = self.by_client.write().await;
         let client_proxies = by_client.remove(run_id);
         drop(by_client);
-        if let Some(client_proxies) = client_proxies {
-            // Collect owned (name, group) pairs first: DashMap guards are
-            // not Send and must not be held across .await.
-            let removed: Vec<(String, Option<String>)> = client_proxies
-                .values()
-                .map(|p| (p.name.clone(), p.group.clone()))
-                .collect();
-            // Remove every proxy belonging to this client in one sweep.
-            // DashMap supports retain; shard locks are held only for the
-            // synchronous callback (no .await inside).
-            self.proxies.retain(|_, v| v.run_id != run_id);
-            // Group index cleanup. The by_client entry is already gone and
-            // the DashMap sweep is done, so each group lock acquisition is
-            // short and non-nested.
-            for (name, group) in &removed {
-                if let Some(ref group) = group {
-                    if !group.is_empty() {
-                        let mut groups = self.groups.write().await;
-                        if let Some(members) = groups.get_mut(group) {
-                            members.retain(|n| n != name);
-                            if members.is_empty() {
-                                groups.remove(group);
-                                // Clean up stale round-robin counter.
-                                // group_counters is a std Mutex (not tokio),
-                                // so it must not be held across .await. It is
-                                // always acquired last.
-                                let mut counters = self
-                                    .group_counters
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                counters.remove(group);
-                            }
+        let Some(client_proxies) = client_proxies else {
+            return Vec::new();
+        };
+        let candidate_names: Vec<String> = client_proxies.into_keys().collect();
+        let mut removed: Vec<(String, Option<String>)> = Vec::with_capacity(candidate_names.len());
+        // O(k) per-proxy removal scoped strictly to this client's names.
+        for name in candidate_names {
+            if let Some((_, info)) = self.proxies.remove_if(&name, |_, v| v.run_id == run_id) {
+                if let Some(port) = udp_port_of(&info) {
+                    self.unindex_udp_port_if_not_live(&name, port);
+                }
+                removed.push((name, info.group.clone()));
+            }
+        }
+        // Group index cleanup. The by_client entry is already gone and
+        // the DashMap removals are done, so each group lock acquisition is
+        // short and non-nested.
+        for (name, group) in &removed {
+            if let Some(ref group) = group {
+                if !group.is_empty() {
+                    let mut groups = self.groups.write().await;
+                    if let Some(members) = groups.get_mut(group) {
+                        members.retain(|n| n != name);
+                        if members.is_empty() {
+                            groups.remove(group);
+                            self.group_counters.remove(group);
                         }
                     }
                 }
             }
-            // Clean up health tracking for the removed proxies.
-            {
-                let mut health = self.group_health.write().await;
-                for (name, _) in &removed {
-                    health.remove(name);
-                }
-                if health.is_empty() {
-                    self.health_tracking_active.store(false, Ordering::Release);
-                }
+        }
+        // Clean up health tracking for the removed proxies.
+        {
+            let mut health = self.group_health.write().await;
+            for (name, _) in &removed {
+                health.remove(name);
             }
-            // A concurrent register() for this run_id may have raced the
-            // sweep: its proxy can end up removed from `proxies` while its
-            // by_client entry survives (or vice versa — register() writes
-            // by_client after `proxies`, so the interleaving is possible).
-            // Re-sync by_client so it only references proxies that are still
-            // in the registry — a phantom by_client entry would otherwise
-            // surface a removed proxy to list_client (audit finding 9).
-            {
-                let mut by_client = self.by_client.write().await;
-                by_client.retain(|_, proxies| {
-                    proxies.retain(|name, _| self.proxies.contains_key(name));
-                    !proxies.is_empty()
-                });
+            if health.is_empty() {
+                self.health_tracking_active.store(false, Ordering::Release);
             }
         }
+        // A concurrent register() for this run_id may have raced the
+        // sweep: scope re-sync strictly to `run_id` instead of scanning
+        // every other client.
+        {
+            let mut by_client = self.by_client.write().await;
+            if let Some(proxies) = by_client.get_mut(run_id) {
+                proxies.retain(|name, _| self.proxies.contains_key(name));
+                if proxies.is_empty() {
+                    by_client.remove(run_id);
+                }
+            }
+        }
+        removed.into_iter().map(|(name, _)| name).collect()
     }
 
     /// Report a successful connection to a backend, resetting its health.
     pub async fn report_backend_success(&self, name: &str) {
         if !self.health_tracking_active.load(Ordering::Acquire) {
             return;
+        }
+        {
+            let health = self.group_health.read().await;
+            let needs_reset = health.get(name).is_some_and(|entry| {
+                entry.consecutive_failures > 0
+                    || entry.state != HealthState::Healthy
+                    || entry.last_failure.is_some()
+            });
+            if !needs_reset {
+                return;
+            }
         }
         let mut health = self.group_health.write().await;
         if let Some(entry) = health.get_mut(name) {
@@ -678,20 +746,8 @@ impl ProxyManager {
                     .fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64));
                 Some(members[hash as usize % members.len()].clone())
             } else {
-                let mut counters = self
-                    .group_counters
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                // Key precomputation (audit §3 item 7): `entry(group.to_string())`
-                // allocated a String on EVERY connection. `get_mut` takes the
-                // borrowed key, so the allocation happens only the first time a
-                // group is seen.
-                let counter = match counters.get_mut(group) {
-                    Some(c) => c,
-                    None => counters.entry(group.to_string()).or_insert(0),
-                };
-                let idx = (*counter as usize) % members.len();
-                *counter += 1;
+                let seq = self.next_group_seq(group);
+                let idx = (seq as usize) % members.len();
                 Some(members[idx].clone())
             };
         }
@@ -743,21 +799,9 @@ impl ProxyManager {
             let idx = pool_indices[hash as usize % pool_indices.len()];
             Some(members[idx].clone())
         } else {
-            // True round-robin: increment counter, modulo pool count.
-            let mut counters = self
-                .group_counters
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            // Key precomputation (audit §3 item 7): `entry(group.to_string())`
-            // allocated a String on EVERY connection. `get_mut` takes the
-            // borrowed key, so the allocation happens only the first time a
-            // group is seen.
-            let counter = match counters.get_mut(group) {
-                Some(c) => c,
-                None => counters.entry(group.to_string()).or_insert(0),
-            };
-            let idx = pool_indices[(*counter as usize) % pool_indices.len()];
-            *counter += 1;
+            // True round-robin: atomic sequence modulo pool count.
+            let seq = self.next_group_seq(group);
+            let idx = pool_indices[(seq as usize) % pool_indices.len()];
             Some(members[idx].clone())
         }
     }
@@ -1475,5 +1519,77 @@ mod tests {
             "flag must be true once report_backend_failure completes"
         );
         assert!(mgr.group_health.read().await.contains_key("backend-a"));
+    }
+
+    #[tokio::test]
+    async fn report_backend_success_read_first_skips_write_lock_for_healthy_entries() {
+        let mgr = ProxyManager::new();
+        // Arm health_tracking_active via another proxy's failure.
+        mgr.report_backend_failure("backend-failing").await;
+
+        // Holding a read lock on the same task would deadlock if
+        // report_backend_success tried to take group_health.write() for
+        // an absent or already-healthy proxy.
+        let _read_guard = mgr.group_health.read().await;
+        mgr.report_backend_success("backend-healthy").await;
+    }
+
+    #[tokio::test]
+    async fn udp_port_owner_index_stays_consistent_across_lifecycle() {
+        let mgr = ProxyManager::new();
+        let make_udp = |name: &str, run_id: &str, port: u16, cid: u64| ProxyInfo {
+            name: name.to_string(),
+            proxy_type: "sudp".to_string(),
+            run_id: run_id.to_string(),
+            control_id: cid,
+            remote_port: Some(port),
+            sk: None,
+            group: None,
+            group_key: None,
+            local_addr: None,
+            use_encryption: false,
+            use_compression: false,
+            virtual_net: None,
+            allow_users: Vec::new(),
+            proxy_protocol_version: String::new(),
+            udp_packet_codec: String::new(),
+            response_headers: HashMap::new(),
+            compiled_response_headers: Arc::default(),
+            custom_domains: Vec::new(),
+            route_by_http_user: String::new(),
+            multiplexer: String::new(),
+            bandwidth_limit: String::new(),
+            bandwidth_limit_mode: String::new(),
+            bandwidth_limiter: None,
+            user: String::new(),
+            user_conn_sem: None,
+        };
+
+        mgr.register("r1".into(), make_udp("u1", "r1", 7001, 1))
+            .await
+            .unwrap();
+        mgr.register("r2".into(), make_udp("u2", "r2", 7001, 1))
+            .await
+            .unwrap();
+
+        let exclude_u1: HashSet<String> = ["u1".to_string()].into_iter().collect();
+        let exclude_both: HashSet<String> =
+            ["u1".to_string(), "u2".to_string()].into_iter().collect();
+        assert!(mgr.udp_port_has_other_owner(7001, &exclude_u1));
+        assert!(!mgr.udp_port_has_other_owner(7001, &exclude_both));
+
+        // Supersession moving u1 to port 7002 removes u1 from 7001 and indexes 7002.
+        mgr.register_or_replace("r1".into(), make_udp("u1", "r1", 7002, 2))
+            .await
+            .unwrap();
+        assert!(mgr.udp_port_has_other_owner(7001, &HashSet::new()));
+        assert!(!mgr.udp_port_has_other_owner(7001, &["u2".to_string()].into_iter().collect()));
+        assert!(mgr.udp_port_has_other_owner(7002, &HashSet::new()));
+
+        mgr.remove_client("r1").await;
+        assert!(!mgr.udp_port_has_other_owner(7002, &HashSet::new()));
+
+        mgr.remove("u2").await;
+        assert!(!mgr.udp_port_has_other_owner(7001, &HashSet::new()));
     }
 }

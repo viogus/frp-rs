@@ -1,5 +1,4 @@
 use std::io;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -15,6 +14,60 @@ use crate::transport::IoStream;
 /// so a transport read containing many small frames costs one write instead of
 /// one write per frame.
 const MAX_WORK_TO_USER_BATCH: usize = 256 * 1024;
+
+/// Batch threshold (1 MiB) before flushing per-direction bridge byte counters to
+/// `ProxyMetrics`. Unflushed bytes also flush on `Poll::Pending` and `Drop`.
+const METRICS_BATCH_FLUSH_BYTES: u64 = 1024 * 1024;
+
+struct BatchedMetricCounter<'a> {
+    target: Option<&'a crate::metrics::ProxyMetrics>,
+    is_in: bool,
+    pending: u64,
+}
+
+impl<'a> BatchedMetricCounter<'a> {
+    #[inline]
+    fn new(metrics: Option<&'a Arc<crate::metrics::ProxyMetrics>>, is_in: bool) -> Self {
+        Self {
+            target: metrics.map(Arc::as_ref),
+            is_in,
+            pending: 0,
+        }
+    }
+
+    #[inline]
+    fn add(&mut self, bytes: u64) {
+        if self.target.is_none() || bytes == 0 {
+            return;
+        }
+        self.pending = self.pending.saturating_add(bytes);
+        if self.pending >= METRICS_BATCH_FLUSH_BYTES {
+            self.flush();
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self) {
+        if self.pending == 0 {
+            return;
+        }
+        let delta = std::mem::take(&mut self.pending);
+        if let Some(m) = self.target {
+            if self.is_in {
+                m.record_traffic(delta, 0);
+            } else {
+                m.record_traffic(0, delta);
+            }
+        }
+    }
+}
+
+impl Drop for BatchedMetricCounter<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
 
 /// Body-less HTTP 504 response written to the user when the work→user read
 /// errors with `TimedOut` — the caller-owned response-head deadline (the
@@ -195,6 +248,7 @@ async fn bridge_user_to_work<W: AsyncWrite + Unpin>(
     // so an idle or immediately closed connection holds 0 B.
     let mut comp_buf = Vec::new();
     let mut compressor: Option<encryption::SnappyCompressor> = None;
+    let mut in_counter = BatchedMetricCounter::new(metrics.as_ref(), true);
 
     if had_pre_read {
         // Pre-read bytes (VHost HTTP parsing): write through WorkWriter.
@@ -265,8 +319,11 @@ async fn bridge_user_to_work<W: AsyncWrite + Unpin>(
     // more data or EOF happened to arrive — a deadlock for a request whose
     // size lands exactly on the read buffer boundary.
     loop {
-        let n = match read_pooled(&mut user_r, &mut buf).await {
-            Ok(0) => break,
+        let n = match read_pooled_flushing(&mut user_r, &mut buf, &mut in_counter).await {
+            Ok(0) => {
+                in_counter.flush();
+                break;
+            }
             Ok(n) => {
                 trace_hex!(
                     n,
@@ -274,12 +331,11 @@ async fn bridge_user_to_work<W: AsyncWrite + Unpin>(
                     "bridge user_to_work: read {} bytes",
                     n
                 );
-                if let Some(ref m) = metrics {
-                    m.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
-                }
+                in_counter.add(n as u64);
                 n
             }
             Err(e) => {
+                in_counter.flush();
                 tracing::debug!(error = %e, "bridge user_to_work: read error");
                 break;
             }
@@ -456,6 +512,7 @@ async fn bridge_work_to_user(
     // Lazily allocate batch_buf and the decompressor on first incoming chunk.
     let mut batch_buf = Vec::new();
     let mut decompressor: Option<encryption::SnappyDecompressor> = None;
+    let mut out_counter = BatchedMetricCounter::new(metrics.as_ref(), false);
     // Gateway error heads (404/504 below) are safe to write only while no
     // FINAL response head has reached the user — Go's vhost ErrorHandler
     // runs solely on a RoundTrip failure and a mid-body error merely aborts
@@ -471,7 +528,7 @@ async fn bridge_work_to_user(
     // legs (no injector) produce none of the three error kinds below — raw
     // sockets error ConnectionReset-class and their clean close is Ok(0).
     'read_loop: loop {
-        let read_res = read_pooled(&mut work_r, &mut buf).await;
+        let read_res = read_pooled_flushing(&mut work_r, &mut buf, &mut out_counter).await;
         let n = match read_res {
             // Clean EOF. After a complete head — or on any leg without an
             // injector — this is normal end-of-stream (backend closed) and
@@ -480,7 +537,10 @@ async fn bridge_work_to_user(
             // Err(UnexpectedEof) so the 404 arm below answers it (Go
             // readResponse errors on an unterminated head → ErrorHandler
             // 404; nothing is relayed).
-            Ok(0) => break,
+            Ok(0) => {
+                out_counter.flush();
+                break;
+            }
             Ok(n) => {
                 trace_hex!(
                     n,
@@ -590,9 +650,7 @@ async fn bridge_work_to_user(
                 if let Some(lim) = limiter {
                     BandwidthLimiter::consume_shared(lim, added).await;
                 }
-                if let Some(ref m) = metrics {
-                    m.bytes_out.fetch_add(added as u64, Ordering::Relaxed);
-                }
+                out_counter.add(added as u64);
                 if batch_buf.len() >= MAX_WORK_TO_USER_BATCH {
                     if let Err(e) = user_w.write_all(&batch_buf).await {
                         tracing::debug!(error = %e, "bridge work_to_user: write error (batch)");
@@ -614,10 +672,7 @@ async fn bridge_work_to_user(
                 if let Some(lim) = limiter {
                     BandwidthLimiter::consume_shared(lim, plaintext.len()).await;
                 }
-                if let Some(ref m) = metrics {
-                    m.bytes_out
-                        .fetch_add(plaintext.len() as u64, Ordering::Relaxed);
-                }
+                out_counter.add(plaintext.len() as u64);
                 if let Err(e) = user_w.write_all(plaintext).await {
                     tracing::debug!(error = %e, "bridge work_to_user: write error");
                     break 'read_loop;
@@ -1300,12 +1355,10 @@ where
     Ok((x, y))
 }
 
-/// Read from `reader` into a lazily-acquired pooled buffer, releasing the buffer
-/// immediately if `poll_read` returns `Poll::Pending` so idle/half-closed
-/// connections retain 0 B of pooled slab memory while parked.
-async fn read_pooled<R: tokio::io::AsyncRead + Unpin>(
+async fn read_pooled_flushing<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
     guard_slot: &mut Option<PoolGuard>,
+    counter: &mut BatchedMetricCounter<'_>,
 ) -> io::Result<usize> {
     std::future::poll_fn(|cx| {
         let guard = guard_slot.get_or_insert_with(PoolGuard::acquire);
@@ -1314,9 +1367,13 @@ async fn read_pooled<R: tokio::io::AsyncRead + Unpin>(
             std::task::Poll::Ready(Ok(())) => std::task::Poll::Ready(Ok(rb.filled().len())),
             std::task::Poll::Ready(Err(e)) => {
                 *guard_slot = None;
+                counter.flush();
                 std::task::Poll::Ready(Err(e))
             }
             std::task::Poll::Pending => {
+                // Flush buffered metric counts before parking so idle
+                // connections expose exact byte totals immediately.
+                counter.flush();
                 // Waker is registered on `reader`; release the buffer back to the
                 // pool until wakeup.
                 *guard_slot = None;
@@ -1325,6 +1382,17 @@ async fn read_pooled<R: tokio::io::AsyncRead + Unpin>(
         }
     })
     .await
+}
+
+/// Read from `reader` into a lazily-acquired pooled buffer, releasing the buffer
+/// immediately if `poll_read` returns `Poll::Pending` so idle/half-closed
+/// connections retain 0 B of pooled slab memory while parked.
+async fn read_pooled<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    guard_slot: &mut Option<PoolGuard>,
+) -> io::Result<usize> {
+    let mut noop = BatchedMetricCounter::new(None, true);
+    read_pooled_flushing(reader, guard_slot, &mut noop).await
 }
 
 /// One-direction copy through a `Pending`-released `PoolGuard` buffer.

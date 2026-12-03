@@ -24,17 +24,59 @@
 //! stream transports (TCP, TLS, WS/WSS) can fail immediately and therefore try
 //! the whole list.
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+const MAX_DNS_CACHE_ENTRIES: usize = 256;
+const DNS_CACHE_TTL: Duration = Duration::from_secs(15);
+
+static DNS_CACHE: Mutex<VecDeque<(String, Instant, Vec<SocketAddr>)>> = Mutex::new(VecDeque::new());
+
+fn dns_cache_get(
+    cache: &Mutex<VecDeque<(String, Instant, Vec<SocketAddr>)>>,
+    key: &str,
+    now: Instant,
+    ttl: Duration,
+) -> Option<Vec<SocketAddr>> {
+    let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .iter()
+        .rev()
+        .find(|(k, ts, _)| k == key && now.saturating_duration_since(*ts) < ttl)
+        .map(|(_, _, addrs)| addrs.clone())
+}
+
+fn dns_cache_insert(
+    cache: &Mutex<VecDeque<(String, Instant, Vec<SocketAddr>)>>,
+    key: String,
+    now: Instant,
+    addrs: Vec<SocketAddr>,
+    max_entries: usize,
+) {
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = guard.iter().position(|(k, _, _)| k == &key) {
+        guard.remove(pos);
+    } else if guard.len() >= max_entries {
+        guard.pop_front();
+    }
+    guard.push_back((key, now, addrs));
+}
 
 /// Resolve `addr` (`host:port`, or a literal socket address) to every address,
 /// in resolver order, without duplicates.
 ///
+/// Positive DNS responses are memoized for 15s (bounded at 256 entries);
+/// socket address literals bypass the cache and errors are never cached.
 /// `ErrorKind::NotFound` means the resolver returned no records; any other kind
 /// is the resolver's own failure.
 pub(crate) async fn resolve_peers(addr: &str) -> std::io::Result<Vec<SocketAddr>> {
     if let Ok(peer) = addr.parse::<SocketAddr>() {
         return Ok(vec![peer]);
+    }
+    if let Some(cached) = dns_cache_get(&DNS_CACHE, addr, Instant::now(), DNS_CACHE_TTL) {
+        return Ok(cached);
     }
     let mut peers: Vec<SocketAddr> = Vec::new();
     for peer in tokio::net::lookup_host(addr).await? {
@@ -48,6 +90,13 @@ pub(crate) async fn resolve_peers(addr: &str) -> std::io::Result<Vec<SocketAddr>
             "no records found",
         ));
     }
+    dns_cache_insert(
+        &DNS_CACHE,
+        addr.to_string(),
+        Instant::now(),
+        peers.clone(),
+        MAX_DNS_CACHE_ENTRIES,
+    );
     Ok(peers)
 }
 
@@ -282,5 +331,55 @@ mod tests {
     async fn resolve_peers_surfaces_a_resolver_failure() {
         // `.invalid` is reserved (RFC 2606) and never resolves.
         assert!(resolve_peers("frp-rs.invalid:7000").await.is_err());
+        assert!(
+            dns_cache_get(
+                &DNS_CACHE,
+                "frp-rs.invalid:7000",
+                Instant::now(),
+                DNS_CACHE_TTL
+            )
+            .is_none(),
+            "resolver failures must not be cached"
+        );
+    }
+
+    #[test]
+    fn dns_cache_respects_ttl_and_capacity() {
+        let cache = Mutex::new(VecDeque::new());
+        let t0 = Instant::now();
+        let addrs = vec![v4(7000)];
+        dns_cache_insert(&cache, "example.com:7000".into(), t0, addrs.clone(), 256);
+
+        assert_eq!(
+            dns_cache_get(
+                &cache,
+                "example.com:7000",
+                t0 + Duration::from_secs(14),
+                DNS_CACHE_TTL
+            ),
+            Some(addrs)
+        );
+        assert_eq!(
+            dns_cache_get(
+                &cache,
+                "example.com:7000",
+                t0 + Duration::from_secs(16),
+                DNS_CACHE_TTL
+            ),
+            None
+        );
+
+        for i in 0..MAX_DNS_CACHE_ENTRIES {
+            dns_cache_insert(
+                &cache,
+                format!("h-{i}.example:7000"),
+                t0,
+                vec![v4(7000)],
+                MAX_DNS_CACHE_ENTRIES,
+            );
+        }
+        let guard = cache.lock().unwrap();
+        assert_eq!(guard.len(), MAX_DNS_CACHE_ENTRIES);
+        assert!(!guard.iter().any(|(k, _, _)| k == "example.com:7000"));
     }
 }

@@ -144,7 +144,7 @@ pub async fn run(
         }
     } else {
         tracing::info!(addr = %bind_addr, "frpc metrics server listening on {}", bind_addr);
-        axum::serve(listener, app)
+        axum::serve(crate::admin::AdminNoDelayListener { inner: listener }, app)
             .with_graceful_shutdown(shutdown.cancelled_owned())
             .await?;
     }

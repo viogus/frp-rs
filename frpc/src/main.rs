@@ -211,6 +211,7 @@ async fn admin_get_inner(conn: &AdminConnection, path: &str) -> Result<String, S
     let mut stream = tokio::net::TcpStream::connect(&conn.addr)
         .await
         .map_err(|e| format!("connect {}: {e}", conn.addr))?;
+    frp_core::transport::set_nodelay(&stream);
 
     let auth = basic_auth_header(&conn.user, &conn.password);
     let req = format!(
@@ -254,6 +255,7 @@ async fn admin_post_json_inner(
     let mut stream = tokio::net::TcpStream::connect(&conn.addr)
         .await
         .map_err(|e| format!("connect {}: {e}", conn.addr))?;
+    frp_core::transport::set_nodelay(&stream);
 
     let auth = basic_auth_header(&conn.user, &conn.password);
     let req = format!(

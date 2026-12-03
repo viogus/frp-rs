@@ -171,7 +171,7 @@ pub(super) async fn do_hole_punch(cfg: &XtcpPunchConfig) -> Result<TunnelSession
                 vec![]
             } else {
                 let stun_port = sock.local_addr().ok().map(|a| a.port()).unwrap_or(0);
-                let local_ips = list_local_ips();
+                let local_ips = list_local_ips_async().await;
                 debug!(
                     visitor_name = %cfg.visitor_name, local_ips = ?local_ips, port = %stun_port,
                     "Visitor '{}': building assisted_addrs from {} local IPs port {}",

@@ -1961,6 +1961,9 @@ impl AppState {
         run_id: &str,
         proxy_name: &str,
     ) {
+        if self.vnet_routes.read().await.is_empty() {
+            return;
+        }
         let removed: Vec<(String, String)> = {
             let mut routes = self.vnet_routes.write().await;
             let removed: Vec<(String, String)> = routes

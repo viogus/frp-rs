@@ -2,19 +2,21 @@ use super::*;
 
 fn proxy_info(phase: ProxyPhase) -> ProxyRuntimeInfo {
     ProxyRuntimeInfo {
-        local_addr: "127.0.0.1:8080".to_string(),
-        proxy_type: "tcp".to_string(),
-        use_encryption: false,
-        use_compression: false,
-        sk: String::new(),
-        bandwidth_limit: 0,
-        bandwidth_limit_mode: String::new(),
-        bandwidth_limiter: None,
-        proxy_protocol_version: String::new(),
-        plugin: String::new(),
+        config: Arc::new(crate::proxy_runtime::ProxyRuntimeConfig {
+            local_addr: "127.0.0.1:8080".to_string(),
+            proxy_type: "tcp".to_string(),
+            use_encryption: false,
+            use_compression: false,
+            sk: String::new(),
+            bandwidth_limit: 0,
+            bandwidth_limit_mode: String::new(),
+            bandwidth_limiter: None,
+            proxy_protocol_version: String::new(),
+            plugin: String::new(),
+            config_snapshot: String::new(),
+        }),
         remote_addr: String::new(),
         err: String::new(),
-        config_snapshot: String::new(),
         phase,
     }
 }
@@ -47,8 +49,6 @@ fn test_session_ctx() -> SessionCtx {
         run_id: "test-run-id".to_string(),
         yamux: None,
         v2: false,
-        #[cfg(feature = "quic")]
-        quic_conn: None,
         ping_interval: None,
         ping_retry_backoff: None,
         last_pong: Instant::now(),
@@ -56,26 +56,8 @@ fn test_session_ctx() -> SessionCtx {
         hb_timeout_dur: Duration::from_secs(30),
         hb_watchdog_active: false,
         session_alive: Arc::new(AtomicBool::new(true)),
-        wc_server_addr: "127.0.0.1".to_string(),
-        wc_server_port: 7000,
-        wc_tls_enable: false,
-        wc_tls_server_name: String::new(),
-        wc_tls_ca_file: None,
-        wc_tls_use_system_ca: false,
-        wc_tls_cert_file: None,
-        wc_tls_key_file: None,
-        wc_dns_server: None,
-        wc_udp_packet_size: 1500,
+        wc_session: None,
         wc_udp_packet_codec: String::new(),
-        wc_disable_custom_tls_first_byte: false,
-        wc_keepalive_secs: 7200,
-        wc_kcp_dead_link: frp_core::KCP_DEAD_LINK_DEFAULT,
-        wc_kcp_liveness_probe: true,
-        wc_kcp_sender_thread: true,
-        wc_bind_addr: None,
-        wc_proxy_url: String::new(),
-        wc_dial_timeout_secs: 10,
-        protocol: TransportProtocol::Tcp,
         client_scopes: Vec::new(),
         server_scopes: Vec::new(),
         shutdown_flag: Arc::new(AtomicBool::new(false)),
@@ -92,7 +74,7 @@ fn test_session_ctx() -> SessionCtx {
         reader: None,
         visitor_shutdown: None,
         visitor_handles: Vec::new(),
-        work_conn_handles: Vec::new(),
+        work_conn_handles: tokio::task::JoinSet::new(),
         control_writer_handle: None,
         pending_xtcp: HashMap::new(),
         xtcp_sockets: Default::default(),
@@ -1035,7 +1017,10 @@ async fn health_event_arm_cancels_bridge_and_reregisters() {
         map.insert(
             "user.p2".to_string(),
             ProxyRuntimeInfo {
-                local_addr: "127.0.0.1:9009".to_string(),
+                config: Arc::new(crate::proxy_runtime::ProxyRuntimeConfig {
+                    local_addr: "127.0.0.1:9009".to_string(),
+                    ..(*proxy_info(ProxyPhase::Running).config).clone()
+                }),
                 ..proxy_info(ProxyPhase::Running)
             },
         );

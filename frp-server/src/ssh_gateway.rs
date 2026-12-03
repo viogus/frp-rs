@@ -41,7 +41,12 @@ use crate::service::AppState;
 pub async fn cleanup_session(run_id: &str, state: &Arc<AppState>) {
     #[cfg(feature = "vnet")]
     state.remove_run_id_vnet_routes(run_id).await;
-    state.proxy_manager.remove_client(run_id).await;
+    let removed = state.proxy_manager.remove_client(run_id).await;
+    for name in &removed {
+        state.proxy_metrics.remove(name);
+        #[cfg(feature = "dashboard")]
+        crate::metrics::prom::proxy_removed(name).await;
+    }
     tracing::info!(run_id = %run_id, "SSH session {} cleaned up", run_id);
 }
 
@@ -243,6 +248,24 @@ impl SshListener {
                 },
             };
 
+            let ssh_permit = match ssh_connections.clone().try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    tracing::warn!(peer_address = %peer_addr, "SSH connection limit reached");
+                    continue;
+                }
+            };
+            let global_permit = match self.state.conn_semaphore.as_ref() {
+                Some(semaphore) => match semaphore.clone().try_acquire_owned() {
+                    Ok(permit) => Some(permit),
+                    Err(_) => {
+                        tracing::warn!(peer_address = %peer_addr, "Global connection limit reached for SSH");
+                        continue;
+                    }
+                },
+                None => None,
+            };
+
             tracing::info!(peer_address = %peer_addr, "SSH connection from {}", peer_addr);
 
             // SSH terminal traffic is the canonical small-message workload — disable Nagle.
@@ -257,23 +280,6 @@ impl SshListener {
             let russh_config = russh_config.clone();
             let ssh_session_idle_timeout = self.ssh_session_idle_timeout;
             let auth_deadline = tokio::time::Instant::now() + auth_timeout;
-            let ssh_permit = match ssh_connections.clone().try_acquire_owned() {
-                Ok(permit) => permit,
-                Err(_) => {
-                    tracing::warn!(peer_address = %peer_addr, "SSH connection limit reached");
-                    continue;
-                }
-            };
-            let global_permit = match state.conn_semaphore.as_ref() {
-                Some(semaphore) => match semaphore.clone().try_acquire_owned() {
-                    Ok(permit) => Some(permit),
-                    Err(_) => {
-                        tracing::warn!(peer_address = %peer_addr, "Global connection limit reached for SSH");
-                        continue;
-                    }
-                },
-                None => None,
-            };
             // Per-IP pre-auth slot: acquire BEFORE the SSH handshake (the
             // handshake runs unauthenticated for up to the auth deadline).
             // A denied conn must not be allowed to hold one of the 128

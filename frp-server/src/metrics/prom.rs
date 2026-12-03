@@ -3,7 +3,7 @@
 //! Same data source as the dashboard API (single metrics system).
 
 use prometheus::{Encoder, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry, TextEncoder};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::LazyLock;
 
@@ -80,6 +80,22 @@ type TrafficPair = (u64, u64);
 /// point), eliminating O(N) tokio mutex acquisitions and per-proxy String clones.
 static LAST_TRAFFIC: LazyLock<std::sync::Mutex<HashMap<String, (String, TrafficPair)>>> =
     LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// Serializes concurrent `/metrics` scrapes so `reset() -> populate -> gather()`
+/// across the global gauge vecs stays atomic across requests.
+static SCRAPE_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+const MAX_DEAD_TRAFFIC_SERIES: usize = 10_000;
+
+#[derive(Default)]
+struct DeadSeriesQueue {
+    order: VecDeque<(String, String)>,
+    set: HashSet<(String, String)>,
+}
+
+static DEAD_TRAFFIC_SERIES: LazyLock<std::sync::Mutex<DeadSeriesQueue>> =
+    LazyLock::new(|| std::sync::Mutex::new(DeadSeriesQueue::default()));
 
 // --- Pool metrics (new in frp-rs, no Go frp equivalent) ---
 
@@ -167,6 +183,7 @@ pub async fn sync_from_state(state: &AppState) {
     let proxies = state.proxy_manager.list().await;
     let mut type_counts: HashMap<&str, i64> = HashMap::new();
 
+    let mut type_changed_dead: Vec<(String, String)> = Vec::new();
     // Hold the baseline mutex once across the pure-sync proxy loop (no `.await`
     // inside this block so the future stays `Send`).
     {
@@ -206,7 +223,8 @@ pub async fn sync_from_state(state: &AppState) {
                     }
                     (di, do_)
                 }
-                Some(_) => {
+                Some((stored_type, _)) => {
+                    type_changed_dead.push((pn.clone(), stored_type.clone()));
                     if snap.bytes_in > 0 || snap.bytes_out > 0 {
                         last_traffic
                             .insert(pn.clone(), (pt.clone(), (snap.bytes_in, snap.bytes_out)));
@@ -230,6 +248,10 @@ pub async fn sync_from_state(state: &AppState) {
                 TRAFFIC_OUT.with_label_values(&[pn, pt]).inc_by(delta_out);
             }
         }
+    }
+    for (old_name, old_pt) in type_changed_dead {
+        let evicted = record_dead_series_with_cap(&old_name, &old_pt, MAX_DEAD_TRAFFIC_SERIES);
+        evict_overflow_dead_series(&evicted);
     }
     // Proxies absent from this scrape leave no trace: their baselines were
     // dropped at the removal sites (prom::proxy_removed, called alongside
@@ -258,6 +280,14 @@ pub async fn sync_from_state(state: &AppState) {
         .map(|ctl| ctl.pool_stats.pending_requests.load(Ordering::Relaxed))
         .sum();
     POOL_PENDING.set(total_pending);
+}
+
+/// Sync global state and render Prometheus text format under `SCRAPE_LOCK` so
+/// concurrent scrapes never observe mid-reset gauges.
+pub async fn scrape_metrics_text(state: &AppState) -> String {
+    let _guard = SCRAPE_LOCK.lock().await;
+    sync_from_state(state).await;
+    render_metrics_text()
 }
 
 /// Render Prometheus text format from the frp registry.
@@ -291,11 +321,85 @@ pub fn render_metrics_text() -> String {
 /// re-registered under the same name, the old baseline suppresses deltas
 /// until the new registration's cumulative bytes overtake the pre-removal
 /// total — undercounting every byte the new registration carries.
-pub async fn proxy_removed(name: &str) {
-    LAST_TRAFFIC
+fn record_dead_series_with_cap(name: &str, pt: &str, cap: usize) -> Vec<(String, String)> {
+    let key = (name.to_string(), pt.to_string());
+    let mut dead = DEAD_TRAFFIC_SERIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if dead.set.insert(key.clone()) {
+        dead.order.push_back(key);
+    } else if let Some(pos) = dead.order.iter().position(|entry| entry == &key) {
+        if let Some(existing) = dead.order.remove(pos) {
+            dead.order.push_back(existing);
+        }
+    }
+    let mut evicted = Vec::new();
+    while dead.order.len() > cap {
+        if let Some(old) = dead.order.pop_front() {
+            dead.set.remove(&old);
+            evicted.push(old);
+        }
+    }
+    evicted
+}
+
+fn evict_overflow_dead_series(evicted: &[(String, String)]) {
+    if evicted.is_empty() {
+        return;
+    }
+    let last = LAST_TRAFFIC.lock().unwrap_or_else(|e| e.into_inner());
+    for (old_name, old_pt) in evicted {
+        let active_same = last.get(old_name).is_some_and(|(t, _)| t == old_pt);
+        if !active_same {
+            let _ = TRAFFIC_IN.remove_label_values(&[old_name, old_pt]);
+            let _ = TRAFFIC_OUT.remove_label_values(&[old_name, old_pt]);
+        }
+    }
+}
+
+/// Remove a freshly registered proxy from `DEAD_TRAFFIC_SERIES` so eviction
+/// never deletes its cumulative series before its first non-zero scrape, and
+/// retire the prior `(name, old_pt)` label pair when supersession changes type.
+pub fn proxy_registered(name: &str, pt: &str, replaced_pt: Option<&str>) {
+    {
+        let mut dead = DEAD_TRAFFIC_SERIES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !dead.set.is_empty() {
+            let key = (name.to_string(), pt.to_string());
+            if dead.set.remove(&key) {
+                if let Some(pos) = dead.order.iter().position(|entry| entry == &key) {
+                    dead.order.remove(pos);
+                }
+            }
+        }
+    }
+    if let Some(old_pt) = replaced_pt.filter(|old| *old != pt) {
+        {
+            let mut last = LAST_TRAFFIC.lock().unwrap_or_else(|e| e.into_inner());
+            if last.get(name).is_some_and(|(t, _)| t == old_pt) {
+                last.remove(name);
+            }
+        }
+        let evicted = record_dead_series_with_cap(name, old_pt, MAX_DEAD_TRAFFIC_SERIES);
+        evict_overflow_dead_series(&evicted);
+    }
+}
+
+async fn proxy_removed_with_cap(name: &str, cap: usize) {
+    let _scrape_guard = SCRAPE_LOCK.lock().await;
+    let removed = LAST_TRAFFIC
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(name);
+    if let Some((pt, _)) = removed {
+        let evicted = record_dead_series_with_cap(name, &pt, cap);
+        evict_overflow_dead_series(&evicted);
+    }
+}
+
+pub async fn proxy_removed(name: &str) {
+    proxy_removed_with_cap(name, MAX_DEAD_TRAFFIC_SERIES).await;
 }
 
 #[cfg(test)]
@@ -537,5 +641,100 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+    }
+
+    #[tokio::test]
+    async fn test_scrape_metrics_text_serializes_cleanly_and_bounds_dead_series() {
+        let _guard = PROM_TEST_LOCK.lock().await;
+        register_all();
+
+        let state = std::sync::Arc::new(state_with_proxy("t-scrape-1", 10, 20).await);
+        let (r1, r2) = tokio::join!(scrape_metrics_text(&state), scrape_metrics_text(&state));
+        assert!(r1.contains("frp_server_proxy_counts_detailed{name=\"t-scrape-1\",type=\"tcp\"} 1"));
+        assert!(r2.contains("frp_server_proxy_counts_detailed{name=\"t-scrape-1\",type=\"tcp\"} 1"));
+
+        state.proxy_manager.remove("t-scrape-1").await;
+        state.proxy_metrics.remove("t-scrape-1");
+        proxy_removed("t-scrape-1").await;
+
+        // Dead series queue bounds at cap without duplicates and evicts oldest.
+        {
+            let mut dead = DEAD_TRAFFIC_SERIES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            dead.order.clear();
+            dead.set.clear();
+        }
+        assert!(record_dead_series_with_cap("p1", "tcp", 2).is_empty());
+        assert!(record_dead_series_with_cap("p1", "tcp", 2).is_empty());
+        assert!(record_dead_series_with_cap("p2", "tcp", 2).is_empty());
+        let evicted = record_dead_series_with_cap("p3", "tcp", 2);
+        assert_eq!(evicted, vec![("p1".to_string(), "tcp".to_string())]);
+        {
+            let mut dead = DEAD_TRAFFIC_SERIES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            dead.order.clear();
+            dead.set.clear();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_dead_series_eviction_preserves_reregistered_zero_byte_proxy() {
+        let _guard = PROM_TEST_LOCK.lock().await;
+        register_all();
+        {
+            let mut dead = DEAD_TRAFFIC_SERIES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            dead.order.clear();
+            dead.set.clear();
+        }
+
+        let live = "t-live-zero-rereg";
+        let state = state_with_proxy(live, 90, 0).await;
+        sync_from_state(&state).await;
+        state.proxy_manager.remove(live).await;
+        state.proxy_metrics.remove(live);
+        proxy_removed_with_cap(live, 2).await;
+
+        // Re-register with 0 bytes: `proxy_registered` must clear `(live, tcp)`
+        // from DEAD_TRAFFIC_SERIES so subsequent churn does not drop its series.
+        state
+            .proxy_manager
+            .register("run-2".into(), proxy_info(live, "tcp", "run-2", None, 2))
+            .await
+            .unwrap();
+        proxy_registered(live, "tcp", None);
+
+        for churn in ["t-dead-1", "t-dead-2", "t-dead-3"] {
+            let s = state_with_proxy(churn, 10, 0).await;
+            sync_from_state(&s).await;
+            s.proxy_manager.remove(churn).await;
+            s.proxy_metrics.remove(churn);
+            proxy_removed_with_cap(churn, 2).await;
+        }
+
+        let text = render_metrics_text();
+        assert!(
+            text.contains(&format!(
+                "frp_server_traffic_in{{name=\"{live}\",type=\"tcp\"}} 90"
+            )),
+            "re-registered 0-byte proxy series must survive unrelated dead eviction:\n{text}"
+        );
+
+        state.proxy_manager.remove(live).await;
+        proxy_removed(live).await;
+        let _ = TRAFFIC_IN.remove_label_values(&[live, "tcp"]);
+        let _ = TRAFFIC_OUT.remove_label_values(&[live, "tcp"]);
+        for churn in ["t-dead-2", "t-dead-3"] {
+            let _ = TRAFFIC_IN.remove_label_values(&[churn, "tcp"]);
+            let _ = TRAFFIC_OUT.remove_label_values(&[churn, "tcp"]);
+        }
+        let mut dead = DEAD_TRAFFIC_SERIES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        dead.order.clear();
+        dead.set.clear();
     }
 }

@@ -1150,7 +1150,7 @@ async fn metadata_storm_drain_yields_to_runtime_timers() {
     let timer = tokio::spawn(async move {
         for _ in 0..5 {
             tokio::task::yield_now().await;
-            timer_ticks.fetch_add(1, Ordering::Relaxed);
+            timer_ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     });
     work_tx.write_all(&storm).await.unwrap();
@@ -1161,7 +1161,7 @@ async fn metadata_storm_drain_yields_to_runtime_timers() {
     bridge.await.unwrap();
 
     assert!(received.is_empty());
-    assert_eq!(ticks.load(Ordering::Relaxed), 5);
+    assert_eq!(ticks.load(std::sync::atomic::Ordering::Relaxed), 5);
 }
 
 #[test]
@@ -2360,4 +2360,28 @@ async fn test_compressed_over_ws_large_incompressible_roundtrips() {
     side_a.await.unwrap();
     side_b.await.unwrap();
     echo.await.unwrap();
+}
+
+#[test]
+fn batched_metric_counter_updates_cumulative_and_daily() {
+    let m = Arc::new(crate::metrics::ProxyMetrics::new("m".into()));
+    {
+        let mut c_in = BatchedMetricCounter::new(Some(&m), true);
+        let mut c_out = BatchedMetricCounter::new(Some(&m), false);
+        c_in.add(1024);
+        assert_eq!(
+            m.snapshot().bytes_in,
+            0,
+            "small increments stay batched until flush/1 MiB"
+        );
+        c_in.add(METRICS_BATCH_FLUSH_BYTES);
+        assert_eq!(m.snapshot().bytes_in, 1024 + METRICS_BATCH_FLUSH_BYTES);
+        c_out.add(2048);
+    }
+    let snap = m.snapshot();
+    assert_eq!(snap.bytes_in, 1024 + METRICS_BATCH_FLUSH_BYTES);
+    assert_eq!(snap.bytes_out, 2048);
+    let (din, dout) = m.daily.snapshot();
+    assert_eq!(din[0], 1024 + METRICS_BATCH_FLUSH_BYTES);
+    assert_eq!(dout[0], 2048);
 }

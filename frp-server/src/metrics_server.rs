@@ -37,8 +37,7 @@ async fn healthz() -> &'static str {
 /// `GET /metrics` — the same live renderer the dashboard uses (sync from state,
 /// then Prometheus text).
 async fn metrics(State(state): State<Arc<AppState>>) -> String {
-    crate::metrics::prom::sync_from_state(&state).await;
-    crate::metrics::prom::render_metrics_text()
+    crate::metrics::prom::scrape_metrics_text(&state).await
 }
 
 async fn pprof_index() -> (StatusCode, &'static str) {

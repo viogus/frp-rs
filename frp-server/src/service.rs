@@ -863,23 +863,9 @@ impl Service {
                 result = listener.accept() => {
                     match result {
                 Ok((stream, addr)) => {
-                    frp_core::transport::set_nodelay(&stream);
-                    if self.state.tcp_keepalive > 0 {
-                        frp_core::transport::set_keepalive(
-                            &stream,
-                            self.state.tcp_keepalive as u64,
-                        );
-                    }
-                    frp_core::transport::set_send_recv_buffer(
-                        &stream,
-                        self.state.tcp_send_buffer_size,
-                        self.state.tcp_recv_buffer_size,
-                    );
-                    let state = self.state.clone();
-
-                    let permit = state.conn_semaphore.as_ref()
+                    let permit = self.state.conn_semaphore.as_ref()
                         .and_then(|s| s.clone().try_acquire_owned().ok());
-                    if permit.is_none() && state.conn_semaphore.is_some() {
+                    if permit.is_none() && self.state.conn_semaphore.is_some() {
                         warn!(addr = %addr, "Max connections reached, rejecting connection from {}", addr);
                         continue;
                     }
@@ -888,7 +874,7 @@ impl Service {
                     // disabled (max_accept_rate == 0) skip the call entirely
                     // — the limiter is a no-op.
                     let rate_wait = if rate_limiter_enabled {
-                        state.accept_rate_limiter.try_acquire().err()
+                        self.state.accept_rate_limiter.try_acquire().err()
                     } else {
                         None
                     };
@@ -916,6 +902,19 @@ impl Service {
                         }
                         continue;
                     }
+                    frp_core::transport::set_nodelay(&stream);
+                    if self.state.tcp_keepalive > 0 {
+                        frp_core::transport::set_keepalive(
+                            &stream,
+                            self.state.tcp_keepalive as u64,
+                        );
+                    }
+                    frp_core::transport::set_send_recv_buffer(
+                        &stream,
+                        self.state.tcp_send_buffer_size,
+                        self.state.tcp_recv_buffer_size,
+                    );
+                    let state = self.state.clone();
                     spawn_boxed(Box::pin(async move {
                         // Connection read deadline: wrap the initial message
                         // detection (detect_and_strip_magic) with a timeout.

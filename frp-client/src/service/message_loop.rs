@@ -1328,19 +1328,22 @@ impl Service {
             // Build assisted_addrs from local IPs + STUN port.
             // Go frp v0.69.1: ListLocalIPsForNatHole returns non-loopback
             // IPv4 addresses filtered from all network interfaces.
-            let assisted_addrs: Option<Vec<String>> = local_port.and_then(|port| {
-                let local_ips = crate::nat_hole::list_local_ips_for_nat_hole(10);
-                if local_ips.is_empty() {
-                    None
-                } else {
-                    Some(
-                        local_ips
-                            .iter()
-                            .map(|ip| format!("{}:{}", ip, port))
-                            .collect(),
-                    )
+            let assisted_addrs: Option<Vec<String>> = match local_port {
+                Some(port) => {
+                    let local_ips = crate::nat_hole::list_local_ips_for_nat_hole_async(10).await;
+                    if local_ips.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            local_ips
+                                .iter()
+                                .map(|ip| format!("{}:{}", ip, port))
+                                .collect(),
+                        )
+                    }
                 }
-            });
+                None => None,
+            };
             // 2. Send NatHoleClient on control (Go v0.70 compat: protocol "kcp").
             // Use a unique transaction_id per request (Go frp compat: UUID).
             let txn_id = frp_core::new_uuid_v4();

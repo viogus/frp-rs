@@ -6,8 +6,7 @@
 //! matching helpers.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-use tokio::sync::RwLock;
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 
 use super::sanitize_rewrite_host;
 
@@ -311,7 +310,8 @@ pub(super) fn sort_by_longest_location(vrs: &mut [VhostRoute]) {
     });
 }
 
-/// Internal tables held under a single RwLock.
+/// Internal tables published via copy-on-write `Arc` snapshots.
+#[derive(Clone, Default)]
 pub(super) struct VhostTables {
     /// domain -> { route_by_http_user -> Vec<VhostRoute> }
     /// Multiple routes per (domain, route_by_http_user) are allowed if they
@@ -330,9 +330,12 @@ pub(super) struct VhostTables {
     pub(super) wildcard_count: usize,
 }
 
-/// Manages HTTP VHost routing table (domain + location -> proxy).
+/// Manages HTTP VHost routing table (domain + location -> proxy) using
+/// copy-on-write `Arc<VhostTables>` snapshots so lookups never block on
+/// writers or enter async lock queues.
 pub struct VhostManager {
-    pub(super) inner: RwLock<VhostTables>,
+    write_lock: StdMutex<()>,
+    pub(super) inner: StdRwLock<Arc<VhostTables>>,
 }
 
 impl Default for VhostManager {
@@ -344,12 +347,14 @@ impl Default for VhostManager {
 impl VhostManager {
     pub fn new() -> Self {
         Self {
-            inner: RwLock::new(VhostTables {
-                routes: HashMap::new(),
-                by_proxy: HashMap::new(),
-                wildcard_count: 0,
-            }),
+            write_lock: StdMutex::new(()),
+            inner: StdRwLock::new(Arc::new(VhostTables::default())),
         }
+    }
+
+    #[inline]
+    fn snapshot(&self) -> Arc<VhostTables> {
+        Arc::clone(&*self.inner.read().unwrap_or_else(|e| e.into_inner()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -387,7 +392,8 @@ impl VhostManager {
             locations: locations.to_vec(),
         };
 
-        let mut tables = self.inner.write().await;
+        let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.snapshot();
 
         // Go frp compat (pkg/util/vhost/router.go): `Routers.Add` does
         // `strings.ToLower(domain)` — domains are stored lowercased, so
@@ -437,7 +443,7 @@ impl VhostManager {
         // HTTP and an HTTPS proxy for the same domain never conflict even
         // when both would land on effective location "".
         for domain in &domains {
-            if let Some(user_map) = tables.routes.get(domain) {
+            if let Some(user_map) = current.routes.get(domain) {
                 if let Some(vrs) = user_map.get(route_by_http_user) {
                     for loc in &effective_locations {
                         if let Some(vr) = vrs
@@ -482,6 +488,12 @@ impl VhostManager {
             }
         }
 
+        if domains.is_empty() {
+            return Ok(());
+        }
+
+        let mut tables = (*current).clone();
+
         // Keep wildcard_count in lockstep with the routes map: every wildcard
         // domain this registration is about to add is matchable, so it must be
         // counted (see the field doc for the over-count safety argument).
@@ -515,11 +527,17 @@ impl VhostManager {
                 .insert(proxy_name.to_string(), domain_entries);
         }
 
+        *self.inner.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(tables);
         Ok(())
     }
 
     pub async fn unregister(&self, proxy_name: &str) {
-        let mut tables = self.inner.write().await;
+        let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.snapshot();
+        if !current.by_proxy.contains_key(proxy_name) {
+            return;
+        }
+        let mut tables = (*current).clone();
 
         if let Some(entries) = tables.by_proxy.remove(proxy_name) {
             // Decrement the contribution this proxy's registrations made.
@@ -543,6 +561,7 @@ impl VhostManager {
                 }
             }
         }
+        *self.inner.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(tables);
     }
 
     /// Look up by domain (exact match) with path prefix matching.
@@ -557,7 +576,7 @@ impl VhostManager {
         http_user: &str,
         scheme: &str,
     ) -> Option<VhostRouteMatch> {
-        let tables = self.inner.read().await;
+        let tables = self.snapshot();
         get_locked(&tables.routes, domain, path, http_user, scheme)
     }
 
@@ -580,7 +599,7 @@ impl VhostManager {
         http_user: &str,
         scheme: &str,
     ) -> Option<VhostRouteMatch> {
-        let tables = self.inner.read().await;
+        let tables = self.snapshot();
 
         // Fast exit: no wildcard routes registered — the exact match IS the
         // whole answer, and the per-request `parts.join(".")` expansion for
