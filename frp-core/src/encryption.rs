@@ -534,6 +534,7 @@ impl SnappyDecompressor {
                         ));
                     }
                     self.offset += total;
+                    self.compact_if_drained();
                     return Ok(());
                 }
                 0x01 => {
@@ -557,6 +558,7 @@ impl SnappyDecompressor {
                     }
                     out.extend_from_slice(chunk_data);
                     self.offset += total;
+                    self.compact_if_drained();
                     return Ok(());
                 }
                 0xFF => {
@@ -578,12 +580,19 @@ impl SnappyDecompressor {
             self.offset += total;
         }
 
+        self.compact_if_drained();
+
+        Ok(())
+    }
+
+    fn compact_if_drained(&mut self) {
         if self.offset == self.buf.len() {
             self.buf.clear();
             self.offset = 0;
+            if self.buf.capacity() > 64 * 1024 + 4096 {
+                self.buf.shrink_to(64 * 1024 + 64);
+            }
         }
-
-        Ok(())
     }
 
     #[cfg(test)]

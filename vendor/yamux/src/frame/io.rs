@@ -281,7 +281,7 @@ impl<W: AsyncWrite + Unpin> Sink<Frame<()>> for Writer<W> {
                                 // split size is simply dropped. Buffers lost
                                 // to WriteZero / Poisoned / teardown are fine
                                 // — the pool dies with the connection.
-                                if !buffer.is_empty()
+                                if buffer.capacity() >= 4096
                                     && buffer.capacity() <= this.split_send_size
                                 {
                                     let _ = this.body_pool.push(buffer);
@@ -390,8 +390,15 @@ impl<R: AsyncRead + Unpin> Stream for Reader<R> {
                         // the chunk is fully consumed. Empty bodies stay out
                         // of the pool (they are dropped by `Chunks::push`
                         // anyway).
+                        const MIN_POOLED_BODY_LEN: usize = 4096;
                         let buffer = if body_len == 0 {
                             Vec::new()
+                        } else if body_len < MIN_POOLED_BODY_LEN {
+                            // Small frames (SSH/DNS/keepalives/HTTP2 settings)
+                            // bypass body_pool so they allocate only what they
+                            // need instead of pulling a 64 KiB slab out of the
+                            // pool for a 1-byte payload.
+                            vec![0u8; body_len]
                         } else {
                             // Under `opt-level = "z"`, `Vec::resize(n, 0)`
                             // compiles `Vec::extend_with` as a byte-by-byte

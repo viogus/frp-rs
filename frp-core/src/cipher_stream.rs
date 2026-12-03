@@ -504,6 +504,9 @@ impl CipherWriterState {
             .as_mut()
             .expect("IV must be sent before encrypting");
         this.scratch.clear();
+        if buf.len() <= 1024 && this.scratch.capacity() > 8192 {
+            this.scratch.shrink_to(1024);
+        }
         this.scratch.extend_from_slice(buf);
         cfb.encrypt(&mut this.scratch);
         match Pin::new(&mut *inner).poll_write(cx, &this.scratch) {

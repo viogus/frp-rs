@@ -102,8 +102,6 @@ pub struct SnappyStreamReader<R: AsyncRead + Unpin> {
     meta_budget: usize,
     /// Set once the inner reader returned EOF; no further inner reads.
     eof: bool,
-    /// Reusable [`READ_CHUNK_SIZE`] input scratch for the inner read.
-    read_buf: [u8; READ_CHUNK_SIZE],
 }
 
 #[cfg(feature = "compression")]
@@ -117,7 +115,6 @@ impl<R: AsyncRead + Unpin> SnappyStreamReader<R> {
             has_more_complete: false,
             meta_budget: MAX_META_FEEDS_PER_POLL,
             eof: false,
-            read_buf: [0u8; READ_CHUNK_SIZE],
         }
     }
 }
@@ -144,6 +141,10 @@ impl<R: AsyncRead + Unpin> AsyncRead for SnappyStreamReader<R> {
                 let n = std::cmp::min(buf.remaining(), this.out_buf.len() - this.out_pos);
                 buf.put_slice(&this.out_buf[this.out_pos..this.out_pos + n]);
                 this.out_pos += n;
+                if this.out_pos >= this.out_buf.len() {
+                    this.out_buf.clear();
+                    this.out_pos = 0;
+                }
                 return Poll::Ready(Ok(()));
             }
 
@@ -175,20 +176,33 @@ impl<R: AsyncRead + Unpin> AsyncRead for SnappyStreamReader<R> {
                 }
             }
 
-            // 3. Read a fresh chunk from the inner stream and feed it.
+            // 3. Read a fresh chunk from the inner stream into a temporary
+            //    pooled buffer and feed it (releasing the pooled buffer as
+            //    soon as poll_read returns so idle streams retain 0 B).
             if this.eof {
                 return Poll::Ready(Ok(()));
             }
+            let mut read_guard = crate::buffer_pool::PoolGuard::acquire();
             let filled;
             {
-                let mut tmp_buf = ReadBuf::new(&mut this.read_buf);
+                let chunk_cap = READ_CHUNK_SIZE.min(read_guard.as_mut_slice().len());
+                let mut tmp_buf = ReadBuf::new(&mut read_guard.as_mut_slice()[..chunk_cap]);
                 match Pin::new(&mut this.inner).poll_read(cx, &mut tmp_buf) {
                     Poll::Ready(Ok(())) => filled = tmp_buf.filled().len(),
+                    Poll::Pending => {
+                        if this.out_buf.is_empty() && this.out_buf.capacity() > 8 * 1024 {
+                            this.out_buf = Vec::new();
+                        }
+                        return Poll::Pending;
+                    }
                     other => return other,
                 }
             }
             if filled == 0 {
                 this.eof = true;
+                if this.out_buf.is_empty() && this.out_buf.capacity() > 8 * 1024 {
+                    this.out_buf = Vec::new();
+                }
                 // A truncated stream (partial frame buffered at EOF) must
                 // surface as an error, matching Go's snappy.Reader
                 // (ErrUnexpectedEOF), instead of silently dropping the tail
@@ -208,7 +222,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for SnappyStreamReader<R> {
             this.meta_budget = this.meta_budget.saturating_sub(1);
             let status = this
                 .decompressor
-                .feed_into_append_progress(&this.read_buf[..filled], &mut this.out_buf)
+                .feed_into_append_progress(&read_guard.raw_buf()[..filled], &mut this.out_buf)
                 .map_err(io_err)?;
             this.has_more_complete = status.has_more_complete;
             // Loop back: if a frame decoded, step 1 serves it; if the chunk

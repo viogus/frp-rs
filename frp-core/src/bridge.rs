@@ -189,30 +189,24 @@ async fn bridge_user_to_work<W: AsyncWrite + Unpin>(
 ) {
     let had_pre_read = !pre_read.is_empty();
 
-    let mut buf = PoolGuard::acquire();
-    let cap = buf.as_mut_slice().len();
-    // Pre-size the compression buffer to the bridge chunk size only when
-    // compression is on — the plaintext path never touches it, so a
-    // pre-sized Vec there is one buffer's worth of dead allocation per bridge.
-    // Snappy worst-case expansion is ~1.06× + tag overhead (max ~cap + cap/6 +
-    // 32), so pre-sizing to `cap` alone reallocs + copies once on the first
-    // incompressible chunk (round-3 core F6).
-    let mut comp_buf = if use_compression {
-        Vec::with_capacity(cap + cap / 6 + 32)
-    } else {
-        Vec::new()
-    };
-    // The compressor must exist before the pre-read block: with compression
-    // enabled the pre-read bytes are part of the same Snappy stream as the
-    // main loop body, and the work side (bridge_work_to_user) decompresses
-    // the stream from byte 0. Writing them RAW would hand the peer a garbage
-    // Snappy header and kill the proxy (compressed vhost proxies).
-    let mut compressor = make_compressor(use_compression);
+    let mut buf: Option<PoolGuard> = None;
+    let cap = *crate::buffer_pool::BUFFER_SIZE;
+    // Lazily allocate the compression buffer and Snappy encoder on first bytes
+    // so an idle or immediately closed connection holds 0 B.
+    let mut comp_buf = Vec::new();
+    let mut compressor: Option<encryption::SnappyCompressor> = None;
 
     if had_pre_read {
         // Pre-read bytes (VHost HTTP parsing): write through WorkWriter.
         // CipherWriter variant encrypts automatically.
         if use_compression {
+            if compressor.is_none() {
+                compressor = make_compressor(true);
+            }
+            if comp_buf.capacity() == 0 {
+                let target = cap.max(pre_read.len());
+                comp_buf.reserve(target + target / 6 + 32);
+            }
             if compress_chunk_into(&mut compressor, &pre_read, true, &mut comp_buf).is_none() {
                 tracing::warn!("bridge user_to_work: pre_read compression failed");
                 return;
@@ -271,10 +265,15 @@ async fn bridge_user_to_work<W: AsyncWrite + Unpin>(
     // more data or EOF happened to arrive — a deadlock for a request whose
     // size lands exactly on the read buffer boundary.
     loop {
-        let n = match user_r.read(buf.as_mut_slice()).await {
+        let n = match read_pooled(&mut user_r, &mut buf).await {
             Ok(0) => break,
             Ok(n) => {
-                trace_hex!(n, first_hex = %crate::hex_encode(&buf.raw_buf()[..n.min(32)]), "bridge user_to_work: read {} bytes", n);
+                trace_hex!(
+                    n,
+                    first_hex = %crate::hex_encode(&buf.as_ref().expect("populated on Ready(Ok)").raw_buf()[..n.min(32)]),
+                    "bridge user_to_work: read {} bytes",
+                    n
+                );
                 if let Some(ref m) = metrics {
                     m.bytes_in.fetch_add(n as u64, Ordering::Relaxed);
                 }
@@ -287,9 +286,14 @@ async fn bridge_user_to_work<W: AsyncWrite + Unpin>(
         };
 
         if use_compression {
-            if compress_chunk_into(&mut compressor, &buf.raw_buf()[..n], true, &mut comp_buf)
-                .is_none()
-            {
+            if compressor.is_none() {
+                compressor = make_compressor(true);
+            }
+            if comp_buf.capacity() == 0 {
+                comp_buf.reserve(cap + cap / 6 + 32);
+            }
+            let payload = &buf.as_ref().expect("populated on Ready(Ok)").raw_buf()[..n];
+            if compress_chunk_into(&mut compressor, payload, true, &mut comp_buf).is_none() {
                 tracing::warn!("bridge user_to_work: compression failed");
                 break;
             }
@@ -308,7 +312,7 @@ async fn bridge_user_to_work<W: AsyncWrite + Unpin>(
                 break;
             }
         } else {
-            let slice = &mut buf.as_mut_slice()[..n];
+            let slice = &mut buf.as_mut().expect("populated on Ready(Ok)").as_mut_slice()[..n];
             if let Some(lim) = limiter {
                 BandwidthLimiter::consume_shared(lim, slice.len()).await;
             }
@@ -447,17 +451,11 @@ async fn bridge_work_to_user(
     limiter: Option<&SharedBandwidthLimiter>,
     metrics: Option<Arc<crate::metrics::ProxyMetrics>>,
 ) {
-    let mut buf = PoolGuard::acquire();
-    let cap = buf.as_mut_slice().len();
-    // Pre-size the decompression batch buffer to the bridge chunk size only
-    // when decompression is on — the plaintext path never touches it, so a
-    // pre-sized Vec there is one buffer's worth of dead allocation per bridge.
-    let mut batch_buf = if decompress_read {
-        Vec::with_capacity(cap)
-    } else {
-        Vec::new()
-    };
-    let mut decompressor = make_decompressor(decompress_read);
+    let mut buf: Option<PoolGuard> = None;
+    let cap = *crate::buffer_pool::BUFFER_SIZE;
+    // Lazily allocate batch_buf and the decompressor on first incoming chunk.
+    let mut batch_buf = Vec::new();
+    let mut decompressor: Option<encryption::SnappyDecompressor> = None;
     // Gateway error heads (404/504 below) are safe to write only while no
     // FINAL response head has reached the user — Go's vhost ErrorHandler
     // runs solely on a RoundTrip failure and a mid-body error merely aborts
@@ -473,7 +471,7 @@ async fn bridge_work_to_user(
     // legs (no injector) produce none of the three error kinds below — raw
     // sockets error ConnectionReset-class and their clean close is Ok(0).
     'read_loop: loop {
-        let read_res = work_r.read(buf.as_mut_slice()).await;
+        let read_res = read_pooled(&mut work_r, &mut buf).await;
         let n = match read_res {
             // Clean EOF. After a complete head — or on any leg without an
             // injector — this is normal end-of-stream (backend closed) and
@@ -484,7 +482,12 @@ async fn bridge_work_to_user(
             // 404; nothing is relayed).
             Ok(0) => break,
             Ok(n) => {
-                trace_hex!(n, first_hex = %crate::hex_encode(&buf.raw_buf()[..n.min(32)]), "bridge work_to_user: read {} bytes", n);
+                trace_hex!(
+                    n,
+                    first_hex = %crate::hex_encode(&buf.as_ref().expect("populated on Ready(Ok)").raw_buf()[..n.min(32)]),
+                    "bridge work_to_user: read {} bytes",
+                    n
+                );
                 n
             }
             Err(e) => {
@@ -544,7 +547,13 @@ async fn bridge_work_to_user(
             }
         };
 
-        let mut compressed_input = &buf.raw_buf()[..n];
+        if decompress_read && decompressor.is_none() {
+            decompressor = make_decompressor(true);
+        }
+        if decompressor.is_some() && batch_buf.capacity() == 0 {
+            batch_buf.reserve(cap);
+        }
+        let mut compressed_input = &buf.as_ref().expect("populated on Ready(Ok)").raw_buf()[..n];
         loop {
             if decompressor.is_some() {
                 // Compressed path: decode directly into the batch buffer,
@@ -635,6 +644,9 @@ async fn bridge_work_to_user(
                 break 'read_loop;
             }
             batch_buf.clear();
+        }
+        if batch_buf.capacity() > cap * 2 {
+            batch_buf.shrink_to(cap);
         }
     }
 
@@ -1288,8 +1300,34 @@ where
     Ok((x, y))
 }
 
-/// One-direction copy through a pooled `PoolGuard` buffer (length ==
-/// BUFFER_SIZE, so `read` always has a full slice to fill).
+/// Read from `reader` into a lazily-acquired pooled buffer, releasing the buffer
+/// immediately if `poll_read` returns `Poll::Pending` so idle/half-closed
+/// connections retain 0 B of pooled slab memory while parked.
+async fn read_pooled<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    guard_slot: &mut Option<PoolGuard>,
+) -> io::Result<usize> {
+    std::future::poll_fn(|cx| {
+        let guard = guard_slot.get_or_insert_with(PoolGuard::acquire);
+        let mut rb = tokio::io::ReadBuf::new(guard.as_mut_slice());
+        match std::pin::Pin::new(&mut *reader).poll_read(cx, &mut rb) {
+            std::task::Poll::Ready(Ok(())) => std::task::Poll::Ready(Ok(rb.filled().len())),
+            std::task::Poll::Ready(Err(e)) => {
+                *guard_slot = None;
+                std::task::Poll::Ready(Err(e))
+            }
+            std::task::Poll::Pending => {
+                // Waker is registered on `reader`; release the buffer back to the
+                // pool until wakeup.
+                *guard_slot = None;
+                std::task::Poll::Pending
+            }
+        }
+    })
+    .await
+}
+
+/// One-direction copy through a `Pending`-released `PoolGuard` buffer.
 ///
 /// Once `half_closed_rx` reports that the sibling direction has finished, a
 /// read that makes no progress for `linger` ends this copy early and returns
@@ -1307,15 +1345,15 @@ where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let mut buf = PoolGuard::acquire();
+    let mut buf: Option<PoolGuard> = None;
     let mut total = 0u64;
     loop {
         // Scoped so the read future's borrow of `buf` ends before the write
         // below needs it.
         let n = {
-            // Cancel-safe: `AsyncReadExt::read` only ever reports bytes that
-            // are already in `buf`, so dropping the future loses nothing.
-            let read = src.read(buf.as_mut_slice());
+            // Cancel-safe: `read_pooled` only completes `Ready(Ok)` with bytes
+            // already in `buf`, and releases `buf` on every `Pending`.
+            let read = read_pooled(src, &mut buf);
             tokio::pin!(read);
             if *half_closed_rx.borrow() {
                 match tokio::time::timeout(linger, &mut read).await {
@@ -1349,7 +1387,8 @@ where
         if n == 0 {
             return Ok(total);
         }
-        dst.write_all(&buf.raw_buf()[..n]).await?;
+        dst.write_all(&buf.as_ref().expect("populated on Ready(Ok)").raw_buf()[..n])
+            .await?;
         total += n as u64;
     }
 }

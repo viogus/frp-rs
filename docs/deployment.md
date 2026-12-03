@@ -1127,9 +1127,9 @@ The per-connection bridge buffer defaults to **64 KiB** and can
 be tuned via the `FRP_BRIDGE_BUF_KB` environment variable (range 4–1024). It is
 also the tcpMux frame payload, so the default is the largest frame worth having:
 the split is capped at 64 KiB to stay inside the WebSocket reader's 65664-byte
-limit, and a bigger buffer does not buy more frames. It is also unsafe on
-`ws`/`wss` without `tcpMux`: there each bridge chunk becomes one transport frame
-and anything above 64 KiB is rejected by the peer as "WS frame too large". On a 4-vCPU Linux VM the
+limit, and a bigger buffer does not buy more frames. On
+`ws`/`wss` without `tcpMux`, `WsByteStream` splits writes larger than 65664 bytes
+across multiple WebSocket frames automatically. On a 4-vCPU Linux VM the
 64 KiB default measured **+13.5%** on tcpMux + TLS, +12.8% at one stream and
 +13.9% on WebSocket without mux, with the plain rows unchanged, and macOS gains
 more than any of them on the streaming shape (**+55%** at one flow, +33% at

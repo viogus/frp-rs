@@ -1772,7 +1772,7 @@ jobs:
           guard_subject=scripts/tests/pathline-cite-guard.sh
           guard_subject_pin=fab581a500a64cf2dfe4f65272da18ecbacd0eee76b778528b47f1eb44fdad45
           guard_data_file=scripts/tests/pathline-cite-expectations.txt
-          guard_data_pin=43725d60f862c1fbfc6e92e1343b12e7f0216aa7c2a35e225a6f43565d7f0bbe
+          guard_data_pin=414394aef29a861d13041c27a59518c58153db36d6d782c8bfa06c8ab5be8379
           guard_exact=118
           guard_floor=118
           guard_canary='witness M1: one-line insert reddened notes.md:1'
@@ -4924,7 +4924,7 @@ jobs:
           set -o pipefail
           status=0
           guard_file=scripts/tests/health-step-log-privacy.sh
-          guard_pin=aecf3a4013b88c44be7a27a8e14b11945e3c96a3122034e47f9a12ed8da34032
+          guard_pin=410e741e086ad1b7eca920c8bb5856e24d4cecef054c4a7a10055901a9c70129
           guard_exact=114
           guard_floor=114
           log=/tmp/frp-health-step-log-privacy.$$.log

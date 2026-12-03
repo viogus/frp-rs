@@ -860,7 +860,11 @@ impl WsByteStream {
                     if *write_pos >= write_buf.len() {
                         *write_pos = 0;
                         *needs_flush = false;
-                        write_buf.clear();
+                        Self::release_drained_write_buf(
+                            write_buf,
+                            *client_mode,
+                            raw.is_write_vectored(),
+                        );
                         Poll::Ready(Ok((*pending_frame_payload_len).min(total_input)))
                     } else {
                         cx.waker().wake_by_ref();
@@ -973,7 +977,7 @@ impl WsByteStream {
         *pending_frame_payload_len = payload_len;
         match Pin::new(raw.as_mut()).poll_write(cx, write_buf) {
             Poll::Ready(Ok(n)) if n >= write_buf.len() => {
-                write_buf.clear();
+                Self::release_drained_write_buf(write_buf, *client_mode, raw.is_write_vectored());
                 Poll::Ready(Ok(payload_len))
             }
             Poll::Ready(Ok(n)) => {
@@ -990,6 +994,19 @@ impl WsByteStream {
             }
         }
     }
+
+    #[inline]
+    fn release_drained_write_buf(write_buf: &mut Vec<u8>, client_mode: bool, raw_vectored: bool) {
+        if !client_mode && raw_vectored {
+            *write_buf = Vec::new();
+        } else {
+            write_buf.clear();
+            let max_cap = MAX_WS_FRAME_PAYLOAD as usize + 1024;
+            if write_buf.capacity() > max_cap {
+                write_buf.shrink_to(MAX_WS_FRAME_PAYLOAD as usize + 64);
+            }
+        }
+    }
 }
 
 impl AsyncWrite for WsByteStream {
@@ -998,7 +1015,8 @@ impl AsyncWrite for WsByteStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.poll_write_slices(cx, &[buf], buf.len())
+        let clamped = &buf[..buf.len().min(MAX_WS_FRAME_PAYLOAD as usize)];
+        self.poll_write_slices(cx, &[clamped], buf.len())
     }
 
     fn poll_write_vectored(
@@ -1010,17 +1028,16 @@ impl AsyncWrite for WsByteStream {
         let mut chosen: [&[u8]; MAX_WS_VECT_SLICES] = [&[]; MAX_WS_VECT_SLICES];
         let mut count = 0usize;
         let mut payload_len = 0usize;
-        let mut total_input = 0usize;
         for slice in bufs {
             let s: &[u8] = slice;
-            total_input += s.len();
             if s.is_empty() || count >= MAX_WS_VECT_SLICES {
                 continue;
             }
             if count == 0 {
-                chosen[0] = s;
+                let take = s.len().min(max_payload);
+                chosen[0] = &s[..take];
                 count = 1;
-                payload_len = s.len();
+                payload_len = take;
             } else if payload_len < max_payload {
                 let take = s.len().min(max_payload - payload_len);
                 chosen[count] = &s[..take];
@@ -1028,7 +1045,7 @@ impl AsyncWrite for WsByteStream {
                 payload_len += take;
             }
         }
-        self.poll_write_slices(cx, &chosen[..count], total_input)
+        self.poll_write_slices(cx, &chosen[..count], payload_len)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -1042,6 +1059,7 @@ impl AsyncWrite for WsByteStream {
             write_pos,
             needs_flush,
             drain_completed,
+            client_mode,
             ..
         } = &mut *self;
         if *needs_flush {
@@ -1063,7 +1081,11 @@ impl AsyncWrite for WsByteStream {
                     }
                     *write_pos = 0;
                     *needs_flush = false;
-                    write_buf.clear();
+                    Self::release_drained_write_buf(
+                        write_buf,
+                        *client_mode,
+                        raw.is_write_vectored(),
+                    );
                     *drain_completed = true;
                 }
                 Poll::Ready(Err(e)) => {
@@ -1097,7 +1119,11 @@ impl AsyncWrite for WsByteStream {
                 Poll::Ready(Ok(0)) => {
                     *write_pos = 0;
                     *needs_flush = false;
-                    write_buf.clear();
+                    Self::release_drained_write_buf(
+                        write_buf,
+                        *client_mode,
+                        raw.is_write_vectored(),
+                    );
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::WriteZero,
                         "write zero",
@@ -1108,7 +1134,11 @@ impl AsyncWrite for WsByteStream {
                     if *write_pos >= write_buf.len() {
                         *write_pos = 0;
                         *needs_flush = false;
-                        write_buf.clear();
+                        Self::release_drained_write_buf(
+                            write_buf,
+                            *client_mode,
+                            raw.is_write_vectored(),
+                        );
                     } else {
                         cx.waker().wake_by_ref();
                         return Poll::Pending;

@@ -47,7 +47,7 @@ impl AsyncRead for PreReadTransport {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if poll_pre_read(&this.pre_read, &mut this.pos, buf) {
+        if poll_pre_read(&mut this.pre_read, &mut this.pos, buf) {
             return Poll::Ready(Ok(()));
         }
         Pin::new(&mut this.inner).poll_read(cx, buf)

@@ -2256,3 +2256,108 @@ async fn tcp_into_split_pre_read_does_not_send_premature_fin() {
         .expect("bridge must terminate cleanly")
         .unwrap();
 }
+
+#[tokio::test]
+async fn test_read_pooled_releases_buffer_on_pending_and_transfers() {
+    use std::future::Future;
+    use std::task::Poll;
+
+    let (mut writer, mut reader) = tokio::io::duplex(4096);
+    let mut slot: Option<PoolGuard> = None;
+
+    // Poll once with no data queued -> read returns Pending and MUST drop the
+    // PoolGuard immediately instead of retaining 64 KiB across idle wait.
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    let mut fut = Box::pin(read_pooled(&mut reader, &mut slot));
+    let is_pending = matches!(fut.as_mut().poll(&mut cx), Poll::Pending);
+    drop(fut);
+    assert!(is_pending, "idle reader should return Poll::Pending");
+    assert!(
+        slot.is_none(),
+        "PoolGuard must be released back to the pool on Poll::Pending"
+    );
+
+    writer.write_all(b"after-idle-wake").await.unwrap();
+    let n = read_pooled(&mut reader, &mut slot).await.unwrap();
+    assert_eq!(n, b"after-idle-wake".len());
+    assert_eq!(
+        &slot.as_ref().expect("populated on Ready").raw_buf()[..n],
+        b"after-idle-wake"
+    );
+}
+
+#[cfg(all(feature = "websocket", feature = "compression"))]
+#[tokio::test]
+async fn test_compressed_over_ws_large_incompressible_roundtrips() {
+    use crate::transport::WsByteStream;
+
+    // Pseudo-random incompressible 256 KiB payload whose Snappy frames exceed
+    // MAX_WS_FRAME_PAYLOAD when chunked/expanded beyond 65,664 B.
+    let payload: Vec<u8> = (0usize..256 * 1024)
+        .map(|i| {
+            let mut x = (i as u32).wrapping_mul(0x9E37_79B9);
+            x ^= x >> 16;
+            x = x.wrapping_mul(0x85EB_CA6B);
+            (x >> 24) as u8
+        })
+        .collect();
+
+    // User <-> bridge A <-> WsByteStream <-> bridge B <-> Backend
+    let (mut u_client, u_r_a) = tokio::io::duplex(128 * 1024);
+    let (u_w_a, mut u_rx) = tokio::io::duplex(128 * 1024);
+    let (ws_a_io, ws_b_io) = tokio::io::duplex(128 * 1024);
+    let (b_w_b, mut b_srv_rx) = tokio::io::duplex(128 * 1024);
+    let (mut b_srv_tx, b_r_b) = tokio::io::duplex(128 * 1024);
+
+    let ws_client = WsByteStream::from_raw(Box::new(ws_a_io), true);
+    let (wc_r, wc_w) = tokio::io::split(ws_client);
+    let ws_server = WsByteStream::from_raw(Box::new(ws_b_io), false);
+    let (ws_r, ws_w) = tokio::io::split(ws_server);
+
+    let side_a = tokio::spawn(bridge_plain(u_r_a, u_w_a, wc_r, wc_w, true, vec![], None));
+    let side_b = tokio::spawn(bridge_plain(b_r_b, b_w_b, ws_r, ws_w, true, vec![], None));
+
+    let echo = tokio::spawn(async move {
+        let mut buf = [0u8; 32 * 1024];
+        loop {
+            let n = b_srv_rx.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            b_srv_tx.write_all(&buf[..n]).await.unwrap();
+            b_srv_tx.flush().await.unwrap();
+        }
+        let _ = b_srv_tx.shutdown().await;
+    });
+
+    let write_task = tokio::spawn(async move {
+        u_client.write_all(&payload).await.unwrap();
+        u_client.flush().await.unwrap();
+        u_client
+    });
+
+    // Read the echoed stream before shutting down u_client because
+    // WsByteStream::poll_shutdown sends a bidirectional RFC 6455 Close frame.
+    let mut received = vec![0u8; 256 * 1024];
+    tokio::time::timeout(Duration::from_secs(10), u_rx.read_exact(&mut received))
+        .await
+        .expect("compressed WS roundtrip timed out")
+        .unwrap();
+
+    let mut u_client = write_task.await.unwrap();
+    let expected: Vec<u8> = (0usize..256 * 1024)
+        .map(|i| {
+            let mut x = (i as u32).wrapping_mul(0x9E37_79B9);
+            x ^= x >> 16;
+            x = x.wrapping_mul(0x85EB_CA6B);
+            (x >> 24) as u8
+        })
+        .collect();
+    assert_eq!(received, expected);
+
+    u_client.shutdown().await.unwrap();
+    side_a.await.unwrap();
+    side_b.await.unwrap();
+    echo.await.unwrap();
+}
