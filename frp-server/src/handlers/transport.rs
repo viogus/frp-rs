@@ -12,10 +12,12 @@ use tracing::{info, warn};
 use frp_core::mux;
 #[cfg(feature = "websocket")]
 use frp_core::transport::accept_websocket;
-use frp_core::transport::{IoStream, PreReadStream};
+use frp_core::transport::IoStream;
+#[cfg(feature = "tls")]
+use frp_core::transport::PreReadStream;
 // Round 6 (feature-matrix cleanup): split cfg — `accept_websocket` is used
 // only from `handle_websocket_connection` (cfg websocket), while
-// `accept_websocket_from_peeked` (TLS+WS upgrade, frp-server/src/handlers/transport.rs:227) and
+// `accept_websocket_from_peeked` (TLS+WS upgrade, frp-server/src/handlers/transport.rs:229) and
 // `RwLockExt` (read_ok in `handle_tls_connection`, cfg tls) live inside the
 // TLS handler. The old `any(tls, websocket)` gates warned unused on a
 // websocket-only build (no tls → whole TLS handler configured out); the
@@ -777,7 +779,13 @@ pub(crate) async fn handle_websocket_connection(
 
                             ..Default::default()
                         };
-                        match mux::server_mux(tls_stream, &mux_cfg, accept_deadline).await {
+                        match mux::server_mux(
+                            IoStream::Tls(Box::new(tls_stream), addr),
+                            &mux_cfg,
+                            accept_deadline,
+                        )
+                        .await
+                        {
                             Ok((control_stream, incoming)) => {
                                 let mut io = IoStream::Yamux(control_stream);
                                 info!(addr = ?addr, "Yamux over WS+TLS session established for {:?}", addr);
@@ -1176,7 +1184,7 @@ pub(crate) async fn handle_v2_connection(
 
             ..Default::default()
         };
-        match mux::server_mux(inner_stream, &mux_cfg, accept_deadline).await {
+        match mux::server_mux(IoStream::Tcp(inner_stream), &mux_cfg, accept_deadline).await {
             Ok((control_stream, incoming)) => {
                 let mut io = IoStream::Yamux(control_stream);
                 info!(addr = ?addr, "Yamux over V2 session established for {:?}", addr);
@@ -1351,20 +1359,13 @@ pub(crate) async fn handle_v1_connection(
         return;
     }
     if state.tcp_mux {
-        // Extract inner transport and pre-read bytes.
-        // Wrap in PreReadStream so yamux sees the full byte stream
-        // (including the type byte consumed by detect_and_strip_magic).
-        let (pre_read, inner_transport) = match stream_io.into_parts() {
-            Some(parts) => parts,
-            None => {
-                warn!(addr = %addr,
-                    "Expected PreRead stream after detect_and_strip_magic from {}, got unexpected stream type",
-                    addr
-                );
-                return;
-            }
-        };
-        let stream = PreReadStream::new(pre_read, inner_transport);
+        if stream_io.debug_name() != "IoStream::PreRead" {
+            warn!(addr = %addr,
+                "Expected PreRead stream after detect_and_strip_magic from {}, got unexpected stream type",
+                addr
+            );
+            return;
+        }
 
         let mux_cfg = mux::TcpMuxConfig {
             keepalive_interval: std::time::Duration::from_secs(
@@ -1374,7 +1375,7 @@ pub(crate) async fn handle_v1_connection(
 
             ..Default::default()
         };
-        match mux::server_mux(stream, &mux_cfg, accept_deadline).await {
+        match mux::server_mux(stream_io, &mux_cfg, accept_deadline).await {
             Ok((control_stream, incoming)) => {
                 let mut io = IoStream::Yamux(control_stream);
                 info!(addr = ?addr, "Yamux session established for {:?}", addr);
@@ -1568,7 +1569,7 @@ where
 /// (already logged). `addr` is `None` for listeners that don't capture peer addr.
 ///
 /// Round 6 (LOW B4): the gate was websocket-only, but the QUIC accept path
-/// (frp-server/src/handlers/transport.rs:1670) and all 8 KCP accept paths (service.rs) call this —
+/// (frp-server/src/handlers/transport.rs:1671) and all 8 KCP accept paths (service.rs) call this —
 /// `cargo check -p frp-server --no-default-features --features quic` failed
 /// to compile (E0425). Gate covers every calling transport.
 #[cfg(any(feature = "websocket", feature = "kcp", feature = "quic"))]

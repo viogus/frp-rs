@@ -19,6 +19,7 @@ pub mod service;
 #[cfg(feature = "ssh")]
 pub mod ssh_gateway;
 pub mod state;
+#[cfg(feature = "dashboard")]
 pub mod store;
 pub mod tcpmux;
 pub mod vhost;

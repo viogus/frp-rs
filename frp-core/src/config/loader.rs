@@ -613,11 +613,11 @@ pub const WEB_SERVER_TLS_ENABLE_INERT_WARNING_NO_TLS: &str = "web_server.tls.ena
 /// (command-line)`, with no `tls` feature. That binary gates the acceptor off
 /// (`frp-server/src/service.rs:747` is `#[cfg(feature = "tls")]`, with the
 /// no-acceptor branch at `:779`), so this variant's certificate clauses would
-/// describe a path it cannot take. Every lane builds at the
-/// workspace root with `tiny`/`micro`
-/// (`.github/workflows/release.yml:112/114/120/122/171/174/222/225` and
-/// `.github/workflows/ci.yml:4469`/`.github/workflows/ci.yml:4465`), where the
-/// two crates' `tls` agree, so the mixed shape is a known, unshipped one.
+/// describe a path it cannot take. Every shipped release lane isolates `-p frps`/`-p frpc`
+/// (`.github/workflows/release.yml:114/117/124/127/180/185/237/242`) while CI checks the
+/// workspace `tiny`/`micro` graph (`.github/workflows/ci.yml:4469`/
+/// `.github/workflows/ci.yml:4465`), where the two crates' `tls` agree, so the
+/// mixed shape is a known, unshipped one.
 #[cfg(feature = "tls")]
 pub const SERVER_TLS_ENABLE_INERT_TLS_CLAUSES: [&str; 2] = [
     "tls_enable has no effect on the server: nothing in frp-server or frps reads it.",

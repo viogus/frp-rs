@@ -642,6 +642,7 @@ impl Service {
         // Same effective-value function the reload's comparison uses, so the
         // limiter and the report cannot disagree about what "unset" means.
         let max_accept_rate = frp_core::config::effective_max_accept_rate(cfg.max_accept_rate);
+        #[cfg_attr(not(feature = "dashboard"), allow(unused_mut))]
         let mut state = AppState::new(
             auth_cfg,
             if cfg.proxy_bind_addr.is_empty() {
@@ -713,18 +714,17 @@ impl Service {
             crate::metrics::prom::register_all();
         }
 
-        // Load persisted proxy configs from the store file
-        let store_path = crate::store::resolve_store_path(&config_file);
-        let loaded = crate::store::load_store(&store_path);
-        if !loaded.is_empty() {
-            let mut store = state.proxy_config_store.write().await;
-            for (name, config) in loaded {
-                store.entry(name).or_insert(config);
-            }
-            info!(count = store.len(), path = %store_path.display(),
-                "loaded {} stored proxy configs", store.len());
-        }
-        state.store_path = Some(store_path);
+        // Load persisted dashboard proxy configs when the `dashboard` feature is
+        // compiled in. Moving this body into `Self::init_store` keeps the client
+        // `ProxyConfig` JSON deserializer out of `default` / `tiny` / `micro`
+        // `frps` binaries (~45–75 KB savings across non-dashboard tiers).
+        //
+        // When `dashboard` is disabled, neither `proxy_config_store` nor
+        // `store_path` exists on `AppState`, avoiding an unused `frps_store.json`
+        // read at server startup.
+        // Line budget preserves `Service::run` anchors below.
+        #[cfg(feature = "dashboard")]
+        Self::init_store(&config_file, &mut state).await;
 
         Ok(Self {
             state: Arc::new(state),
@@ -1378,6 +1378,25 @@ impl Service {
             info!(changes = %changes.join("; "), "Config reloaded: {}", changes.join("; "));
             Ok(changes.join("; "))
         }
+    }
+
+    #[cfg(feature = "dashboard")]
+    async fn init_store(config_file: &Option<String>, state: &mut AppState) {
+        let store_path = crate::store::resolve_store_path(config_file);
+        let loaded = crate::store::load_store(&store_path);
+        if !loaded.is_empty() {
+            let mut store = state.proxy_config_store.write().await;
+            for (name, config) in loaded {
+                store.entry(name).or_insert(config);
+            }
+            info!(
+                count = store.len(),
+                path = %store_path.display(),
+                "loaded {} stored proxy configs",
+                store.len()
+            );
+        }
+        state.store_path = Some(store_path);
     }
 }
 

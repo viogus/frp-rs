@@ -299,7 +299,7 @@ async fn yamux_ponging_client_still_dropped_at_post_handshake_deadline() {
 /// (frp-server/tests/slowloris.rs:335 in this tree), because frp-server's `tls`
 /// feature is what builds the acceptor (frp-server/src/service.rs:747) and the
 /// `not(feature = "tls")` handler only warns `TLS connection from {} but TLS
-/// feature not enabled` and drops (frp-server/src/handlers/transport.rs:669).
+/// feature not enabled` and drops (frp-server/src/handlers/transport.rs:671).
 /// With `--no-default-features --features tls`, this target is 5 passed /
 /// 0 failed.
 #[cfg(feature = "tls")]

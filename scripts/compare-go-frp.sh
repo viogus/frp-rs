@@ -106,11 +106,16 @@ RS_MICRO_C=./target/release/frpc-micro
 if [ "$DO_BUILD" -eq 1 ]; then
   echo
   echo "=== Building frp-rs (release profile, all tiers) ==="
-  cargo build --release -p frps -p frpc || die "default tier build failed"
-  cargo build --release -p frps -p frpc --no-default-features --features tiny \
-    || die "tiny tier build failed"
-  cargo build --release -p frps -p frpc --no-default-features --features micro \
-    || die "micro tier build failed"
+  cargo build --release -p frps || die "default tier frps build failed"
+  cargo build --release -p frpc || die "default tier frpc build failed"
+  cargo build --release -p frps --no-default-features --features tiny \
+    || die "tiny tier frps build failed"
+  cargo build --release -p frpc --no-default-features --features tiny \
+    || die "tiny tier frpc build failed"
+  cargo build --release -p frps --no-default-features --features micro \
+    || die "micro tier frps build failed"
+  cargo build --release -p frpc --no-default-features --features micro \
+    || die "micro tier frpc build failed"
 fi
 
 [ -x "$RS_DEFAULT_S" ] || die "$RS_DEFAULT_S missing — run with --build"

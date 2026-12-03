@@ -21,11 +21,7 @@
 //! binary for wire compatibility. Do not increase iterations — it would break
 //! interop with Go frp.
 
-use cfb_mode::cipher::KeyIvInit;
 use rand::TryRng;
-
-type Aes128CfbEnc = cfb_mode::Encryptor<aes::Aes128>;
-type Aes128CfbDec = cfb_mode::Decryptor<aes::Aes128>;
 
 /// Maximum total decompressed bytes accepted by [`decompress_into`] /
 /// [`decompress`].
@@ -88,8 +84,7 @@ pub fn encrypt_into(data: &[u8], key: &[u8; 16], out: &mut Vec<u8>) -> Result<()
     out.clear();
     out.extend_from_slice(&iv);
     out.extend_from_slice(data);
-    let cipher = Aes128CfbEnc::new(key.into(), &iv.into());
-    cipher.encrypt(&mut out[16..]);
+    crate::cipher_stream::CfbState::new(key, &iv).encrypt(&mut out[16..]);
     Ok(())
 }
 
@@ -113,8 +108,7 @@ pub fn decrypt_into(data: &[u8], key: &[u8; 16], out: &mut Vec<u8>) -> Result<()
     let ciphertext = &data[16..];
     out.clear();
     out.extend_from_slice(ciphertext);
-    let cipher = Aes128CfbDec::new(key.into(), iv.into());
-    cipher.decrypt(out);
+    crate::cipher_stream::CfbState::new(key, iv).decrypt(out);
     Ok(())
 }
 

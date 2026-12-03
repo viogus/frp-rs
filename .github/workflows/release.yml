@@ -101,25 +101,31 @@ jobs:
       - name: Build (default)
         run: |
           if [ "${{ matrix.target }}" = "x86_64-unknown-linux-gnu" ]; then
-            cargo build --target ${{ matrix.target }} --release
+            cargo build --target ${{ matrix.target }} --release -p frps
+            cargo build --target ${{ matrix.target }} --release -p frpc
           else
-            cargo zigbuild --target ${{ matrix.target }} --release
+            cargo zigbuild --target ${{ matrix.target }} --release -p frps
+            cargo zigbuild --target ${{ matrix.target }} --release -p frpc
           fi
 
       - name: Build (tiny)
         run: |
           if [ "${{ matrix.target }}" = "x86_64-unknown-linux-gnu" ]; then
-            cargo build --target ${{ matrix.target }} --release --no-default-features --features tiny
+            cargo build --target ${{ matrix.target }} --release -p frps --no-default-features --features tiny
+            cargo build --target ${{ matrix.target }} --release -p frpc --no-default-features --features tiny
           else
-            cargo zigbuild --target ${{ matrix.target }} --release --no-default-features --features tiny
+            cargo zigbuild --target ${{ matrix.target }} --release -p frps --no-default-features --features tiny
+            cargo zigbuild --target ${{ matrix.target }} --release -p frpc --no-default-features --features tiny
           fi
 
       - name: Build (micro)
         run: |
           if [ "${{ matrix.target }}" = "x86_64-unknown-linux-gnu" ]; then
-            cargo build --target ${{ matrix.target }} --release --no-default-features --features micro
+            cargo build --target ${{ matrix.target }} --release -p frps --no-default-features --features micro
+            cargo build --target ${{ matrix.target }} --release -p frpc --no-default-features --features micro
           else
-            cargo zigbuild --target ${{ matrix.target }} --release --no-default-features --features micro
+            cargo zigbuild --target ${{ matrix.target }} --release -p frps --no-default-features --features micro
+            cargo zigbuild --target ${{ matrix.target }} --release -p frpc --no-default-features --features micro
           fi
 
       - name: Package
@@ -165,13 +171,19 @@ jobs:
           rustflags: ''
 
       - name: Build (full)
-        run: cargo build --target ${{ matrix.target }} --release
+        run: |
+          cargo build --target ${{ matrix.target }} --release -p frps
+          cargo build --target ${{ matrix.target }} --release -p frpc
 
       - name: Build (tiny)
-        run: cargo build --target ${{ matrix.target }} --release --no-default-features --features tiny
+        run: |
+          cargo build --target ${{ matrix.target }} --release -p frps --no-default-features --features tiny
+          cargo build --target ${{ matrix.target }} --release -p frpc --no-default-features --features tiny
 
       - name: Build (micro)
-        run: cargo build --target ${{ matrix.target }} --release --no-default-features --features micro
+        run: |
+          cargo build --target ${{ matrix.target }} --release -p frps --no-default-features --features micro
+          cargo build --target ${{ matrix.target }} --release -p frpc --no-default-features --features micro
 
       - name: Package
         run: |
@@ -216,13 +228,19 @@ jobs:
           rustflags: ''
 
       - name: Build (full)
-        run: cargo build --target ${{ matrix.target }} --release
+        run: |
+          cargo build --target ${{ matrix.target }} --release -p frps; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --target ${{ matrix.target }} --release -p frpc; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build (tiny)
-        run: cargo build --target ${{ matrix.target }} --release --no-default-features --features tiny
+        run: |
+          cargo build --target ${{ matrix.target }} --release -p frps --no-default-features --features tiny; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --target ${{ matrix.target }} --release -p frpc --no-default-features --features tiny; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build (micro)
-        run: cargo build --target ${{ matrix.target }} --release --no-default-features --features micro
+        run: |
+          cargo build --target ${{ matrix.target }} --release -p frps --no-default-features --features micro; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --target ${{ matrix.target }} --release -p frpc --no-default-features --features micro; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package
         shell: pwsh

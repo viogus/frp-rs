@@ -34,7 +34,7 @@ Transport, Auth, Config, Io, and Serde. Used across all crates.
 
 **Crypto**: `ring` for SHA256, SHA-1 (WebSocket accept key), PBKDF2-HMAC-SHA1,
 AES-256-GCM, HKDF, HMAC. Go-compat ciphers (AES-128-CFB, MD5) use dedicated
-crates (`aes`+`cfb-mode`, `md-5`). See [`encryption.rs`](src/encryption.rs) for
+crates (`aes`, `md-5`, with in-tree CFB-128). See [`encryption.rs`](src/encryption.rs) for
 key derivation details.
 
 **Encryption key**: Derived from auth token via `PBKDF2-SHA1(token, salt="frp",
