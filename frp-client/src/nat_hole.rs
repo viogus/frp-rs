@@ -788,6 +788,25 @@ async fn wait_session_dead(session_alive: &Arc<AtomicBool>) {
 /// /proc/net/fib_trie, with a fallback to `ip -o -4 addr show`. On
 /// macOS, uses `/sbin/ifconfig`. On other platforms (e.g. Windows),
 /// returns an empty vec.
+static LOCAL_IPS_NAT_HOLE_CACHE: std::sync::Mutex<Option<(usize, Vec<String>, Instant)>> =
+    std::sync::Mutex::new(None);
+
+/// Async wrapper for [`list_local_ips_for_nat_hole`] that checks the 30s TTL
+/// cache inline and offloads `/proc/net/fib_trie` / interface-enumeration
+/// subprocesses to `spawn_blocking` only on cache miss.
+pub(crate) async fn list_local_ips_for_nat_hole_async(max_items: usize) -> Vec<String> {
+    if let Ok(cache) = LOCAL_IPS_NAT_HOLE_CACHE.lock() {
+        if let Some((ref cached_max, ref ips, ref time)) = *cache {
+            if *cached_max == max_items && time.elapsed() < std::time::Duration::from_secs(30) {
+                return ips.clone();
+            }
+        }
+    }
+    tokio::task::spawn_blocking(move || list_local_ips_for_nat_hole(max_items))
+        .await
+        .unwrap_or_default()
+}
+
 pub(crate) fn list_local_ips_for_nat_hole(max_items: usize) -> Vec<String> {
     // Cache with 30s TTL: the XTCP provider path calls this once per
     // provider session, and each call re-reads /proc/net/fib_trie (or spawns
@@ -795,10 +814,8 @@ pub(crate) fn list_local_ips_for_nat_hole(max_items: usize) -> Vec<String> {
     // change rarely; the refresh cadence mirrors the visitor path's 30s TTL
     // cache in visitor.rs. Keyed on max_items so a caller asking for more
     // entries than the cached result holds never gets a short answer.
-    static CACHE: std::sync::Mutex<Option<(usize, Vec<String>, Instant)>> =
-        std::sync::Mutex::new(None);
     {
-        if let Ok(cache) = CACHE.lock() {
+        if let Ok(cache) = LOCAL_IPS_NAT_HOLE_CACHE.lock() {
             if let Some((ref cached_max, ref ips, ref time)) = *cache {
                 if *cached_max == max_items && time.elapsed() < std::time::Duration::from_secs(30) {
                     return ips.clone();
@@ -923,7 +940,7 @@ pub(crate) fn list_local_ips_for_nat_hole(max_items: usize) -> Vec<String> {
     // an empty list for the 30s TTL, masking a later re-read that succeeds
     // (e.g. once the `ip` fallback works or the network comes up).
     if !ips.is_empty() {
-        if let Ok(mut cache) = CACHE.lock() {
+        if let Ok(mut cache) = LOCAL_IPS_NAT_HOLE_CACHE.lock() {
             *cache = Some((max_items, ips.clone(), Instant::now()));
         }
     }

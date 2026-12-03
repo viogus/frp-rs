@@ -1671,7 +1671,7 @@ async fn test_vhost_wildcard_count_gate() {
     .await
     .expect("exact registration must succeed");
     {
-        let tables = mgr.inner.read().await;
+        let tables = mgr.inner.read().unwrap_or_else(|e| e.into_inner());
         assert_eq!(tables.wildcard_count, 0, "exact route must not count");
     }
     // Wildcard registration bumps the counter once per wildcard domain.
@@ -1691,7 +1691,7 @@ async fn test_vhost_wildcard_count_gate() {
     .await
     .expect("wildcard registration must succeed");
     {
-        let tables = mgr.inner.read().await;
+        let tables = mgr.inner.read().unwrap_or_else(|e| e.into_inner());
         assert_eq!(tables.wildcard_count, 1, "one wildcard domain counted");
     }
     // The gate still routes the exact match when a wildcard exists.
@@ -1704,7 +1704,7 @@ async fn test_vhost_wildcard_count_gate() {
     // Unregistering the wildcard proxy restores the counter.
     mgr.unregister("p2").await;
     {
-        let tables = mgr.inner.read().await;
+        let tables = mgr.inner.read().unwrap_or_else(|e| e.into_inner());
         assert_eq!(tables.wildcard_count, 0, "unregister must decrement");
     }
     // With no wildcards left, the fast-exit path answers the exact match.

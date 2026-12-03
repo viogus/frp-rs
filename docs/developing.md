@@ -233,11 +233,11 @@ differently:
 | # | Site | What it gates | If you skip it |
 |---|---|---|---|
 | 1 | `const VALID_PROXY_TYPES` — `frp-core/src/config/loader.rs:1340` (+ the message at `frp-core/src/config/loader.rs:1347`), checked by `validate_proxy_configs` at `frp-core/src/config/loader.rs:1339` | frpc config-file load | Fatal at startup: `invalid proxy_type '<type>'` (above). **The first wall, always** |
-| 2 | `const VALID_PROXY_TYPES` — `frp-client/src/store.rs:16`, used by `validate_proxy` at `frp-client/src/store.rs:258` | The runtime config store behind the admin API (`/api/store/*`) | Store writes are rejected with `invalid proxy type: <type>`, and an existing store file that contains your type **fails to load** |
-| 3 | the seed list in `by_type` — `frp-client/src/admin.rs:391` (feature `admin`) | `/api/proxy/<type>` (Go parity: every known type appears, even empty) | Cosmetic: the endpoint returns no entry for your type |
+| 2 | `const VALID_PROXY_TYPES` — `frp-client/src/store.rs:16`, used by `validate_proxy` at `frp-client/src/store.rs:262` | The runtime config store behind the admin API (`/api/store/*`) | Store writes are rejected with `invalid proxy type: <type>`, and an existing store file that contains your type **fails to load** |
+| 3 | the seed list in `by_type` — `frp-client/src/admin.rs:392` (feature `admin`) | `/api/proxy/<type>` (Go parity: every known type appears, even empty) | Cosmetic: the endpoint returns no entry for your type |
 | 4 | `const VALID_PROXY_TYPES` — `frp-server/src/ssh_gateway/args.rs:711` (feature `ssh`) | Proxy types accepted over the SSH tunnel gateway | `invalid proxy type: <type>, support types: [tcp http https tcpmux stcp]` |
 | 5 | `let valid_types = [...]` — `frp-server/src/dashboard.rs:752`, guard at `:755` (feature `dashboard`) | The dashboard v1 API's per-type endpoint | `404` for your type (a deliberate divergence from Go, which returns an empty list) |
-| 6 | `const VALID_TYPES` — `frp-server/src/dashboard.rs:1653`, enforced by `fn validate_type` at `frp-server/src/dashboard.rs:2221` (called at `:2766`; feature `dashboard`) | The dashboard v2 API's `proxy_type` filter | `400 BAD_REQUEST`: `type must be one of tcp, udp, http, https, tcpmux, stcp, xtcp, sudp` (`frp-server/src/dashboard.rs:2227`) |
+| 6 | `const VALID_TYPES` — `frp-server/src/dashboard.rs:1653`, enforced by `fn validate_type` at `frp-server/src/dashboard.rs:2221` (called at `:2772`; feature `dashboard`) | The dashboard v2 API's `proxy_type` filter | `400 BAD_REQUEST`: `type must be one of tcp, udp, http, https, tcpmux, stcp, xtcp, sudp` (`frp-server/src/dashboard.rs:2227`) |
 
 **The SSH gateway has two gates, not one.** List 4 is only the first: every flag
 also carries a scope, matched by `FlagScope::allows`
@@ -286,12 +286,12 @@ handle_new_proxy            frp-server/src/control/proxy_ops/mod.rs:132
   └─ build_proxy_info       frp-server/src/control/proxy_ops/registry.rs:48
   └─ register_proxy_entry   frp-server/src/control/proxy_ops/registry.rs:296
        ├─ register_sk_index frp-server/src/control/proxy_ops/registry.rs:132   (stcp/xtcp/sudp only)
-       └─ ProxyManager      frp-server/src/proxy.rs:201
-            register / register_or_replace   frp-server/src/proxy.rs:244 / :259
+       └─ ProxyManager      frp-server/src/proxy.rs:209
+            register / register_or_replace   frp-server/src/proxy.rs:295 / :310
 ```
 
-`ProxyInfo` is `frp-server/src/proxy.rs:125`; `ProxyManager` holds the live
-registry (`remove` at `frp-server/src/proxy.rs:448`).
+`ProxyInfo` is `frp-server/src/proxy.rs:133`; `ProxyManager` holds the live
+registry (`remove` at `frp-server/src/proxy.rs:511`).
 
 **Where the port is actually reserved.** `allocate_proxy_port`
 (`frp-server/src/control/proxy_ops/ports.rs:100`), called from `handle_new_proxy` at
@@ -315,7 +315,7 @@ exactly why a happy-path test will not tell you.
 
 A caution from this section's own history: the text it replaces said
 "`register_proxy_entry` allocates via `allocate_port_multi()`". Open
-`allocate_port_multi` (`frp-server/src/proxy.rs:908`) and you will find it
+`allocate_port_multi` (`frp-server/src/proxy.rs:952`) and you will find it
 referenced only by its own unit tests at `612f7df1` — it reads like the allocator
 from its name and is not one. Open every citation.
 
@@ -326,7 +326,7 @@ optional:
 
 | # | Line | Site | Purpose |
 |---|---|---|---|
-| 1 | `frp-server/src/control/proxy_ops/ports.rs:628` | `fn proxy_consumes_client_port` | The mirror of the registration increments, shared by the removal path and the sweep |
+| 1 | `frp-server/src/control/proxy_ops/ports.rs:624` | `fn proxy_consumes_client_port` | The mirror of the registration increments, shared by the removal path and the sweep |
 | 2 | `frp-server/src/control/proxy_ops/registry.rs:323` | `let replaceable = matches!(...)` | Whether re-registering the same name replaces or is rejected |
 | 3 | `frp-server/src/control/proxy_ops/registry.rs:354` | the replaced-entry release condition | Releasing the **old** entry's port slot when a replacement lands |
 | 4 | `frp-server/src/control/proxy_ops/registry.rs:379` | the `client_ports_used` increment (`*c += 1`, under the guard at `:373`) | Go's `portsUsedNum`; what `max_ports_per_client` counts |
@@ -336,8 +336,8 @@ optional:
 Do not pattern-match this table blindly; decide by asking what your type *is*.
 The neighbouring types show the branches that exist: `register_sk_index`
 (`frp-server/src/control/proxy_ops/registry.rs:132`) is for the secret-key routing of
-`stcp`/`xtcp`/`sudp`; `VhostManager` (`frp-server/src/vhost/router.rs:334`) for
-`http`/`https` domain routing; `TcpMuxManager` (`frp-server/src/tcpmux.rs:34`)
+`stcp`/`xtcp`/`sudp`; `VhostManager` (`frp-server/src/vhost/router.rs:336`) for
+`http`/`https` domain routing; `TcpMuxManager` (`frp-server/src/tcpmux.rs:46`)
 for `tcpmux`. A type that routes by domain or by secret key belongs in the
 corresponding predicate; a type with a real remote port belongs in the port
 accounting; a type with a private listener belongs in the listener branch.
@@ -348,7 +348,7 @@ close handler alone has two) — the group port and its shared listener are owne
 the group, so missing one releases them while a sibling is still live:
 
 - the replacement release in `free_replaced_port`
-  (`frp-server/src/control/proxy_ops/ports.rs:545`);
+  (`frp-server/src/control/proxy_ops/ports.rs:541`);
 - the join check in `handle_new_proxy`
   (`frp-server/src/control/proxy_ops/mod.rs:311-312`);
 - the `unregister_control` sweep (`frp-server/src/control/proxy_ops/teardown.rs:179-180`);
@@ -356,13 +356,13 @@ the group, so missing one releases them while a sibling is still live:
   (`frp-server/src/control/proxy.rs:79-80`) and its port snapshot
   (`frp-server/src/control/proxy.rs:108-109`);
 - the dashboard delete path, `cleanup_deleted_proxy_port`
-  (`frp-server/src/dashboard.rs:1228-1229`);
+  (`frp-server/src/dashboard.rs:1224-1225`);
 - the TCP-group load-balance filter in the pool dispatch path
   (`frp-server/src/control/pool.rs:815`, in `handle_proxy_user_conn`).
 
 Those are the **tcp**-group sites; HTTP/HTTPS and TCPMux group members route
 through their own, separate predicates. The `kind_https` line at
-`frp-server/src/control/proxy.rs:154` is inside the HTTP-group branch
+`frp-server/src/control/proxy.rs:156` is inside the HTTP-group branch
 (`is_http_group_member`, `frp-server/src/control/proxy.rs:85`) and is **not** a
 tcp-group site; the TCPMux equivalent is `frp-server/src/control/proxy.rs:96`.
 
@@ -422,14 +422,14 @@ peer branches. It has three *type* branches, a group branch, and a fall-through:
   (`frp-server/src/control/proxy_ops/listener.rs:56-57`, branch at `:174`) — no remote
   port and no per-proxy listener; STCP/XTCP visitors connect back over a work
   connection, and TCPMux routes by `HTTP CONNECT` host
-  (`frp-server/src/tcpmux.rs:34`).
+  (`frp-server/src/tcpmux.rs:46`).
 - `tcp` (`frp-server/src/control/proxy_ops/listener.rs:379`, after the group branch at
   `:176`) — bind a per-proxy `TcpListener` via `bind_tcp_proxy_with_retry`, then
   spawn `listen_and_proxy` and record the handle. **Your TCP-like type goes here.**
 - the `} else {` fall-through (`frp-server/src/control/proxy_ops/listener.rs:413`) —
   everything else, including `http` and `https`. There is no per-proxy listener:
   the shared VHost listener routes by host/domain
-  (`frp-server/src/vhost/router.rs:334`).
+  (`frp-server/src/vhost/router.rs:336`).
 
 Note the asymmetry: `http`/`https` are *not* a branch of their own, they fall
 through. A type that forgets to add itself lands here rather than hitting an `else`
@@ -484,7 +484,7 @@ pub enabled: bool,
 
 The serde default only applies to *deserialization*. A derived `Default` — i.e.
 `..Default::default()` — leaves it `false`, and `filter_active_proxies`
-(`frp-client/src/service/reload_apply.rs:639-642`) ends with `active.retain(|p| p.enabled)`. The
+(`frp-client/src/service/reload_apply.rs:660-663`) ends with `active.retain(|p| p.enabled)`. The
 proxy is then never registered at all. There is no error: the client logs in,
 pools work connections, and the only symptom is `Connection refused` on the
 remote port. Set `enabled: true` explicitly in every hand-built `ProxyConfig`.
@@ -918,7 +918,7 @@ The surface is much smaller than a proxy type's, and unlike a proxy type it has
   `local_addr`, the task's `JoinHandle`, and a shutdown sender. Existing plugins
   in `frp-client/src/plugin/` are the templates; pick the closest one
   (`socks5.rs` for a protocol speaker, `static_file.rs` for a trivial one).
-- `frp-client/src/service.rs:740` starts plugins for `p.plugin`. `virtual_net`
+- `frp-client/src/service.rs:719` starts plugins for `p.plugin`. `virtual_net`
   is special-cased there because its work connections go to the shared vnet
   controller in `frp-client/src/work_conn.rs`.
 - Server-side plugins are a **different** surface: `frp-server/src/plugin/mod.rs`

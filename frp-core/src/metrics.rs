@@ -1,12 +1,60 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+
+/// Cache-line-padded `AtomicU64` (`#[repr(align(128))]`) preventing false sharing
+/// between hot directional traffic counters across concurrent tasks.
+#[repr(align(128))]
+#[derive(Default)]
+pub struct CachePaddedAtomicU64(AtomicU64);
+
+impl CachePaddedAtomicU64 {
+    #[inline]
+    pub const fn new(val: u64) -> Self {
+        Self(AtomicU64::new(val))
+    }
+
+    #[inline]
+    pub fn load(&self, order: Ordering) -> u64 {
+        self.0.load(order)
+    }
+
+    #[inline]
+    pub fn store(&self, val: u64, order: Ordering) {
+        self.0.store(val, order);
+    }
+
+    #[inline]
+    pub fn fetch_add(&self, val: u64, order: Ordering) -> u64 {
+        self.0.fetch_add(val, order)
+    }
+
+    #[inline]
+    pub fn fetch_sub(&self, val: u64, order: Ordering) -> u64 {
+        self.0.fetch_sub(val, order)
+    }
+}
+
+impl std::fmt::Debug for CachePaddedAtomicU64 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::ops::Deref for CachePaddedAtomicU64 {
+    type Target = AtomicU64;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 
 /// Per-proxy traffic counters using atomics for lock-free reads.
 pub struct ProxyMetrics {
     pub name: String,
-    pub bytes_in: AtomicU64,
-    pub bytes_out: AtomicU64,
+    pub bytes_in: CachePaddedAtomicU64,
+    pub bytes_out: CachePaddedAtomicU64,
     pub current_conns: AtomicI64,
     pub total_conns: AtomicU64,
     /// Per-day rolling traffic history (index 0 = today, 6 = 6 days ago).
@@ -29,8 +77,8 @@ impl ProxyMetrics {
     pub fn new(name: String) -> Self {
         Self {
             name,
-            bytes_in: AtomicU64::new(0),
-            bytes_out: AtomicU64::new(0),
+            bytes_in: CachePaddedAtomicU64::new(0),
+            bytes_out: CachePaddedAtomicU64::new(0),
             current_conns: AtomicI64::new(0),
             total_conns: AtomicU64::new(0),
             daily: TrafficHistory::new(),
@@ -48,8 +96,12 @@ impl ProxyMetrics {
 
     /// Record traffic delta. Updates atomic counters and per-day history.
     pub fn record_traffic(&self, delta_in: u64, delta_out: u64) {
-        self.bytes_in.fetch_add(delta_in, Ordering::Relaxed);
-        self.bytes_out.fetch_add(delta_out, Ordering::Relaxed);
+        if delta_in > 0 {
+            self.bytes_in.fetch_add(delta_in, Ordering::Relaxed);
+        }
+        if delta_out > 0 {
+            self.bytes_out.fetch_add(delta_out, Ordering::Relaxed);
+        }
         self.daily.record(delta_in, delta_out);
     }
 }
@@ -75,13 +127,10 @@ pub struct MetricsSnapshot {
 /// agree; only traffic in the hours around local midnight lands in a different
 /// bucket. Recorded in `docs/go-frp-compat-audit.md` § Deliberate divergences.
 pub struct TrafficHistory {
-    state: Mutex<TrafficState>,
-}
-
-struct TrafficState {
-    traffic_in: [u64; 7],
-    traffic_out: [u64; 7],
-    last_day: u32,
+    traffic_in: [AtomicU64; 7],
+    traffic_out: [AtomicU64; 7],
+    last_day: AtomicU32,
+    rotate_lock: Mutex<()>,
 }
 
 impl Default for TrafficHistory {
@@ -99,41 +148,67 @@ impl TrafficHistory {
     /// midnight rollover without clock injection; `new()` passes today).
     fn at_day(last_day: u32) -> Self {
         Self {
-            state: Mutex::new(TrafficState {
-                traffic_in: [0; 7],
-                traffic_out: [0; 7],
-                last_day,
-            }),
+            traffic_in: std::array::from_fn(|_| AtomicU64::new(0)),
+            traffic_out: std::array::from_fn(|_| AtomicU64::new(0)),
+            last_day: AtomicU32::new(last_day),
+            rotate_lock: Mutex::new(()),
         }
     }
 
     pub fn record(&self, delta_in: u64, delta_out: u64) {
         let today = days_since_epoch();
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        Self::rotate_locked(&mut s, today);
-        s.traffic_in[0] = s.traffic_in[0].saturating_add(delta_in);
-        s.traffic_out[0] = s.traffic_out[0].saturating_add(delta_out);
+        if self.last_day.load(Ordering::Acquire) < today {
+            self.rotate_slow();
+        }
+        if delta_in > 0 {
+            self.traffic_in[0].fetch_add(delta_in, Ordering::Relaxed);
+        }
+        if delta_out > 0 {
+            self.traffic_out[0].fetch_add(delta_out, Ordering::Relaxed);
+        }
     }
 
     /// Roll the buffer forward when `today` has moved past `last_day`
     /// (shift the tail down, zero the vacated slots, update `last_day`).
-    /// Mirrors Go `StandardDateCounter.rotate` (pkg/util/metric/
-    /// date_counter.go): a jump of >= 7 days zeroes the whole buffer; a
-    /// backward clock jump wraps and zeroes everything too (Go keeps the
-    /// buffer on `days <= 0` — divergence only under clock skew).
-    fn rotate_locked(s: &mut TrafficState, today: u32) {
-        if today != s.last_day {
-            let shift = (today.wrapping_sub(s.last_day) as usize).min(7);
-            for i in (shift..7).rev() {
-                s.traffic_in[i] = s.traffic_in[i - shift];
-                s.traffic_out[i] = s.traffic_out[i - shift];
-            }
-            for i in 0..shift {
-                s.traffic_in[i] = 0;
-                s.traffic_out[i] = 0;
-            }
-            s.last_day = today;
+    /// Mirrors Go `StandardDateCounter.rotate` (`pkg/util/metric/date_counter.go`):
+    /// a jump of >= 7 days zeroes the whole buffer, while `today <= prev`
+    /// (stale pre-midnight preempt or clock skew) is a non-destructive no-op.
+    ///
+    /// Slot 0 is drained atomically first (`swap(0, AcqRel)`) so any
+    /// concurrent `record()` landing on slot 0 for the new day is preserved.
+    #[cold]
+    fn rotate_slow(&self) {
+        let _guard = self.rotate_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.rotate_locked(days_since_epoch());
+    }
+
+    fn rotate_locked(&self, today: u32) {
+        let prev = self.last_day.load(Ordering::Acquire);
+        if today <= prev {
+            return;
         }
+        let shift = ((today - prev) as usize).min(7);
+        let prev_in0 = self.traffic_in[0].swap(0, Ordering::AcqRel);
+        let prev_out0 = self.traffic_out[0].swap(0, Ordering::AcqRel);
+        for i in (shift..7).rev() {
+            let src_in = if i == shift {
+                prev_in0
+            } else {
+                self.traffic_in[i - shift].load(Ordering::Relaxed)
+            };
+            let src_out = if i == shift {
+                prev_out0
+            } else {
+                self.traffic_out[i - shift].load(Ordering::Relaxed)
+            };
+            self.traffic_in[i].store(src_in, Ordering::Relaxed);
+            self.traffic_out[i].store(src_out, Ordering::Relaxed);
+        }
+        for i in 1..shift {
+            self.traffic_in[i].store(0, Ordering::Relaxed);
+            self.traffic_out[i].store(0, Ordering::Relaxed);
+        }
+        self.last_day.store(today, Ordering::Release);
     }
 
     /// Return (traffic_in[7], traffic_out[7]) where index 0 = today.
@@ -144,10 +219,14 @@ impl TrafficHistory {
     /// index 1 and zero index 0 — otherwise the previous day's bytes stay
     /// labeled "today" until the next record (review-round finding).
     pub fn snapshot(&self) -> ([u64; 7], [u64; 7]) {
+        let _guard = self.rotate_lock.lock().unwrap_or_else(|e| e.into_inner());
         let today = days_since_epoch();
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        Self::rotate_locked(&mut s, today);
-        (s.traffic_in, s.traffic_out)
+        if self.last_day.load(Ordering::Acquire) < today {
+            self.rotate_locked(today);
+        }
+        let tin = std::array::from_fn(|i| self.traffic_in[i].load(Ordering::Relaxed));
+        let tout = std::array::from_fn(|i| self.traffic_out[i].load(Ordering::Relaxed));
+        (tin, tout)
     }
 }
 
@@ -312,11 +391,8 @@ mod tests {
     fn test_traffic_history_snapshot_rotates_after_midnight() {
         let today = days_since_epoch();
         let h = TrafficHistory::at_day(today - 1);
-        {
-            let mut s = h.state.lock().unwrap_or_else(|e| e.into_inner());
-            s.traffic_in[0] = 100;
-            s.traffic_out[0] = 200;
-        }
+        h.traffic_in[0].store(100, Ordering::Relaxed);
+        h.traffic_out[0].store(200, Ordering::Relaxed);
         let (tin, tout) = h.snapshot();
         assert_eq!(
             tin[0], 0,
@@ -329,5 +405,43 @@ mod tests {
         let (tin2, _) = h.snapshot();
         assert_eq!(tin2[0], 0);
         assert_eq!(tin2[1], 100);
+    }
+
+    #[test]
+    fn test_traffic_history_rotate_ignores_stale_or_backward_day() {
+        let today = days_since_epoch();
+        let h = TrafficHistory::at_day(today);
+        h.traffic_in[0].store(55, Ordering::Relaxed);
+        h.traffic_in[1].store(66, Ordering::Relaxed);
+        h.traffic_out[0].store(77, Ordering::Relaxed);
+
+        {
+            let _g = h.rotate_lock.lock().unwrap();
+            h.rotate_locked(today - 1);
+        }
+
+        assert_eq!(h.last_day.load(Ordering::Acquire), today);
+        let (tin, tout) = h.snapshot();
+        assert_eq!(tin[0], 55);
+        assert_eq!(tin[1], 66);
+        assert_eq!(tout[0], 77);
+    }
+
+    #[test]
+    fn test_traffic_history_multi_day_and_week_rollover() {
+        let today = days_since_epoch();
+        let h = TrafficHistory::at_day(today - 3);
+        h.traffic_in[0].store(111, Ordering::Relaxed);
+        h.traffic_out[1].store(222, Ordering::Relaxed);
+        let (tin, tout) = h.snapshot();
+        assert_eq!(tin, [0, 0, 0, 111, 0, 0, 0]);
+        assert_eq!(tout, [0, 0, 0, 0, 222, 0, 0]);
+
+        let h7 = TrafficHistory::at_day(today - 7);
+        h7.traffic_in[0].store(999, Ordering::Relaxed);
+        h7.traffic_out[3].store(888, Ordering::Relaxed);
+        let (tin7, tout7) = h7.snapshot();
+        assert_eq!(tin7, [0; 7]);
+        assert_eq!(tout7, [0; 7]);
     }
 }

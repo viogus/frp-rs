@@ -595,18 +595,12 @@ pub(crate) async fn listen_and_proxy(
     loop {
         match listener.accept().await {
             Ok((user_conn, _addr)) => {
-                frp_core::transport::set_nodelay(&user_conn);
-                if tcp_keepalive > 0 {
-                    frp_core::transport::set_keepalive(&user_conn, tcp_keepalive as u64);
-                }
-                // Acquire the proxy's user-conn permit BEFORE the send (M5
-                // mirror of the group path). Without this, a flood of user
-                // conns to an at-cap proxy queues raw sockets (each holding
-                // an fd) in the 1024-slot internal channel ahead of the
-                // handler-side permit check — starving the control's other
-                // internal traffic. The permit crosses the message boundary
-                // and the handler consumes it instead of re-acquiring (no
-                // double-count). No semaphore = unlimited — send with None.
+                // Acquire the proxy's user-conn permit BEFORE socket options or
+                // queuing (M5 mirror of the group path). Without this, a flood
+                // of user conns to an at-cap proxy pays setsockopt syscalls and
+                // queues raw sockets (each holding an fd) in the 1024-slot
+                // internal channel ahead of the handler-side permit check. No
+                // semaphore = unlimited — send with None.
                 let user_conn_permit = match &user_conn_sem {
                     Some(sem) => match sem.clone().try_acquire_owned() {
                         Ok(permit) => Some(permit),
@@ -621,6 +615,10 @@ pub(crate) async fn listen_and_proxy(
                     },
                     None => None,
                 };
+                frp_core::transport::set_nodelay(&user_conn);
+                if tcp_keepalive > 0 {
+                    frp_core::transport::set_keepalive(&user_conn, tcp_keepalive as u64);
+                }
                 // send().await: backpressure is correct — the control channel
                 // (cap 1024) can fill under a burst of user connections; Go frp
                 // blocks here and lets the TCP backlog absorb the burst. This

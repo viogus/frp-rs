@@ -911,7 +911,7 @@ wrap(stream), .. }`. The stream is **moved** into the message: after that call
 the vhost task no longer holds a copy, so there is no "listener still owns it"
 state for a removal to strand. The other three are
 `frp-server/src/vhost/https.rs:157`/`:171` (HTTPS SNI passthrough — the direct
-frp-rs analogue of Go's fixed `Muxer`, see below), `frp-server/src/tcpmux.rs:665`/`:680`
+frp-rs analogue of Go's fixed `Muxer`, see below), `frp-server/src/tcpmux.rs:681`/`:696`
 and `frp-server/src/vhost_h2c.rs:400`/`:430` (the h2c stream is moved as an
 `IoStream::SshChannel`).
 The three ways the send can end all close the connection or transfer it:
@@ -931,7 +931,7 @@ The three ways the send can end all close the connection or transfer it:
 A route whose control is already gone never reaches the send at all:
 `frp-server/src/vhost.rs:767` writes Go's `NotFoundResponse` and returns,
 dropping the stream; the tcpmux path answers the same way at
-`frp-server/src/tcpmux.rs:714`.
+`frp-server/src/tcpmux.rs:730`.
 
 **Which Go code this mirrors.** Go's `#5592` changed `pkg/util/vhost/vhost.go`'s
 `Muxer`/`Listener`, which serves **HTTPS** (`pkg/util/vhost/https.go`,

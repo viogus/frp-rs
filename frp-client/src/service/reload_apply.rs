@@ -17,6 +17,7 @@
 //! cannot leave the process half-applied.
 
 use super::*;
+use std::collections::HashSet;
 
 impl Service {
     /// Request a config reload. Safe to call from signal handler.
@@ -92,15 +93,32 @@ impl Service {
         // `web_server.tls.enable has no effect: …` from the loader, and the
         // admin section has no field for it, so that record was the only signal
         // the reload gave about it.
-        let (mut new_cfg, presence) =
-            frp_core::config::load_client_config_with_presence(config_path, strict)
-                .map_err(|e| format!("failed to load config: {e}"))?;
-        presence.warn_inert_web_server_tls_enable(crate::web_server_tls_enable_reader());
-        if let Some(ref store) = self.store_source {
-            if let Err(e) = store.reload() {
-                tracing::warn!(error = %e, "store reload failed, using in-memory state");
+        let config_path_owned = config_path.to_string();
+        let store_source = self.store_source.clone();
+        let (load_res, store_err) = tokio::task::spawn_blocking(move || {
+            let loaded =
+                frp_core::config::load_client_config_with_presence(&config_path_owned, strict)
+                    .map_err(|e| format!("failed to load config: {e}"));
+            match loaded {
+                Ok((mut new_cfg, presence)) => {
+                    let store_err = if let Some(ref store) = store_source {
+                        let err = store.reload().err().map(|e| e.to_string());
+                        new_cfg = merge_client_config(&new_cfg, Some(store));
+                        err
+                    } else {
+                        None
+                    };
+                    (Ok((new_cfg, presence)), store_err)
+                }
+                Err(e) => (Err(e), None),
             }
-            new_cfg = merge_client_config(&new_cfg, Some(store));
+        })
+        .await
+        .map_err(|e| format!("failed to load config task: {e}"))?;
+        let (mut new_cfg, presence) = load_res?;
+        presence.warn_inert_web_server_tls_enable(crate::web_server_tls_enable_reader());
+        if let Some(e) = store_err {
+            tracing::warn!(error = %e, "store reload failed, using in-memory state");
         }
         // `Self::cfg` has not been written yet at this point, so its `auth`
         // section is the one this process started with — `reload::auth_reload_
@@ -112,7 +130,7 @@ impl Service {
         // `reload::auth_reload_refusal`. Scope note: the store merge **cannot**
         // contribute an `[auth]` section at all — `store::merge_client_config`
         // clones the config and overlays only proxies and visitors
-        // (`frp-client/src/store.rs:231-254`) — so the config file is the only
+        // (`frp-client/src/store.rs:235-258`) — so the config file is the only
         // source this comparison ever sees. The `store.reload()` a few lines
         // above *has* already run when the check refuses, so re-reading the
         // store file is one side effect a refused reload can still have;
@@ -172,8 +190,13 @@ impl Service {
         {
             let old_cfg = self.cfg.read().await.clone();
             let old_proxies = Arc::clone(&*self.proxies.read().await);
+            let old_by_name: HashMap<&str, &frp_core::config::ProxyConfig> = old_proxies
+                .iter()
+                .map(|old| (old.name.as_str(), old))
+                .collect();
+            let mut changed_set: HashSet<String> = delta.changed.iter().cloned().collect();
             for p in &delta.new_config.proxies {
-                let old = old_proxies.iter().find(|old| old.name == p.name);
+                let old = old_by_name.get(p.name.as_str()).copied();
                 let vnet_field_changed =
                     old.is_some_and(|old| vnet_proxy_snapshot(old) != vnet_proxy_snapshot(p));
                 let global_changed = old_cfg.virtual_net.address
@@ -181,7 +204,7 @@ impl Service {
                     && p.plugin
                         .as_ref()
                         .is_some_and(|pl| pl.plugin_type == "virtual_net");
-                if (vnet_field_changed || global_changed) && !delta.changed.contains(&p.name) {
+                if (vnet_field_changed || global_changed) && changed_set.insert(p.name.clone()) {
                     delta.changed.push(p.name.clone());
                 }
             }
@@ -195,10 +218,21 @@ impl Service {
             && delta.visitor_changed.is_empty()
         {
             let merged = delta.new_config;
+            let new_proxies = Arc::new(merged.proxies.clone());
             *self.cfg.write().await = merged;
-            *self.proxies.write().await = Arc::new(self.cfg.read().await.proxies.clone());
+            *self.proxies.write().await = new_proxies;
             return Ok(with_restart_report(delta.summary, worker_threads_report));
         }
+
+        // Build O(1) lookup maps over the new config outside locks so none of
+        // the loops below linearly rescan `delta.new_config.proxies`.
+        let new_proxies_by_name: HashMap<&str, &frp_core::config::ProxyConfig> = delta
+            .new_config
+            .proxies
+            .iter()
+            .map(|p| (p.name.as_str(), p))
+            .collect();
+        let changed_set: HashSet<&str> = delta.changed.iter().map(String::as_str).collect();
 
         // Visitor listeners are session-scoped; a visitor change requires a
         // clean session restart so the new visitor set is fully rebuilt
@@ -222,30 +256,32 @@ impl Service {
         // The vnet comes from the pre-reload config (removed proxies are still
         // present there; self.cfg is refreshed at the end of the reload).
         #[cfg(feature = "vnet")]
-        for name in delta.removed.iter().chain(delta.changed.iter()) {
-            let vnet = self
+        {
+            let old_vnet_by_name: HashMap<String, String> = self
                 .cfg
                 .read()
                 .await
                 .proxies
                 .iter()
-                .find(|p| &p.name == name)
-                .map(|p| p.virtual_net.clone())
-                .unwrap_or_default();
-            remove_vnet_tun(
-                &self.vnet_tuns,
-                &self.vnet_tun_tx,
-                &self.vnet_tun_cancels,
-                &self.vnet_tun_names,
-                &self.vnet_tun_subnets,
-                &self.vnet_controller.route_table(),
-                &self.vnet_peer_routes,
-                writer,
-                v2,
-                name,
-                &vnet,
-            )
-            .await;
+                .map(|p| (p.name.clone(), p.virtual_net.clone()))
+                .collect();
+            for name in delta.removed.iter().chain(delta.changed.iter()) {
+                let vnet = old_vnet_by_name.get(name).cloned().unwrap_or_default();
+                remove_vnet_tun(
+                    &self.vnet_tuns,
+                    &self.vnet_tun_tx,
+                    &self.vnet_tun_cancels,
+                    &self.vnet_tun_names,
+                    &self.vnet_tun_subnets,
+                    &self.vnet_controller.route_table(),
+                    &self.vnet_peer_routes,
+                    writer,
+                    v2,
+                    name,
+                    &vnet,
+                )
+                .await;
+            }
         }
 
         // Start new plugins for added and changed proxies that have plugin config.
@@ -256,7 +292,7 @@ impl Service {
         let mut new_plugin_handles: HashMap<String, PluginHandle> = HashMap::new();
         let mut plugin_addrs: HashMap<String, String> = HashMap::new();
         for name in delta.added.iter().chain(delta.changed.iter()) {
-            if let Some(p) = delta.new_config.proxies.iter().find(|p| &p.name == name) {
+            if let Some(&p) = new_proxies_by_name.get(name.as_str()) {
                 if let Some(ref plugin_cfg) = p.plugin {
                     // virtual_net is not a local-listener plugin (startup
                     // skip at plugin/mod.rs start_plugin): start_plugin
@@ -275,7 +311,7 @@ impl Service {
                         let addr = handle.local_addr.to_string();
                         plugin_addrs.insert(name.clone(), addr);
                         new_plugin_handles.insert(name.clone(), handle);
-                    } else if delta.changed.contains(name) {
+                    } else if changed_set.contains(name.as_str()) {
                         // A CHANGED proxy whose plugin failed to restart must
                         // not silently fall back to local_ip:local_port — the
                         // commit phase would then kill the OLD plugin and leave
@@ -303,7 +339,7 @@ impl Service {
         // arrives immediately can find the fresh delivery channel.
         #[cfg(feature = "vnet")]
         for name in delta.added.iter().chain(delta.changed.iter()) {
-            if let Some(p) = delta.new_config.proxies.iter().find(|p| &p.name == name) {
+            if let Some(&p) = new_proxies_by_name.get(name.as_str()) {
                 if vnet_tun_params(p, &delta.new_config.virtual_net.address).is_none() {
                     continue;
                 }
@@ -349,7 +385,7 @@ impl Service {
 
         // CloseProxy + NewProxy for changed proxies
         for name in &delta.changed {
-            if let Some(p) = delta.new_config.proxies.iter().find(|p| &p.name == name) {
+            if let Some(&p) = new_proxies_by_name.get(name.as_str()) {
                 let wn = self.close_wire_name_for_reload(name, &user).await;
                 let local_addr = plugin_addrs
                     .get(name)
@@ -369,7 +405,7 @@ impl Service {
 
         // NewProxy for added proxies
         for name in &delta.added {
-            if let Some(p) = delta.new_config.proxies.iter().find(|p| &p.name == name) {
+            if let Some(&p) = new_proxies_by_name.get(name.as_str()) {
                 let local_addr = plugin_addrs
                     .get(name)
                     .cloned()
@@ -486,55 +522,39 @@ impl Service {
         // been sent, so the server has a proxy to associate the route with.
         #[cfg(feature = "vnet")]
         for name in delta.added.iter().chain(delta.changed.iter()) {
-            if let Some(p) = delta.new_config.proxies.iter().find(|p| &p.name == name) {
+            if let Some(&p) = new_proxies_by_name.get(name.as_str()) {
                 send_vnet_route_advertise(writer, v2, p).await;
             }
         }
 
-        // Step 4: Update proxy_info_map so admin API and work conn lookups
-        // reflect the new proxy set with correct plugin bound addresses.
-        {
-            let mut map = self.proxy_info_map.write().await;
-            for name in &delta.removed {
-                // Registered wire key (see wire_keys above): with a `user`
-                // change the delta name IS the old registered key, and
-                // rebuilding it with the new user would leave the stale entry
-                // in place.
-                if let Some(wn) = wire_keys.get(name) {
-                    map.remove(wn);
+        // Step 4: Prebuild new runtime entries outside `proxy_info_map.write()`,
+        // then apply removals and inserts atomically under the write lock.
+        let mut prepared_infos: Vec<(String, ProxyRuntimeInfo)> = Vec::new();
+        for name in delta.changed.iter().chain(delta.added.iter()) {
+            if let Some(&p) = new_proxies_by_name.get(name.as_str()) {
+                let bw_limit =
+                    frp_core::config::parse_bandwidth_limit(&p.bandwidth_limit).unwrap_or(0);
+                let local_addr = plugin_addrs
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| format!("{}:{}", p.local_ip, p.local_port));
+                let plugin_type = p
+                    .plugin
+                    .as_ref()
+                    .map(|pl| pl.plugin_type.clone())
+                    .unwrap_or_default();
+                let snapshot = crate::reload::config_snapshot(p);
+                let mut err = String::new();
+                if p.plugin.is_some()
+                    && plugin_type != "virtual_net"
+                    && !plugin_addrs.contains_key(name)
+                {
+                    err = format!("plugin '{}' failed to start", plugin_type);
                 }
-            }
-            for name in delta.changed.iter().chain(delta.added.iter()) {
-                if let Some(p) = delta.new_config.proxies.iter().find(|p| &p.name == name) {
-                    let bw_limit =
-                        frp_core::config::parse_bandwidth_limit(&p.bandwidth_limit).unwrap_or(0);
-                    let local_addr = plugin_addrs
-                        .get(name)
-                        .cloned()
-                        .unwrap_or_else(|| format!("{}:{}", p.local_ip, p.local_port));
-                    let plugin_type = p
-                        .plugin
-                        .as_ref()
-                        .map(|pl| pl.plugin_type.clone())
-                        .unwrap_or_default();
-                    let snapshot = crate::reload::config_snapshot(p);
-                    let mut err = String::new();
-                    // If this proxy has a plugin but plugin_addrs doesn't have it,
-                    // the plugin failed to start — record the error. virtual_net
-                    // is not a local-listener plugin (start_plugin skips it, see
-                    // the plugin-restart loop above), so its name never lands in
-                    // plugin_addrs — stamping the err here would report a false
-                    // "failed to start" after every vnet-touching reload
-                    // (transient until NewProxyResp clears it).
-                    if p.plugin.is_some()
-                        && plugin_type != "virtual_net"
-                        && !plugin_addrs.contains_key(name)
-                    {
-                        err = format!("plugin '{}' failed to start", plugin_type);
-                    }
-                    map.insert(
-                        wire_proxy_name(&user, name),
-                        ProxyRuntimeInfo {
+                prepared_infos.push((
+                    wire_proxy_name(&user, name),
+                    ProxyRuntimeInfo {
+                        config: Arc::new(ProxyRuntimeConfig {
                             local_addr,
                             proxy_type: p.proxy_type.clone(),
                             use_encryption: p.use_encryption,
@@ -548,23 +568,24 @@ impl Service {
                             ),
                             proxy_protocol_version: p.proxy_protocol_version.clone(),
                             plugin: plugin_type,
-                            remote_addr: String::new(),
-                            err,
                             config_snapshot: snapshot,
-                            // NewProxy for this proxy is already in flight at
-                            // the commit point, so the proxy is waiting for
-                            // the server's response — WaitStart, not New.
-                            // The run_message_loop NewProxyResp arm then
-                            // transitions WaitStart → Running (or StartErr
-                            // on failure). `New` here would strand the proxy
-                            // forever: the message-loop arm only handles
-                            // WaitStart | StartErr, and the work-conn phase
-                            // gate (Go proxy_wrapper.go InWorkConn parity)
-                            // closes work conns unless phase == Running.
-                            phase: ProxyPhase::WaitStart,
-                        },
-                    );
+                        }),
+                        remote_addr: String::new(),
+                        err,
+                        phase: ProxyPhase::WaitStart,
+                    },
+                ));
+            }
+        }
+        {
+            let mut map = self.proxy_info_map.write().await;
+            for name in &delta.removed {
+                if let Some(wn) = wire_keys.get(name) {
+                    map.remove(wn);
                 }
+            }
+            for (wn, info) in prepared_infos {
+                map.insert(wn, info);
             }
         }
 

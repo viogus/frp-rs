@@ -50,7 +50,7 @@
 //! `seed_web_server_tls_enable_seen(…) == WS_TLS_ENABLE_NO_BASELINE` cases
 //! (`None`, then a path that does not exist). Under a `.unwrap_or(ABSENT)` mutant
 //! **this** target stays green while the in-process one reds on the `None` case
-//! (`frp-client/src/admin.rs:2160`), so the missing-path case is never reached;
+//! (`frp-client/src/admin.rs:2224`), so the missing-path case is never reached;
 //! either way the mapping is caught in-process, not here — this target only ever
 //! exercises readable files. It also does not pin the *cadence* of any
 //! particular poller beyond "three GETs add nothing".
@@ -518,22 +518,22 @@ fn rival_bind_fails(port: u16) -> bool {
 /// forwards `frp-client/default`, which includes `tls`) and answers "a web server
 /// with a TLS acceptor exists", and a record that says otherwise means a call
 /// site answered wrongly. The call sites this file reaches are
-/// `frpc/src/main.rs:914-927` (the `-c` startup load in `run_normal`:
+/// `frpc/src/main.rs:916-929` (the `-c` startup load in `run_normal`:
 /// `init_logging` through the `warn_inert_web_server_tls_enable` call it opens
 /// the sink for; the range is anchored on the unique `init_logging` line because
 /// the call line itself repeats at the `verify` site) and
-/// `frp-client/src/admin.rs:771` (the admin config-GET
+/// `frp-client/src/admin.rs:768` (the admin config-GET
 /// handler runs `config_from_file`); it never drives the reload, so
-/// `frp-client/src/service/reload_apply.rs:98` is not visible here — that site is pinned by
+/// `frp-client/src/service/reload_apply.rs:119` is not visible here — that site is pinned by
 /// `frp-client/tests/reload_warning_delivery.rs`. `KEY` is the shared prefix of
 /// all three texts and cannot tell them apart; these markers are the whole
 /// assertion. Every test in this file reaches it through [`assert_records`];
 /// measured before the three-way reader landed, hardcoding a reached site's
 /// answer to the no-dashboard one reds **2 of the 4** (`test result: FAILED. 2
 /// passed; 2 failed`) — the startup rows witness the `-c` load above
-/// (`frpc/src/main.rs:914-927`), the hand-edit rows witness the GET handler
-/// (`frp-client/src/admin.rs:771`); the reload site is
-/// `frp-client/src/service/reload_apply.rs:98`.
+/// (`frpc/src/main.rs:916-929`), the hand-edit rows witness the GET handler
+/// (`frp-client/src/admin.rs:768`); the reload site is
+/// `frp-client/src/service/reload_apply.rs:119`.
 fn assert_clause_is_the_dashboard_one(tag: &str, out: &str) {
     assert!(
         out.contains(DASHBOARD_CLAUSE),

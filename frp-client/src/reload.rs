@@ -465,26 +465,38 @@ pub(crate) async fn do_reload(
 
     let removed: Vec<String> = old_names.difference(&new_names).cloned().collect();
     let added: Vec<String> = new_names.difference(&old_names).cloned().collect();
-
-    // Detect changed proxies: same name, different config
     let common: HashSet<&String> = old_names.intersection(&new_names).collect();
-    let mut changed: Vec<String> = Vec::new();
-    {
+
+    let new_by_name: HashMap<&str, &ProxyConfig> = new_cfg
+        .proxies
+        .iter()
+        .map(|p| (p.name.as_str(), p))
+        .collect();
+    // Detect changed proxies: snapshot old strings briefly under read().await,
+    // then hash new configs completely outside the lock.
+    let old_snapshots: Vec<(String, Option<String>)> = {
         let map = proxy_info_map.read().await;
-        for name in &common {
-            let map_key = if user.is_empty() {
-                (*name).clone()
-            } else {
-                format!("{}.{}", user, name)
-            };
-            if let (Some(old_info), Some(new_p)) = (
-                map.get(&map_key),
-                new_cfg.proxies.iter().find(|p| &p.name == *name),
-            ) {
-                let new_snapshot = config_snapshot(new_p);
-                if old_info.config_snapshot != new_snapshot {
-                    changed.push((*name).clone());
-                }
+        common
+            .iter()
+            .map(|name| {
+                let map_key = if user.is_empty() {
+                    (*name).clone()
+                } else {
+                    format!("{}.{}", user, name)
+                };
+                (
+                    (*name).clone(),
+                    map.get(&map_key).map(|info| info.config_snapshot.clone()),
+                )
+            })
+            .collect()
+    };
+    let mut changed: Vec<String> = Vec::new();
+    for (name, old_snapshot) in old_snapshots {
+        if let (Some(old_snap), Some(new_p)) = (old_snapshot, new_by_name.get(name.as_str())) {
+            let new_snapshot = config_snapshot(new_p);
+            if old_snap != new_snapshot {
+                changed.push(name);
             }
         }
     }
@@ -520,14 +532,16 @@ pub(crate) async fn do_reload(
         });
     }
 
-    // Detect changed visitors (same name, different config).
+    // Detect changed visitors (same name, different config) in O(M).
+    let old_visitors_by_name: HashMap<&str, &VisitorConfig> =
+        old_visitors.iter().map(|v| (v.name.as_str(), v)).collect();
     let visitor_changed: Vec<String> = new_cfg
         .visitors
         .iter()
         .filter(|v| {
-            old_visitors
-                .iter()
-                .any(|old| old.name == v.name && *old != **v)
+            old_visitors_by_name
+                .get(v.name.as_str())
+                .is_some_and(|old| *old != *v)
         })
         .map(|v| v.name.clone())
         .collect();
@@ -561,23 +575,25 @@ pub(crate) async fn do_reload(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proxy_runtime::{ProxyPhase, ProxyRuntimeInfo};
+    use crate::proxy_runtime::{ProxyPhase, ProxyRuntimeConfig, ProxyRuntimeInfo};
 
     fn wire_proxy_info(local_addr: &str) -> ProxyRuntimeInfo {
         ProxyRuntimeInfo {
-            local_addr: local_addr.into(),
-            proxy_type: "tcp".into(),
-            use_encryption: false,
-            use_compression: false,
-            sk: String::new(),
-            bandwidth_limit: 0,
-            bandwidth_limit_mode: String::new(),
-            bandwidth_limiter: None,
-            proxy_protocol_version: String::new(),
-            plugin: String::new(),
+            config: Arc::new(ProxyRuntimeConfig {
+                local_addr: local_addr.into(),
+                proxy_type: "tcp".into(),
+                use_encryption: false,
+                use_compression: false,
+                sk: String::new(),
+                bandwidth_limit: 0,
+                bandwidth_limit_mode: String::new(),
+                bandwidth_limiter: None,
+                proxy_protocol_version: String::new(),
+                plugin: String::new(),
+                config_snapshot: String::new(),
+            }),
             remote_addr: String::new(),
             err: String::new(),
-            config_snapshot: String::new(),
             phase: ProxyPhase::Running,
         }
     }

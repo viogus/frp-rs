@@ -2,6 +2,7 @@
 //! TLS-wrapped transport — plain TCP, PreRead, KCP) plus the peer address
 //! recorded at accept/dial time. All TLS config builders live here too.
 
+use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -664,8 +665,8 @@ pub fn build_tls_connector(
 /// files are only re-read when their stat changes and a cache hit costs one
 /// `metadata()` syscall, not a full file read + hash per dial.
 /// `tokio_rustls::TlsConnector` is an `Arc<ClientConfig>` — sharing is free.
-#[derive(Clone)]
-struct ConnectorKey {
+#[derive(Clone, Eq)]
+pub(crate) struct ConnectorKey {
     // (path, content hash) — hash None means "configured but file missing",
     // which must stay distinct from "not configured" (None) for cache
     // correctness.
@@ -680,6 +681,14 @@ struct ConnectorKey {
     /// in this flag select different verifiers, so they must not share a
     /// cached connector.
     use_system_ca: bool,
+}
+
+#[cfg(feature = "quic")]
+impl ConnectorKey {
+    #[inline]
+    pub(crate) fn has_ca(&self) -> bool {
+        self.ca.is_some()
+    }
 }
 
 impl PartialEq for ConnectorKey {
@@ -740,10 +749,76 @@ static FILE_HASH_MEMO: std::sync::LazyLock<
 /// the hash memo ([`FileMemoEntry`]) and [`ConnectorInputs`], so an in-place
 /// rotation (mtime change) also invalidates the connector key cache
 /// (round-7 audit MEDIUM).
-fn file_stat(path: &str) -> Option<(std::time::SystemTime, u64)> {
+struct FileStatEntry {
+    path: String,
+    checked_at: std::time::Instant,
+    stat: Option<(std::time::SystemTime, u64)>,
+}
+
+const MAX_FILE_STAT_CACHE: usize = 64;
+const FILE_STAT_TTL: std::time::Duration = if cfg!(test) {
+    std::time::Duration::ZERO
+} else {
+    std::time::Duration::from_secs(1)
+};
+
+static FILE_STAT_CACHE: std::sync::Mutex<VecDeque<FileStatEntry>> =
+    std::sync::Mutex::new(VecDeque::new());
+
+fn raw_file_stat(path: &str) -> Option<(std::time::SystemTime, u64)> {
     std::fs::metadata(path)
         .ok()
         .map(|m| (m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len()))
+}
+
+fn stat_is_settled(stat: Option<(std::time::SystemTime, u64)>) -> bool {
+    stat.is_some_and(|(mtime, _)| mtime.elapsed().is_ok_and(|age| age >= STAT_SETTLE_WINDOW))
+}
+
+fn file_stat_with_cache(
+    cache: &std::sync::Mutex<VecDeque<FileStatEntry>>,
+    path: &str,
+    now: std::time::Instant,
+    ttl: std::time::Duration,
+    stat_fn: impl FnOnce(&str) -> Option<(std::time::SystemTime, u64)>,
+) -> Option<(std::time::SystemTime, u64)> {
+    if ttl.is_zero() {
+        return stat_fn(path);
+    }
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.iter().rev().find(|e| e.path == path) {
+            if now.saturating_duration_since(entry.checked_at) < ttl {
+                return entry.stat;
+            }
+        }
+    }
+    let stat = stat_fn(path);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = guard.iter().position(|e| e.path == path) {
+        guard.remove(pos);
+    }
+    if stat_is_settled(stat) {
+        if guard.len() >= MAX_FILE_STAT_CACHE {
+            guard.pop_front();
+        }
+        guard.push_back(FileStatEntry {
+            path: path.to_string(),
+            checked_at: now,
+            stat,
+        });
+    }
+    stat
+}
+
+fn file_stat(path: &str) -> Option<(std::time::SystemTime, u64)> {
+    file_stat_with_cache(
+        &FILE_STAT_CACHE,
+        path,
+        std::time::Instant::now(),
+        FILE_STAT_TTL,
+        raw_file_stat,
+    )
 }
 
 fn file_hash(path: &str) -> Option<[u8; 32]> {
@@ -793,7 +868,7 @@ fn file_hash(path: &str) -> Option<[u8; 32]> {
     hash
 }
 
-fn non_empty(p: Option<&str>) -> Option<&str> {
+pub(crate) fn non_empty(p: Option<&str>) -> Option<&str> {
     match p {
         Some(s) if !s.is_empty() => Some(s),
         _ => None,
@@ -857,13 +932,16 @@ struct ConnectorInputs {
 ///
 /// RwLock: the hit path (every steady-state dial) only needs a read lock;
 /// the exclusive lock is taken only on the rare recompute.
-static CONNECTOR_KEY_CACHE: std::sync::RwLock<Option<(ConnectorInputs, ConnectorKey)>> =
-    std::sync::RwLock::new(None);
+const MAX_CONNECTOR_KEY_CACHE: usize = 16;
+const MAX_CONNECTOR_CACHE: usize = 16;
+
+static CONNECTOR_KEY_CACHE: std::sync::RwLock<VecDeque<(ConnectorInputs, ConnectorKey)>> =
+    std::sync::RwLock::new(VecDeque::new());
 
 // RwLock: the cache-hit path (every outbound TLS dial) only needs a read
 // lock; the exclusive lock is taken only on the rare rebuild (audit D3-4).
-static CONNECTOR_CACHE: std::sync::RwLock<Option<(ConnectorKey, TlsConnector)>> =
-    std::sync::RwLock::new(None);
+static CONNECTOR_CACHE: std::sync::RwLock<VecDeque<(ConnectorKey, TlsConnector)>> =
+    std::sync::RwLock::new(VecDeque::new());
 
 // Test-only serialization: CONNECTOR_CACHE is a single slot, so a connector
 // build from ANY test evicts the previous entry. `cache_behavior` asserts
@@ -981,6 +1059,60 @@ fn file_read_count() -> usize {
 /// connector is cached per (path, content hash) — see [`ConnectorKey`].
 /// When verification is skipped, a rate-limited MITM warning is logged (see
 /// the fn body).
+/// Compute and cache the content-addressed [`ConnectorKey`] for a TLS/QUIC
+/// client config so steady-state dials reuse both the stat window and hash
+/// without re-reading PEM files.
+pub(crate) fn cached_connector_key(
+    ca_file: Option<&str>,
+    cert_file: Option<&str>,
+    key_file: Option<&str>,
+    skip_verify: bool,
+    use_system_ca: bool,
+) -> ConnectorKey {
+    let inputs = ConnectorInputs {
+        ca: non_empty(ca_file).map(|p| (p.to_string(), file_stat(p))),
+        cert: non_empty(cert_file).map(|p| (p.to_string(), file_stat(p))),
+        key: non_empty(key_file).map(|p| (p.to_string(), file_stat(p))),
+        skip_verify,
+        use_system_ca,
+    };
+    if let Some(cached_key) = CONNECTOR_KEY_CACHE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .rev()
+        .find(|(cached_inputs, _)| cached_inputs == &inputs)
+        .map(|(_, cached_key)| cached_key.clone())
+    {
+        return cached_key;
+    }
+    // Recompute once per input change; the stat->hash memo inside
+    // `connector_key` keeps even this path free of redundant reads.
+    let key = connector_key(ca_file, cert_file, key_file, skip_verify, use_system_ca);
+    let inputs_settled = [&inputs.ca, &inputs.cert, &inputs.key]
+        .into_iter()
+        .flatten()
+        .all(|(_, stat)| stat_is_settled(*stat));
+    if inputs_settled {
+        let mut cache = CONNECTOR_KEY_CACHE
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = cache
+            .iter()
+            .rev()
+            .find(|(cached_inputs, _)| cached_inputs == &inputs)
+            .map(|(_, cached_key)| cached_key.clone())
+        {
+            return existing;
+        }
+        if cache.len() >= MAX_CONNECTOR_KEY_CACHE {
+            cache.pop_front();
+        }
+        cache.push_back((inputs, key.clone()));
+    }
+    key
+}
+
 pub fn build_tls_connector_skip_verify(
     ca_file: Option<&str>,
     cert_file: Option<&str>,
@@ -1000,46 +1132,16 @@ pub fn build_tls_connector_skip_verify(
     if (!use_system_ca && non_empty(ca_file).is_none()) || skip_verify {
         warn_skip_verify_rate_limited();
     }
-    // Key-cache hit: same connector inputs as the last dial → reuse its
-    // key without re-stat'ing or re-hashing the PEM files. The per-dial
-    // path must be free of blocking filesystem calls — the key (and with
-    // it the connector) is computed once per distinct input set.
-    let inputs = ConnectorInputs {
-        ca: non_empty(ca_file).map(|p| (p.to_string(), file_stat(p))),
-        cert: non_empty(cert_file).map(|p| (p.to_string(), file_stat(p))),
-        key: non_empty(key_file).map(|p| (p.to_string(), file_stat(p))),
-        skip_verify,
-        use_system_ca,
-    };
-    // Clone the cached entry out of the read guard BEFORE the match below:
-    // the guard is a scrutinee temporary of the match, so it stays alive
-    // through every arm — taking `.write()` on the same lock inside the
-    // `_` arm would self-deadlock (std RwLock is not reentrant).
-    let cached: Option<(ConnectorInputs, ConnectorKey)> = CONNECTOR_KEY_CACHE
+    let key = cached_connector_key(ca_file, cert_file, key_file, skip_verify, use_system_ca);
+    if let Some(cached) = CONNECTOR_CACHE
         .read()
         .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .cloned();
-    let key = match cached {
-        Some((cached_inputs, cached_key)) if cached_inputs == inputs => cached_key,
-        _ => {
-            // Recompute once per input change; the stat→hash memo inside
-            // `connector_key` keeps even this path free of redundant reads.
-            let key = connector_key(ca_file, cert_file, key_file, skip_verify, use_system_ca);
-            *CONNECTOR_KEY_CACHE
-                .write()
-                .unwrap_or_else(|e| e.into_inner()) = Some((inputs, key.clone()));
-            key
-        }
-    };
-    if let Some((cached_key, cached)) = CONNECTOR_CACHE
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
+        .iter()
+        .rev()
+        .find(|(cached_key, _)| cached_key == &key)
+        .map(|(_, cached)| cached.clone())
     {
-        if *cached_key == key {
-            return Ok(cached.clone());
-        }
+        return Ok(cached);
     }
 
     let connector = build_tls_connector_skip_verify_inner(
@@ -1051,7 +1153,13 @@ pub fn build_tls_connector_skip_verify(
     )?;
     #[cfg(test)]
     CONNECTOR_BUILD_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    *CONNECTOR_CACHE.write().unwrap_or_else(|e| e.into_inner()) = Some((key, connector.clone()));
+    let mut cache = CONNECTOR_CACHE.write().unwrap_or_else(|e| e.into_inner());
+    if !cache.iter().any(|(cached_key, _)| cached_key == &key) {
+        if cache.len() >= MAX_CONNECTOR_CACHE {
+            cache.pop_front();
+        }
+        cache.push_back((key, connector.clone()));
+    }
     Ok(connector)
 }
 
@@ -1681,5 +1789,59 @@ mod connector_cache_tests {
             before_sv_builds + 1,
             "skip_verify=true must not reuse a verify=false cached connector"
         );
+    }
+
+    #[test]
+    fn file_stat_ttl_memoizes_within_window() {
+        let cache = std::sync::Mutex::new(VecDeque::new());
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let ttl = std::time::Duration::from_secs(1);
+        let t0 = std::time::Instant::now();
+        let stamp1 = Some((
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(10),
+            42,
+        ));
+        let stamp2 = Some((
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(20),
+            43,
+        ));
+
+        let s1 = file_stat_with_cache(&cache, "ca.pem", t0, ttl, |_| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            stamp1
+        });
+        let s2 = file_stat_with_cache(
+            &cache,
+            "ca.pem",
+            t0 + std::time::Duration::from_millis(500),
+            ttl,
+            |_| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                stamp2
+            },
+        );
+        assert_eq!(s1, stamp1);
+        assert_eq!(s2, stamp1, "lookup within TTL must hit cache");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        let s3 = file_stat_with_cache(
+            &cache,
+            "ca.pem",
+            t0 + std::time::Duration::from_millis(1100),
+            ttl,
+            |_| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                stamp2
+            },
+        );
+        assert_eq!(s3, stamp2, "lookup past TTL must refresh");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+
+        // Verify 64-entry cap evicts oldest entry.
+        for i in 0..MAX_FILE_STAT_CACHE {
+            let p = format!("p-{i}.pem");
+            file_stat_with_cache(&cache, &p, t0, ttl, |_| stamp1);
+        }
+        assert_eq!(cache.lock().unwrap().len(), MAX_FILE_STAT_CACHE);
     }
 }

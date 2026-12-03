@@ -1,16 +1,16 @@
 //! Audit round-10 coverage gap C: the frpc reload path with a MALFORMED
 //! config must hit the Err arm and keep the old config serving.
 //!
-//! The rejected arm lives at frp-client/src/service/reload_apply.rs:96-97
-//! (`reload_from_sources`): `load_client_config(...).map_err(|e|
-//! format!("failed to load config: {e}"))?` — the load failure propagates
+//! The rejected arm lives at frp-client/src/service/reload_apply.rs:100-118
+//! (`reload_from_sources`): `load_client_config_with_presence(...).map_err(|e|
+//! format!("failed to load config: {e}"))` — the load failure propagates
 //! BEFORE any mutation, so `self.cfg`/`self.proxies` are untouched,
 //! `reload::do_reload` never runs, and the previously running proxies keep
-//! serving. (frp-client/src/reload.rs:485-497 is a DIFFERENT arm: the no-changes shortcut
+//! serving. (frp-client/src/reload.rs:517-524 is a DIFFERENT arm: the no-changes shortcut
 //! for a config that *loaded fine*.)
 //!
 //! Observability note: `Service::request_reload()` (the SIGUSR1 path) drops
-//! the reply oneshot (`frp-client/src/service/reload_apply.rs:29-32`), so the Err *string* is only
+//! the reply oneshot (`frp-client/src/service/reload_apply.rs:30-33`), so the Err *string* is only
 //! observable on the admin-API path, where the requester waits on the reply
 //! (`admin.rs reload_and_wait` → HTTP 400 with the Err text). Both sides of
 //! the gap are covered here:

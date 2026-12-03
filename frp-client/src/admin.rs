@@ -9,7 +9,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, RwLock};
 
@@ -128,6 +128,7 @@ pub struct AdminState {
     /// re-add the key. `handle_put_config` resets the cell to `0` after a
     /// successful reload for the same reason. See `config_from_file`.
     pub web_server_tls_enable_seen: Arc<AtomicU8>,
+    pub web_server_tls_enable_epoch: Arc<AtomicU64>,
 }
 
 #[derive(Deserialize)]
@@ -368,7 +369,7 @@ async fn handle_status(State(state): State<AdminState>) -> Json<serde_json::Valu
             "online"
         };
         let source = match &state.store {
-            Some(store) if store.get_proxy(name).is_some() => Some("store".to_string()),
+            Some(store) if store.has_proxy(name) => Some("store".to_string()),
             _ => None,
         };
         let entry = ProxyStatusEntry {
@@ -638,7 +639,7 @@ async fn handle_get_config(
         .config_path
         .as_ref()
         .ok_or_else(|| (StatusCode::NOT_FOUND, "no config file path stored".into()))?;
-    let raw = std::fs::read_to_string(path).map_err(|e| {
+    let raw = tokio::fs::read_to_string(path).await.map_err(|e| {
         tracing::error!(path = %path, error = %e, "Failed to read config file: {}", e);
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -676,7 +677,7 @@ async fn handle_get_proxy_config(
             return Ok(Json(proxy_to_json(&proxy)?));
         }
     }
-    let cfg = config_from_file(&state)?;
+    let cfg = config_from_file_async(&state).await?;
     if let Some(p) = cfg.proxies.iter().find(|p| p.name == name) {
         return Ok(Json(proxy_to_json(p)?));
     }
@@ -696,7 +697,7 @@ async fn handle_get_visitor_config(
             return Ok(Json(visitor_to_json(&visitor)?));
         }
     }
-    let cfg = config_from_file(&state)?;
+    let cfg = config_from_file_async(&state).await?;
     if let Some(v) = cfg.visitors.iter().find(|v| v.name == name) {
         return Ok(Json(visitor_to_json(v)?));
     }
@@ -744,6 +745,56 @@ async fn handle_get_visitor_config(
 /// change and emits once more. The two records are about two different loads;
 /// suppressing one would require sharing the cell with `reload_from_sources`,
 /// whose emit is per-load by design.
+fn apply_tls_enable_baseline_if_epoch(
+    state: &AdminState,
+    presence: &frp_core::config::ConfigPresence,
+    expected_epoch: Option<u64>,
+) {
+    if let Some(expected) = expected_epoch {
+        if state.web_server_tls_enable_epoch.load(Ordering::Acquire) != expected {
+            return;
+        }
+    }
+    let written = presence.web_server_tls_enable_set();
+    let previous = state.web_server_tls_enable_seen.swap(
+        if written {
+            WS_TLS_ENABLE_WRITTEN
+        } else {
+            WS_TLS_ENABLE_ABSENT
+        },
+        Ordering::Relaxed,
+    );
+    if written && previous != WS_TLS_ENABLE_NO_BASELINE && previous != WS_TLS_ENABLE_WRITTEN {
+        presence.warn_inert_web_server_tls_enable(crate::web_server_tls_enable_reader());
+    }
+}
+
+async fn config_from_file_async(
+    state: &AdminState,
+) -> Result<frp_core::config::ClientConfig, (StatusCode, String)> {
+    let path = state
+        .config_path
+        .as_ref()
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "no config file path stored".into()))?
+        .clone();
+    let epoch_before = state.web_server_tls_enable_epoch.load(Ordering::Acquire);
+    let (cfg, presence) = tokio::task::spawn_blocking(move || {
+        frp_core::config::load_client_config_with_presence(&path, false)
+            .map_err(|e| format!("failed to load config: {e}"))
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to load config task: {e}"),
+        )
+    })?
+    .map_err(|msg| (StatusCode::INTERNAL_SERVER_ERROR, msg))?;
+    apply_tls_enable_baseline_if_epoch(state, &presence, Some(epoch_before));
+    Ok(cfg)
+}
+
+#[cfg(test)]
 fn config_from_file(
     state: &AdminState,
 ) -> Result<frp_core::config::ClientConfig, (StatusCode, String)> {
@@ -758,18 +809,7 @@ fn config_from_file(
                 format!("failed to load config: {e}"),
             )
         })?;
-    let written = presence.web_server_tls_enable_set();
-    let previous = state.web_server_tls_enable_seen.swap(
-        if written {
-            WS_TLS_ENABLE_WRITTEN
-        } else {
-            WS_TLS_ENABLE_ABSENT
-        },
-        Ordering::Relaxed,
-    );
-    if written && previous != WS_TLS_ENABLE_NO_BASELINE && previous != WS_TLS_ENABLE_WRITTEN {
-        presence.warn_inert_web_server_tls_enable(crate::web_server_tls_enable_reader());
-    }
+    apply_tls_enable_baseline_if_epoch(state, &presence, None);
     Ok(cfg)
 }
 
@@ -810,15 +850,15 @@ async fn handle_put_config(
         tmp.push(".admin.tmp");
         std::path::PathBuf::from(tmp)
     };
-    std::fs::write(&tmp_path, &body).map_err(|e| {
+    tokio::fs::write(&tmp_path, &body).await.map_err(|e| {
         tracing::error!(path = %tmp_path.display(), error = %e, "Failed to write config temp file: {}", e);
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             "failed to write config file".into(),
         )
     })?;
-    if let Err(e) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
+    if let Err(e) = tokio::fs::rename(&tmp_path, path).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
         tracing::error!(path = %path, error = %e, "Failed to atomically replace config file: {}", e);
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -831,6 +871,9 @@ async fn handle_put_config(
     // repeating the reload's record. See `config_from_file`.
     let result = reload_and_wait(&state, true).await;
     if result.is_ok() {
+        state
+            .web_server_tls_enable_epoch
+            .fetch_add(1, Ordering::AcqRel);
         state
             .web_server_tls_enable_seen
             .store(WS_TLS_ENABLE_NO_BASELINE, Ordering::Relaxed);
@@ -1014,6 +1057,26 @@ impl axum::serve::Listener for TlsListener {
     }
 }
 
+pub(crate) struct AdminNoDelayListener {
+    pub(crate) inner: tokio::net::TcpListener,
+}
+
+impl axum::serve::Listener for AdminNoDelayListener {
+    type Io = tokio::net::TcpStream;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (stream, addr) =
+            <tokio::net::TcpListener as axum::serve::Listener>::accept(&mut self.inner).await;
+        frp_core::transport::set_nodelay(&stream);
+        (stream, addr)
+    }
+
+    fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        self.inner.local_addr()
+    }
+}
+
 // --- Server ---
 
 /// Explicit HEAD handler for every admin `GET` route.
@@ -1100,7 +1163,7 @@ async fn handle_head_not_allowed() -> StatusCode {
 ///    honoured only when auth is set.
 /// 3. A *blanket* switch of `apply_admin_auth` to `route_layer` is out of scope:
 ///    the helper is shared (`frp-core/src/admin_auth.rs:36`), called from this
-///    file and from `frp-server/src/dashboard.rs:3065/3067/3091`, so it would
+///    file and from `frp-server/src/dashboard.rs:3071/3084/3108`, so it would
 ///    change the frps dashboard too. C is admin-local and leaves the helper and
 ///    the dashboard alone.
 ///
@@ -1116,7 +1179,7 @@ async fn handle_head_not_allowed() -> StatusCode {
 /// routes and 404 on the two `{name}` routes (measured 200/404/200/404); all
 /// four now answer 405, so this change also repairs them. Only the
 /// request/response *payload shape* is frp-rs-specific, as `docs/deployment.md`
-/// states. POST is unchanged: `frpc/src/main.rs:1213` sends `POST` with a
+/// states. POST is unchanged: `frpc/src/main.rs:1215` sends `POST` with a
 /// JSON body (`admin_post_json`), and the comment on the `/api/reload` route
 /// documents POST as a deliberate frp-rs extension.
 /// `OPTIONS /api/reload` is already 405 on both, and `POST`/`HEAD /api/stop`
@@ -1271,14 +1334,14 @@ pub async fn run_admin_server(
         }
         _ => {
             tracing::info!(addr = %bind_addr, "frpc admin server listening on {}", bind_addr);
-            axum::serve(listener, app).await?;
+            axum::serve(AdminNoDelayListener { inner: listener }, app).await?;
         }
     }
     #[cfg(not(feature = "tls"))]
     {
         let _ = (&tls_cert_file, &tls_key_file);
         tracing::info!(addr = %bind_addr, "frpc admin server listening on {}", bind_addr);
-        axum::serve(listener, app).await?;
+        axum::serve(AdminNoDelayListener { inner: listener }, app).await?;
     }
     Ok(())
 }
@@ -1874,6 +1937,7 @@ passwd = "socks-pass"
             config_path: None,
             store: Some(store),
             web_server_tls_enable_seen: Arc::new(AtomicU8::new(0)),
+            web_server_tls_enable_epoch: Arc::new(AtomicU64::new(0)),
         };
         (state, reload_rx)
     }

@@ -3,6 +3,7 @@
 //! Port of Go frp v0.69.1 `server/registry/registry.go`.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
@@ -76,6 +77,8 @@ impl ClientInfo {
 pub struct ClientRegistry {
     clients: RwLock<HashMap<String, ClientInfo>>,
     run_index: RwLock<HashMap<String, String>>,
+    total_count: AtomicUsize,
+    online_count: AtomicUsize,
 }
 
 impl ClientRegistry {
@@ -84,6 +87,8 @@ impl ClientRegistry {
         Self {
             clients: RwLock::new(HashMap::new()),
             run_index: RwLock::new(HashMap::new()),
+            total_count: AtomicUsize::new(0),
+            online_count: AtomicUsize::new(0),
         }
     }
 
@@ -160,24 +165,29 @@ impl ClientRegistry {
             }
         }
 
-        let info = clients.entry(key.clone()).or_insert_with(|| ClientInfo {
-            key: key.clone(),
-            user: user.to_string(),
-            raw_client_id: String::new(),
-            run_id: String::new(),
-            hostname: String::new(),
-            ip: String::new(),
-            version: String::new(),
-            wire_protocol: String::new(),
-            first_connected_at: now,
-            last_connected_at: now,
-            disconnected_at: None,
-            first_connected_at_unix: unix_now(),
-            last_connected_at_unix: unix_now(),
-            disconnected_at_unix: None,
-            online: false,
-            control_id: 0,
+        let mut is_new = false;
+        let info = clients.entry(key.clone()).or_insert_with(|| {
+            is_new = true;
+            ClientInfo {
+                key: key.clone(),
+                user: user.to_string(),
+                raw_client_id: String::new(),
+                run_id: String::new(),
+                hostname: String::new(),
+                ip: String::new(),
+                version: String::new(),
+                wire_protocol: String::new(),
+                first_connected_at: now,
+                last_connected_at: now,
+                disconnected_at: None,
+                first_connected_at_unix: unix_now(),
+                last_connected_at_unix: unix_now(),
+                disconnected_at_unix: None,
+                online: false,
+                control_id: 0,
+            }
         });
+        let was_online = info.online;
 
         // If reconnecting with a new run_id, remove old run_index entry
         if !info.run_id.is_empty() && info.run_id != run_id {
@@ -196,6 +206,15 @@ impl ClientRegistry {
         info.last_connected_at = now;
         info.disconnected_at = None;
         info.online = true;
+
+        // Ordering invariant for lockless readers: increment total_count before
+        // online_count so `online_count() <= count()` holds atomically.
+        if is_new {
+            self.total_count.fetch_add(1, Ordering::Release);
+        }
+        if !was_online {
+            self.online_count.fetch_add(1, Ordering::Release);
+        }
 
         run_index.insert(run_id.to_string(), key.clone());
         (key, false)
@@ -224,12 +243,21 @@ impl ClientRegistry {
         if let Some(info) = clients.get_mut(&key) {
             if info.run_id == run_id && (control_id == 0 || info.control_id == control_id) {
                 if info.raw_client_id.is_empty() {
-                    clients.remove(&key);
+                    if let Some(removed) = clients.remove(&key) {
+                        if removed.online {
+                            self.online_count.fetch_sub(1, Ordering::Release);
+                        }
+                        self.total_count.fetch_sub(1, Ordering::Release);
+                    }
                     run_index.remove(run_id);
                 } else {
+                    let was_online = info.online;
                     info.run_id = String::new();
                     info.control_id = 0;
                     info.online = false;
+                    if was_online {
+                        self.online_count.fetch_sub(1, Ordering::Release);
+                    }
                     let now = Instant::now();
                     info.disconnected_at = Some(now);
                     info.disconnected_at_unix = Some(unix_now());
@@ -241,7 +269,9 @@ impl ClientRegistry {
                     run_index.remove(run_id);
 
                     // Bound offline persistent entries under churn spikes.
-                    let offline_count = clients.values().filter(|c| !c.online).count();
+                    let offline_count = clients
+                        .len()
+                        .saturating_sub(self.online_count.load(Ordering::Acquire));
                     if offline_count > MAX_OFFLINE_CLIENTS {
                         let excess = offline_count - MAX_OFFLINE_CLIENTS;
                         if excess == 1 {
@@ -255,6 +285,10 @@ impl ClientRegistry {
                                 .map(|(k, _)| k.clone());
                             if let Some(evict_key) = victim_key {
                                 if let Some(removed) = clients.remove(&evict_key) {
+                                    if removed.online {
+                                        self.online_count.fetch_sub(1, Ordering::Release);
+                                    }
+                                    self.total_count.fetch_sub(1, Ordering::Release);
                                     if !removed.run_id.is_empty() {
                                         run_index.remove(&removed.run_id);
                                     }
@@ -272,6 +306,10 @@ impl ClientRegistry {
                             offline.select_nth_unstable_by_key(mid, |(_, t)| *t);
                             for (evict_key, _) in offline.into_iter().take(excess) {
                                 if let Some(removed) = clients.remove(&evict_key) {
+                                    if removed.online {
+                                        self.online_count.fetch_sub(1, Ordering::Release);
+                                    }
+                                    self.total_count.fetch_sub(1, Ordering::Release);
                                     if !removed.run_id.is_empty() {
                                         run_index.remove(&removed.run_id);
                                     }
@@ -301,7 +339,42 @@ impl ClientRegistry {
             }
             keep
         });
-        before.saturating_sub(clients.len())
+        let pruned = before.saturating_sub(clients.len());
+        if pruned > 0 {
+            self.total_count.fetch_sub(pruned, Ordering::Release);
+        }
+        pruned
+    }
+
+    /// O(1) total registered client count (online + offline).
+    pub fn count(&self) -> usize {
+        self.total_count.load(Ordering::Acquire)
+    }
+
+    /// O(1) currently online client count.
+    pub fn online_count(&self) -> usize {
+        self.online_count.load(Ordering::Acquire)
+    }
+
+    /// Return a filtered snapshot of matching clients without cloning excluded entries.
+    pub fn list_filtered<F>(&self, mut predicate: F) -> Vec<ClientInfo>
+    where
+        F: FnMut(&ClientInfo) -> bool,
+    {
+        let clients = self.clients.read_ok();
+        clients.values().filter(|c| predicate(c)).cloned().collect()
+    }
+
+    /// Accumulate per-user client counts without cloning full `ClientInfo` structs.
+    pub fn count_by_user(&self, counts: &mut HashMap<String, usize>) {
+        let clients = self.clients.read_ok();
+        for info in clients.values() {
+            if let Some(n) = counts.get_mut(&info.user) {
+                *n += 1;
+            } else {
+                counts.insert(info.user.clone(), 1);
+            }
+        }
     }
 
     /// Return a snapshot of all known clients.
@@ -589,5 +662,50 @@ mod tests {
             r.mark_offline_by_run_id(&rid);
         }
         assert_eq!(r.list().len(), MAX_OFFLINE_CLIENTS);
+        assert_eq!(r.count(), MAX_OFFLINE_CLIENTS);
+        assert_eq!(r.online_count(), 0);
+    }
+
+    #[test]
+    fn counts_track_register_reconnect_offline_and_prune() {
+        let r = mk_registry();
+        assert_eq!((r.count(), r.online_count()), (0, 0));
+
+        // Ephemeral client (no client_id) + persistent client.
+        register_test_client(&r, "u1", "", "r-eph");
+        register_test_client(&r, "u2", "cid-1", "r-p1");
+        assert_eq!((r.count(), r.online_count()), (2, 2));
+
+        // Different run_id while cid-1 is still online is rejected as a conflict.
+        let (_, conflict) = register_test_client(&r, "u2", "cid-1", "r-p2");
+        assert!(conflict);
+        assert_eq!((r.count(), r.online_count()), (2, 2));
+
+        // Mark cid-1 offline, then reconnect with a new run_id preserves total=2, online=2.
+        r.mark_offline_by_run_id("r-p1");
+        assert_eq!((r.count(), r.online_count()), (2, 1));
+        let (_, conflict) = register_test_client(&r, "u2", "cid-1", "r-p2");
+        assert!(!conflict);
+        assert_eq!((r.count(), r.online_count()), (2, 2));
+
+        // Mark ephemeral offline -> removed completely.
+        r.mark_offline_by_run_id("r-eph");
+        assert_eq!((r.count(), r.online_count()), (1, 1));
+
+        // Mark persistent offline -> stays in total, drops online.
+        r.mark_offline_by_run_id("r-p2");
+        assert_eq!((r.count(), r.online_count()), (1, 0));
+
+        // Filter & user aggregation helpers match full list.
+        let mut by_user = HashMap::new();
+        r.count_by_user(&mut by_user);
+        assert_eq!(by_user.get("u2"), Some(&1));
+        assert!(r.list_filtered(|c| c.online).is_empty());
+        assert_eq!(r.list_filtered(|c| c.user == "u2").len(), 1);
+
+        // Prune expired persistent offline record -> drops total to 0.
+        std::thread::sleep(Duration::from_millis(15));
+        assert_eq!(r.prune_expired_offline(Duration::from_millis(5)), 1);
+        assert_eq!((r.count(), r.online_count()), (0, 0));
     }
 }

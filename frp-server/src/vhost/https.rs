@@ -36,10 +36,6 @@ pub async fn run_vhost_https_listener(
         tokio::select! {
             result = listener.accept() => {
                 let (mut stream, peer) = result?;
-                frp_core::transport::set_nodelay(&stream);
-                if state.tcp_keepalive > 0 {
-                    frp_core::transport::set_keepalive(&stream, state.tcp_keepalive as u64);
-                }
                 let permit = state
                     .conn_semaphore
                     .as_ref()
@@ -61,6 +57,10 @@ pub async fn run_vhost_https_listener(
                     drop(permit);
                     tokio::time::sleep(wait).await;
                     continue;
+                }
+                frp_core::transport::set_nodelay(&stream);
+                if state.tcp_keepalive > 0 {
+                    frp_core::transport::set_keepalive(&stream, state.tcp_keepalive as u64);
                 }
                 let state = state.clone();
 

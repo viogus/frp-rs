@@ -96,7 +96,7 @@ pub(crate) struct VisitorListenerConfig {
 // bridge helpers with **no** visibility change on any of them; `stcp` itself
 // is private. `run_visitor_listener` is re-exported because
 // `crate::visitor::run_visitor_listener` is the spelled path at its only
-// caller (`frp-client/src/service/session.rs:1098`) and a path previously reachable from
+// caller (`frp-client/src/service/session.rs:1150`) and a path previously reachable from
 // outside this module must stay reachable. Its `pub(crate)` is the function's
 // original token — the re-export preserves it, it does not widen it.
 mod stcp;
@@ -717,12 +717,27 @@ async fn bridge_until_cancelled(
 ///
 /// On Linux, reads /proc/net/fib_trie to enumerate local IPs without requiring
 /// external crate dependencies. Falls back to a simpler method if unavailable.
+static VISITOR_LOCAL_IPS_CACHE: std::sync::Mutex<Option<(Vec<String>, Instant)>> =
+    std::sync::Mutex::new(None);
+
+async fn list_local_ips_async() -> Vec<String> {
+    if let Ok(cache) = VISITOR_LOCAL_IPS_CACHE.lock() {
+        if let Some((ref ips, ref time)) = *cache {
+            if time.elapsed() < std::time::Duration::from_secs(30) {
+                return ips.clone();
+            }
+        }
+    }
+    tokio::task::spawn_blocking(list_local_ips)
+        .await
+        .unwrap_or_default()
+}
+
 fn list_local_ips() -> Vec<String> {
     // Cache result with 30-second TTL to avoid per-connection
     // filesystem reads (/proc/net/fib_trie) and UDP socket creation.
-    static CACHE: std::sync::Mutex<Option<(Vec<String>, Instant)>> = std::sync::Mutex::new(None);
     {
-        if let Ok(cache) = CACHE.lock() {
+        if let Ok(cache) = VISITOR_LOCAL_IPS_CACHE.lock() {
             if let Some((ref ips, ref time)) = *cache {
                 if time.elapsed() < std::time::Duration::from_secs(30) {
                     return ips.clone();
@@ -798,7 +813,7 @@ fn list_local_ips() -> Vec<String> {
     }
 
     // Update cache
-    if let Ok(mut cache) = CACHE.lock() {
+    if let Ok(mut cache) = VISITOR_LOCAL_IPS_CACHE.lock() {
         *cache = Some((ips.clone(), Instant::now()));
     }
 

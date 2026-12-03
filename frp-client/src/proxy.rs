@@ -190,9 +190,7 @@ pub async fn connect_local_with_dns(
                         None => (query.as_str(), ""),
                     };
                     if host.parse::<std::net::IpAddr>().is_ok() {
-                        tokio::net::lookup_host(query)
-                            .await
-                            .map(|addresses| addresses.collect())
+                        frp_core::transport::resolve_peers_cached(&query).await
                     } else {
                         match frp_core::transport::resolve_host_with_dns(host, dns).await {
                             Ok(ip) => {
@@ -201,17 +199,13 @@ pub async fn connect_local_with_dns(
                                 } else {
                                     format!("{ip}:{port}")
                                 };
-                                tokio::net::lookup_host(&addr)
-                                    .await
-                                    .map(|addresses| addresses.collect())
+                                frp_core::transport::resolve_peers_cached(&addr).await
                             }
                             Err(e) => Err(std::io::Error::other(e.to_string())),
                         }
                     }
                 }
-                None => tokio::net::lookup_host(query)
-                    .await
-                    .map(|addresses| addresses.collect()),
+                None => frp_core::transport::resolve_peers_cached(&query).await,
             }
         },
     )

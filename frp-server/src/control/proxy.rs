@@ -142,53 +142,50 @@ pub(crate) async fn handle_close_proxy<W: AsyncWriteExt + Unpin>(
             // remove() succeeds below (S4 — a racing dashboard delete must
             // not double-decrement).
         }
-        // Clean up STCP sk_index (indexed by proxy_name)
-        if let Some(key) = info.sk_index_key() {
-            ctx.state.xtcp.sk_index.remove(key);
-        }
-        // Clean up VHost routes — HTTP/HTTPS group members share one route:
-        // remove the member from the group first; only drop the shared
-        // route when the group becomes empty (Go HTTPGroup.UnRegister).
-        if is_http_group_member {
-            let fresh = ctx.state.proxy_manager.get(&cp.proxy_name).await;
-            let kind_https = fresh.as_ref().is_some_and(|i| i.proxy_type == "https");
-            let gname = fresh.and_then(|i| i.group.clone()).unwrap_or_default();
-            if let Some(owner) = ctx
-                .state
-                .http_group_ctl
-                .unregister_member(&gname, &cp.proxy_name, kind_https)
-                .await
-            {
-                // The shared route is keyed on the FIRST member's name; the
-                // group just emptied, so drop it with the owner's name.
-                ctx.state.vhost_manager.unregister(&owner).await;
+        // Clean up STCP/XTCP/SUDP sk_index (indexed by proxy_name)
+        if matches!(info.proxy_type.as_str(), "stcp" | "xtcp" | "sudp") {
+            if let Some(key) = info.sk_index_key() {
+                ctx.state.xtcp.sk_index.remove(key);
             }
-        } else {
-            ctx.state.vhost_manager.unregister(&cp.proxy_name).await;
         }
-        // Clean up tcpmux domain routes: without this a CloseProxy of a
-        // tcpmux proxy leaves its domains (and wildcard_count) registered
-        // until control disconnect — a reload-rename (CloseProxy A then
-        // NewProxy B with A's domain) would be rejected with "tcpmux route
-        // conflict". Mirrors the unregister_control sweep (proxy_ops.rs)
-        // and dashboard delete path; no-op for non-tcpmux proxies.
-        //
-        // TCPMux group members: remove from the group first; the shared
-        // route is keyed on the FIRST member's name, so drop it with the
-        // owner only when the group empties (M2).
-        if is_tcpmux_group_member {
-            let fresh = ctx.state.proxy_manager.get(&cp.proxy_name).await;
-            let gname = fresh.and_then(|i| i.group.clone()).unwrap_or_default();
-            if let Some(owner) = ctx
-                .state
-                .tcpmux_group_ctl
-                .unregister_member(&gname, &cp.proxy_name)
-                .await
-            {
-                ctx.state.tcpmux_manager.unregister(&owner).await;
+        // Clean up VHost routes (http/https only) — HTTP/HTTPS group members share
+        // one route: remove from the group first; drop only when the group empties.
+        if info.proxy_type == "http" || info.proxy_type == "https" {
+            if is_http_group_member {
+                let fresh = ctx.state.proxy_manager.get(&cp.proxy_name).await;
+                let kind_https = fresh.as_ref().is_some_and(|i| i.proxy_type == "https");
+                let gname = fresh.and_then(|i| i.group.clone()).unwrap_or_default();
+                if let Some(owner) = ctx
+                    .state
+                    .http_group_ctl
+                    .unregister_member(&gname, &cp.proxy_name, kind_https)
+                    .await
+                {
+                    // The shared route is keyed on the FIRST member's name; the
+                    // group just emptied, so drop it with the owner's name.
+                    ctx.state.vhost_manager.unregister(&owner).await;
+                }
+            } else {
+                ctx.state.vhost_manager.unregister(&cp.proxy_name).await;
             }
-        } else {
-            ctx.state.tcpmux_manager.unregister(&cp.proxy_name).await;
+        } else if info.proxy_type == "tcpmux" {
+            // TCPMux group members: remove from the group first; the shared
+            // route is keyed on the FIRST member's name, so drop it with the
+            // owner only when the group empties (M2).
+            if is_tcpmux_group_member {
+                let fresh = ctx.state.proxy_manager.get(&cp.proxy_name).await;
+                let gname = fresh.and_then(|i| i.group.clone()).unwrap_or_default();
+                if let Some(owner) = ctx
+                    .state
+                    .tcpmux_group_ctl
+                    .unregister_member(&gname, &cp.proxy_name)
+                    .await
+                {
+                    ctx.state.tcpmux_manager.unregister(&owner).await;
+                }
+            } else {
+                ctx.state.tcpmux_manager.unregister(&cp.proxy_name).await;
+            }
         }
         #[cfg(feature = "vnet")]
         {

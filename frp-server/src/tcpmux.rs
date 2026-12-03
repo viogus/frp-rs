@@ -1,8 +1,7 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
 use crate::service::{AppState, InternalMsg};
@@ -29,23 +28,24 @@ pub struct TcpMuxRoute {
     pub group: String,
 }
 
-/// Manages TCPMux routing table (domain + routeByHTTPUser → proxy).
-/// Maps Host header values from HTTP CONNECT requests to the correct proxy.
-pub struct TcpMuxManager {
+#[derive(Clone, Default)]
+struct TcpMuxTables {
     /// domain → route_by_http_user → route. Mirrors Go's
-    /// `indexByDomain[domain][httpUser]` (pkg/util/vhost/router.go): a
-    /// domain can carry several route_by_http_user buckets; lookup tries
-    /// the request's user bucket, then the `""` (all-users) bucket, then
-    /// moves on to wildcard levels.
-    routes: RwLock<HashMap<String, HashMap<String, Arc<TcpMuxRoute>>>>,
+    /// `indexByDomain[domain][httpUser]` (pkg/util/vhost/router.go).
+    routes: HashMap<String, HashMap<String, Arc<TcpMuxRoute>>>,
     /// proxy_name → domains (for unregister)
-    by_proxy: RwLock<HashMap<String, Vec<String>>>,
+    by_proxy: HashMap<String, Vec<String>>,
     /// Live count of registered `*.` wildcard routes (one per distinct
-    /// (domain, route_by_http_user) bucket). Lets `lookup` skip the
-    /// label-walk (each iteration allocates a joined host) entirely when no
-    /// wildcard route exists — the common case, where `example.com` lookups
-    /// never matched anything but the exact map hit anyway.
-    wildcard_count: std::sync::atomic::AtomicUsize,
+    /// (domain, route_by_http_user) bucket).
+    wildcard_count: usize,
+}
+
+/// Manages TCPMux routing table (domain + routeByHTTPUser → proxy) using
+/// copy-on-write `Arc<TcpMuxTables>` snapshots so lookups never block on
+/// writers or enter async lock queues.
+pub struct TcpMuxManager {
+    write_lock: StdMutex<()>,
+    tables: StdRwLock<Arc<TcpMuxTables>>,
 }
 
 impl Default for TcpMuxManager {
@@ -57,10 +57,22 @@ impl Default for TcpMuxManager {
 impl TcpMuxManager {
     pub fn new() -> Self {
         Self {
-            routes: RwLock::new(HashMap::new()),
-            by_proxy: RwLock::new(HashMap::new()),
-            wildcard_count: std::sync::atomic::AtomicUsize::new(0),
+            write_lock: StdMutex::new(()),
+            tables: StdRwLock::new(Arc::new(TcpMuxTables::default())),
         }
+    }
+
+    #[inline]
+    fn snapshot(&self) -> Arc<TcpMuxTables> {
+        Arc::clone(&*self.tables.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    #[cfg(test)]
+    fn mutate_tables_for_test(&self, f: impl FnOnce(&mut TcpMuxTables)) {
+        let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = (*self.snapshot()).clone();
+        f(&mut next);
+        *self.tables.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
     }
 
     /// Register domains for a tcpmux proxy.
@@ -107,8 +119,8 @@ impl TcpMuxManager {
             group: group.to_string(),
         });
 
-        let mut routes = self.routes.write().await;
-        let mut by_proxy = self.by_proxy.write().await;
+        let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.snapshot();
 
         // Go frp compat (pkg/util/vhost/router.go): domains are stored
         // lowercased (`Routers.Add` → strings.ToLower), so CONNECT Host
@@ -139,7 +151,7 @@ impl TcpMuxManager {
         // Re-registration by the same proxy name is allowed (idempotent).
         // Conflict is per (domain, route_by_http_user) — Go `exist()`.
         for domain in &domains {
-            if let Some(user_map) = routes.get(domain) {
+            if let Some(user_map) = current.routes.get(domain) {
                 if let Some(existing) = user_map.get(route_by_http_user) {
                     if existing.proxy_name != proxy_name {
                         return Err(format!(
@@ -151,6 +163,8 @@ impl TcpMuxManager {
             }
         }
 
+        let mut next = (*current).clone();
+
         // Re-registration with a changed domain list (server reload): drop
         // routes that left the list — otherwise a shrunken reload orphans
         // the dropped `*.` route (and its wildcard count) forever. Runs
@@ -158,20 +172,19 @@ impl TcpMuxManager {
         // old routes intact (no partial state — the caller's rollback is
         // a no-op for tcpmux). Same ownership guard as unregister: a
         // sibling's live route survives.
-        if let Some(old) = by_proxy.get(proxy_name) {
-            for domain in old {
+        if let Some(old) = next.by_proxy.get(proxy_name).cloned() {
+            for domain in &old {
                 if !domains.contains(domain) {
-                    if let Some(user_map) = routes.get_mut(domain) {
+                    if let Some(user_map) = next.routes.get_mut(domain) {
                         if user_map
                             .get(route_by_http_user)
                             .is_some_and(|r| r.proxy_name == proxy_name)
                         {
                             user_map.remove(route_by_http_user);
                             if user_map.is_empty() {
-                                routes.remove(domain);
+                                next.routes.remove(domain);
                                 if domain.starts_with("*.") {
-                                    self.wildcard_count
-                                        .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                                    next.wildcard_count = next.wildcard_count.saturating_sub(1);
                                 }
                             }
                         }
@@ -182,7 +195,7 @@ impl TcpMuxManager {
 
         let mut domains_for_proxy = Vec::new();
         for domain in &domains {
-            let user_map = routes.entry(domain.clone()).or_default();
+            let user_map = next.routes.entry(domain.clone()).or_default();
             // insert returns the overwritten route: a re-registration of the
             // same (domain, route_by_http_user) by the same proxy must not
             // double-count the wildcard.
@@ -190,14 +203,17 @@ impl TcpMuxManager {
                 .insert(route_by_http_user.to_string(), route.clone())
                 .is_none();
             if fresh && domain.starts_with("*.") {
-                self.wildcard_count
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                next.wildcard_count += 1;
             }
             domains_for_proxy.push(domain.clone());
         }
         if !domains_for_proxy.is_empty() {
-            by_proxy.insert(proxy_name.to_string(), domains_for_proxy);
+            next.by_proxy
+                .insert(proxy_name.to_string(), domains_for_proxy);
+        } else {
+            next.by_proxy.remove(proxy_name);
         }
+        *self.tables.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
         Ok(())
     }
 
@@ -208,29 +224,33 @@ impl TcpMuxManager {
     /// pre-fix last-writer-wins behavior) points the domain at another proxy,
     /// that sibling's live route must survive (audit finding 5).
     pub async fn unregister(&self, proxy_name: &str) {
-        let mut routes = self.routes.write().await;
-        let mut by_proxy = self.by_proxy.write().await;
+        let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.snapshot();
+        if !current.by_proxy.contains_key(proxy_name) {
+            return;
+        }
+        let mut next = (*current).clone();
 
-        if let Some(domains) = by_proxy.remove(proxy_name) {
+        if let Some(domains) = next.by_proxy.remove(proxy_name) {
             for domain in &domains {
-                if let Some(user_map) = routes.get_mut(domain) {
+                if let Some(user_map) = next.routes.get_mut(domain) {
                     // Remove every bucket this proxy owned (a proxy has one
                     // route_by_http_user, but keep the loop general).
                     let before = user_map.len();
                     user_map.retain(|_, r| r.proxy_name != proxy_name);
                     if user_map.is_empty() {
-                        routes.remove(domain);
+                        next.routes.remove(domain);
                         // Same guard as the removal: only count down routes
                         // this proxy actually owned (a sibling's `*.` route
                         // pointing at the same domain keeps its count).
                         if domain.starts_with("*.") && before > 0 {
-                            self.wildcard_count
-                                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                            next.wildcard_count = next.wildcard_count.saturating_sub(1);
                         }
                     }
                 }
             }
         }
+        *self.tables.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
     }
 
     /// Look up by hostname with wildcard fallback (Go frp vhost.Muxer →
@@ -261,7 +281,7 @@ impl TcpMuxManager {
             &lowered
         };
 
-        let routes = self.routes.read().await;
+        let tables = self.snapshot();
         // Exact user bucket, then the "" (all-users) fallback — Go
         // getExactOrAllUsersLocked. A route registered with a
         // route_by_http_user only matches requests carrying that exact
@@ -274,7 +294,7 @@ impl TcpMuxManager {
                     .cloned()
             };
         // 1. Exact match
-        if let Some(user_map) = routes.get(host_key) {
+        if let Some(user_map) = tables.routes.get(host_key) {
             if let Some(route) = try_buckets(user_map) {
                 return Some(route);
             }
@@ -284,16 +304,12 @@ impl TcpMuxManager {
         //    prevents `*.com` from matching `example.com`). Each iteration
         //    allocates a joined host string, so skip the walk entirely when
         //    no `*.` route is registered (the common case).
-        if self
-            .wildcard_count
-            .load(std::sync::atomic::Ordering::Relaxed)
-            > 0
-        {
+        if tables.wildcard_count > 0 {
             let mut parts: Vec<&str> = host_key.split('.').collect();
             while parts.len() > 2 {
                 parts[0] = "*";
                 let wildcard_host = parts.join(".");
-                if let Some(user_map) = routes.get(&wildcard_host) {
+                if let Some(user_map) = tables.routes.get(&wildcard_host) {
                     if let Some(route) = try_buckets(user_map) {
                         return Some(route);
                     }
@@ -302,7 +318,7 @@ impl TcpMuxManager {
             }
         }
         // 3. Catch-all "*"
-        routes.get("*").and_then(try_buckets)
+        tables.routes.get("*").and_then(try_buckets)
     }
 }
 
@@ -324,10 +340,6 @@ pub async fn run_tcpmux_listener(
         tokio::select! {
             result = listener.accept() => {
                 let (mut stream, peer) = result?;
-        frp_core::transport::set_nodelay(&stream);
-        if state.tcp_keepalive > 0 {
-            frp_core::transport::set_keepalive(&stream, state.tcp_keepalive as u64);
-        }
         let permit = state
             .conn_semaphore
             .as_ref()
@@ -349,6 +361,10 @@ pub async fn run_tcpmux_listener(
             drop(permit);
             tokio::time::sleep(wait).await;
             continue;
+        }
+        frp_core::transport::set_nodelay(&stream);
+        if state.tcp_keepalive > 0 {
+            frp_core::transport::set_keepalive(&stream, state.tcp_keepalive as u64);
         }
         let state = state.clone();
 
@@ -2000,9 +2016,9 @@ mod tests {
 
         // Simulate the pre-fix last-writer-wins state: the route now belongs
         // to p2, and p2's by_proxy entry also lists the domain.
-        {
-            let mut routes = mgr.routes.write().await;
-            routes
+        mgr.mutate_tables_for_test(|tables| {
+            tables
+                .routes
                 .entry("a.example.com".to_string())
                 .or_default()
                 .insert(
@@ -2016,11 +2032,10 @@ mod tests {
                         group: String::new(),
                     }),
                 );
-            mgr.by_proxy
-                .write()
-                .await
+            tables
+                .by_proxy
                 .insert("p2".to_string(), vec!["a.example.com".to_string()]);
-        }
+        });
 
         mgr.unregister("p1").await;
         assert!(
@@ -2039,7 +2054,6 @@ mod tests {
     /// unregister, and a foreign-owned wildcard route.
     #[tokio::test]
     async fn test_tcpmux_wildcard_count_symmetry() {
-        use std::sync::atomic::Ordering;
         let mgr = TcpMuxManager::new();
 
         // Register exact + wildcard: count 1.
@@ -2055,7 +2069,7 @@ mod tests {
         )
         .await
         .expect("registration must succeed");
-        assert_eq!(mgr.wildcard_count.load(Ordering::Relaxed), 1);
+        assert_eq!(mgr.snapshot().wildcard_count, 1);
 
         // Same-name re-registration must not double-count.
         mgr.register(
@@ -2070,7 +2084,7 @@ mod tests {
         )
         .await
         .expect("idempotent re-registration must succeed");
-        assert_eq!(mgr.wildcard_count.load(Ordering::Relaxed), 1);
+        assert_eq!(mgr.snapshot().wildcard_count, 1);
 
         // A wildcard lookup hits the registered route.
         assert!(mgr
@@ -2092,7 +2106,7 @@ mod tests {
         )
         .await
         .expect("shrunken re-registration must succeed");
-        assert_eq!(mgr.wildcard_count.load(Ordering::Relaxed), 0);
+        assert_eq!(mgr.snapshot().wildcard_count, 0);
         assert!(mgr.lookup("x.wild.example.com", "").await.is_none());
 
         // unregister decrements on the route the proxy still owns.
@@ -2114,9 +2128,9 @@ mod tests {
         )
         .await
         .expect("registration must succeed");
-        {
-            let mut routes = mgr.routes.write().await;
-            routes
+        mgr.mutate_tables_for_test(|tables| {
+            tables
+                .routes
                 .entry("*.shared.example.com".to_string())
                 .or_default()
                 .insert(
@@ -2130,9 +2144,9 @@ mod tests {
                         group: String::new(),
                     }),
                 );
-        }
+        });
         mgr.unregister("p1").await;
-        assert_eq!(mgr.wildcard_count.load(Ordering::Relaxed), 1);
+        assert_eq!(mgr.snapshot().wildcard_count, 1);
         assert!(mgr
             .lookup("x.shared.example.com", "")
             .await

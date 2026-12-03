@@ -204,13 +204,14 @@ pub(crate) async fn unregister_control(
             ports.remove(&port);
         }
     }
-    // Phase 3: cross-lock mutations WITHOUT holding used_ports.
-    for (name, port) in &reservations {
-        state
-            .port_reservations
-            .write()
-            .await
-            .insert(name.clone(), (*port, false, std::time::Instant::now()));
+    // Phase 3: cross-lock mutations WITHOUT holding used_ports (batched under
+    // one port_reservations lock acquisition).
+    if !reservations.is_empty() {
+        let now = std::time::Instant::now();
+        let mut port_res = state.port_reservations.write().await;
+        for (name, port) in &reservations {
+            port_res.insert(name.clone(), (*port, false, now));
+        }
     }
     for (group_name, len_at_phase1) in &groups_to_remove {
         // Re-check before stopping the shared listener: a concurrent member
@@ -243,8 +244,10 @@ pub(crate) async fn unregister_control(
         {
             continue;
         }
-        if let Some(key) = p.sk_index_key() {
-            state.xtcp.sk_index.remove(key);
+        if matches!(p.proxy_type.as_str(), "stcp" | "xtcp" | "sudp") {
+            if let Some(key) = p.sk_index_key() {
+                state.xtcp.sk_index.remove(key);
+            }
         }
     }
     // UDP port cleanup (Go frp compat: separate port manager for UDP)
@@ -355,44 +358,43 @@ pub(crate) async fn unregister_control(
         {
             continue;
         }
-        // HTTP/HTTPS group members share one vhost route: remove from the
-        // group first; only drop the route when the group empties (Go
-        // HTTPGroup.UnRegister). Non-group proxies drop their own route.
-        let is_http_group = (p.proxy_type == "http" || p.proxy_type == "https")
-            && p.group.as_deref().filter(|g| !g.is_empty()).is_some();
-        if is_http_group {
-            let gname = p.group.as_deref().unwrap_or_default();
-            // unregister_member returns the route OWNER (first member) when
-            // the group empties — the shared route is keyed on that name, so
-            // unregistering with a later member's name would leak it.
-            let kind_https = p.proxy_type == "https";
-            if let Some(owner) = state
-                .http_group_ctl
-                .unregister_member(gname, &p.name, kind_https)
-                .await
-            {
-                state.vhost_manager.unregister(&owner).await;
+        // Route unregistration gated by `proxy_type`: only http/https
+        // register in `vhost_manager` and only tcpmux registers in
+        // `tcpmux_manager`, so tcp/udp/stcp/xtcp/sudp/vnet proxies skip both.
+        if p.proxy_type == "http" || p.proxy_type == "https" {
+            if p.group.as_deref().filter(|g| !g.is_empty()).is_some() {
+                let gname = p.group.as_deref().unwrap_or_default();
+                // unregister_member returns the route OWNER (first member) when
+                // the group empties — the shared route is keyed on that name, so
+                // unregistering with a later member's name would leak it.
+                let kind_https = p.proxy_type == "https";
+                if let Some(owner) = state
+                    .http_group_ctl
+                    .unregister_member(gname, &p.name, kind_https)
+                    .await
+                {
+                    state.vhost_manager.unregister(&owner).await;
+                }
+            } else {
+                state.vhost_manager.unregister(&p.name).await;
             }
-        } else {
-            state.vhost_manager.unregister(&p.name).await;
-        }
-        // TCPMux group members share one route (owned by the FIRST member):
-        // remove from the group first; only drop the route when the group
-        // empties — the owner's name keys it, so unregistering with a later
-        // member's name would leak it (M2, mirrors the HTTP group branch).
-        let is_tcpmux_group =
-            p.proxy_type == "tcpmux" && p.group.as_deref().filter(|g| !g.is_empty()).is_some();
-        if is_tcpmux_group {
-            let gname = p.group.as_deref().unwrap_or_default();
-            if let Some(owner) = state
-                .tcpmux_group_ctl
-                .unregister_member(gname, &p.name)
-                .await
-            {
-                state.tcpmux_manager.unregister(&owner).await;
+        } else if p.proxy_type == "tcpmux" {
+            // TCPMux group members share one route (owned by the FIRST member):
+            // remove from the group first; only drop the route when the group
+            // empties — the owner's name keys it, so unregistering with a later
+            // member's name would leak it (M2, mirrors the HTTP group branch).
+            if p.group.as_deref().filter(|g| !g.is_empty()).is_some() {
+                let gname = p.group.as_deref().unwrap_or_default();
+                if let Some(owner) = state
+                    .tcpmux_group_ctl
+                    .unregister_member(gname, &p.name)
+                    .await
+                {
+                    state.tcpmux_manager.unregister(&owner).await;
+                }
+            } else {
+                state.tcpmux_manager.unregister(&p.name).await;
             }
-        } else {
-            state.tcpmux_manager.unregister(&p.name).await;
         }
         // Re-check ownership after the route awaits above so a superseding
         // registration that landed mid-teardown does not lose its metrics.

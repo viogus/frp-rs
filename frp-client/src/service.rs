@@ -47,7 +47,7 @@ use crate::admin::AdminState;
 use crate::control::ControlConnection;
 use crate::plugin::{self, PluginContext, PluginHandle};
 use crate::proxy::wire_proxy_name;
-use crate::proxy_runtime::{ProxyPhase, ProxyRuntimeInfo, ReloadRequest};
+use crate::proxy_runtime::{ProxyPhase, ProxyRuntimeConfig, ProxyRuntimeInfo, ReloadRequest};
 use crate::store::{merge_client_config, StoreSource};
 use crate::util::opt_if_empty;
 
@@ -182,12 +182,10 @@ struct SessionCtx {
     run_id: String,
     /// Yamux session handle. Held so the previous session's handle can be
     /// dropped before creating a new connection (Go frp compat: svr.ctl.Close()).
+    #[cfg_attr(not(feature = "tcp-mux"), allow(dead_code))]
     yamux: Option<std::sync::Arc<frp_core::mux::YamuxSession>>,
     /// Protocol version negotiated for this session (V1 vs V2).
     v2: bool,
-    /// QUIC connection handle, forwarded to work-conn configs.
-    #[cfg(feature = "quic")]
-    quic_conn: Option<std::sync::Arc<QuicConnection>>,
     /// Heartbeat ping interval, armed at login. None disables heartbeats.
     ping_interval: Option<tokio::time::Interval>,
     /// Delay for the next heartbeat attempt after a ping whose auth setup
@@ -211,33 +209,11 @@ struct SessionCtx {
     /// Shared session-alive flag for spawned work-conn tasks.
     session_alive: Arc<AtomicBool>,
     // --- Work-conn config snapshot fields ---
-    wc_server_addr: String,
-    wc_server_port: u16,
-    wc_tls_enable: bool,
-    wc_tls_server_name: String,
-    wc_tls_ca_file: Option<String>,
-    wc_tls_use_system_ca: bool,
-    wc_tls_cert_file: Option<String>,
-    wc_tls_key_file: Option<String>,
-    wc_dns_server: Option<String>,
-    wc_udp_packet_size: usize,
+    /// Session-invariant parameters shared via `Arc` across all spawned work connections.
+    wc_session: Option<Arc<crate::work_conn::WorkConnSessionConfig>>,
     /// Negotiated UDPPacket codec (`"binary-v1"` or empty; Go frp v0.71.0).
-    /// Snapshot from the V2 ServerHello handshake, forwarded to UDP/SUDP
-    /// work-conn bridges.
+    /// Snapshot from the V2 ServerHello handshake, forwarded to visitor listeners.
     wc_udp_packet_codec: String,
-    wc_disable_custom_tls_first_byte: bool,
-    wc_keepalive_secs: u64,
-    /// `[transport.kcp] deadLink` recorded at session start, forwarded to the
-    /// work-conn dial so a standalone KCP work connection tears down on the
-    /// same retransmission bound as the control connection.
-    wc_kcp_dead_link: u32,
-    wc_kcp_liveness_probe: bool,
-    wc_kcp_sender_thread: bool,
-    wc_bind_addr: Option<String>,
-    wc_proxy_url: String,
-    wc_dial_timeout_secs: u64,
-    /// Transport protocol for work connections (snapshot of cfg_local.protocol).
-    protocol: TransportProtocol,
     /// Client-declared additional auth scopes, for heartbeat auth decisions.
     client_scopes: Vec<String>,
     /// Server-advertised auth scopes, for heartbeat auth decisions.
@@ -292,14 +268,9 @@ struct SessionCtx {
     /// Join handles of the current session's visitor listener tasks,
     /// cancelled at teardown.
     visitor_handles: Vec<tokio::task::JoinHandle<()>>,
-    /// Join handles of the current session's work-conn tasks, aborted at
-    /// teardown. Standalone work conns (tcp/ws/kcp/quic-direct dial) own
-    /// their own connection to the server and would otherwise keep bridging
-    /// until a socket error, outliving the session (HIGH leak on reconnect
-    /// churn). Mux-bound tasks would die with the yamux session, but
-    /// aborting them is an ordinary stream close and releases their session
-    /// Arc clones — one mechanism for both.
-    work_conn_handles: Vec<tokio::task::JoinHandle<()>>,
+    /// Reaped `JoinSet` of the current session's work-conn tasks, aborted at
+    /// teardown.
+    work_conn_handles: tokio::task::JoinSet<()>,
     /// Join handle of the dedicated control writer task (phase 5). Aborted
     /// at teardown AFTER the vnet route-removal sends (which ride the writer
     /// channel) and the yamux/socket drop. On tcp_mux=false the raw write
@@ -820,27 +791,29 @@ impl Service {
             map.insert(
                 wn.clone(),
                 ProxyRuntimeInfo {
-                    local_addr,
-                    proxy_type: p.proxy_type.clone(),
-                    use_encryption: p.use_encryption,
-                    use_compression: p.use_compression,
-                    sk: p.sk.clone(),
-                    bandwidth_limit: bw_limit,
-                    bandwidth_limit_mode: p.bandwidth_limit_mode.clone(),
-                    // Per-proxy SHARED limiter (F1/F2): created once at
-                    // registration when the client side owns the limiting
-                    // (mode ""/client/both — Go EmptyOr default + client
-                    // NewProxy gate). One bucket for both directions and all
-                    // concurrent connections; bridges clone this Arc.
-                    bandwidth_limiter: frp_core::bandwidth::client_side_limiter(
-                        bw_limit,
-                        &p.bandwidth_limit_mode,
-                    ),
-                    proxy_protocol_version: p.proxy_protocol_version.clone(),
-                    plugin: plugin_type,
+                    config: Arc::new(ProxyRuntimeConfig {
+                        local_addr,
+                        proxy_type: p.proxy_type.clone(),
+                        use_encryption: p.use_encryption,
+                        use_compression: p.use_compression,
+                        sk: p.sk.clone(),
+                        bandwidth_limit: bw_limit,
+                        bandwidth_limit_mode: p.bandwidth_limit_mode.clone(),
+                        // Per-proxy SHARED limiter (F1/F2): created once at
+                        // registration when the client side owns the limiting
+                        // (mode ""/client/both — Go EmptyOr default + client
+                        // NewProxy gate). One bucket for both directions and all
+                        // concurrent connections; bridges clone this Arc.
+                        bandwidth_limiter: frp_core::bandwidth::client_side_limiter(
+                            bw_limit,
+                            &p.bandwidth_limit_mode,
+                        ),
+                        proxy_protocol_version: p.proxy_protocol_version.clone(),
+                        plugin: plugin_type,
+                        config_snapshot: snapshot,
+                    }),
                     remote_addr: String::new(),
                     err: String::new(),
-                    config_snapshot: snapshot,
                     phase: ProxyPhase::New,
                 },
             );
@@ -960,70 +933,21 @@ impl Service {
     fn handle_req_work_conn(&self, ctx: &mut SessionCtx) {
         // Go frp v0.70.1 spawns each ReqWorkConn handler asynchronously
         // with no client-side in-flight cap (client/control.go:
-        // handleReqWorkConn). Spawn directly so a burst of requests
-        // cannot overflow a queue or tear down the control session;
-        // each work conn's dial/StartWorkConn read is still bounded by
-        // its own timeout in work_conn.rs.
+        // handleReqWorkConn). Reap already-finished tasks before spawning so
+        // long-lived sessions never accumulate JoinSet bookkeeping.
         debug!("Received ReqWorkConn, spawning work connection");
-        #[cfg(feature = "quic")]
-        let quic_arg = ctx.quic_conn.clone();
-        #[cfg(not(feature = "quic"))]
-        let quic_arg = ();
-        let handle = crate::work_conn::spawn_work_conn(crate::work_conn::WorkConnConfig {
-            server_addr: ctx.wc_server_addr.clone(),
-            server_port: ctx.wc_server_port,
-            protocol: ctx.protocol.clone(),
-            run_id: ctx.run_id.clone(),
-            proxy_info_map: self.proxy_info_map.clone(),
-            enc_key: self.encryption_key,
-            pool_id: -1,
-            auth_cfg: self.auth_cfg.clone(),
-            tls_enable: ctx.wc_tls_enable,
-            tls_server_name: ctx.wc_tls_server_name.clone(),
-            tls_ca_file: ctx.wc_tls_ca_file.clone(),
-            tls_use_system_ca: ctx.wc_tls_use_system_ca,
-            tls_cert_file: ctx.wc_tls_cert_file.clone(),
-            tls_key_file: ctx.wc_tls_key_file.clone(),
-            dns_server: ctx.wc_dns_server.clone(),
-            yamux: ctx.yamux.clone(),
-            quic_conn: quic_arg,
-            v2: ctx.v2,
-            oidc_client: self.oidc_client.clone(),
-            udp_packet_size: ctx.wc_udp_packet_size,
-            proxy_metrics: self.proxy_metrics.clone(),
-            client_auth_scopes: ctx.client_scopes.clone(),
-            server_auth_scopes: ctx.server_scopes.clone(),
-            disable_custom_tls_first_byte: ctx.wc_disable_custom_tls_first_byte,
-            keepalive_secs: ctx.wc_keepalive_secs,
-            kcp_dead_link: ctx.wc_kcp_dead_link,
-            kcp_liveness_probe: ctx.wc_kcp_liveness_probe,
-            kcp_sender_thread: ctx.wc_kcp_sender_thread,
-            bind_addr: ctx.wc_bind_addr.clone(),
-            proxy_url: ctx.wc_proxy_url.clone(),
-            dial_timeout_secs: ctx.wc_dial_timeout_secs,
-            xtcp_tx: self.xtcp_tx.clone(),
-            session_alive: ctx.session_alive.clone(),
-            udp_packet_codec: ctx.wc_udp_packet_codec.clone(),
-            spawned_counter: None,
-            #[cfg(feature = "vnet")]
-            vnet_tuns: self.vnet_tuns.clone(),
-            #[cfg(feature = "vnet")]
-            vnet_controller: self.vnet_controller.clone(),
-            #[cfg(feature = "vnet")]
-            vnet_tun_tx: self.vnet_tun_tx.clone(),
-        });
-        // Track the task so teardown can abort it: a standalone work conn
-        // owns its own connection to the server and must not outlive the
-        // session (Go frp closes work conns on control close via
-        // workConnManager).
-        //
-        // Reap finished handles here too, or a long-lived session
-        // accumulates one entry per ReqWorkConn (idle pool churn: ~1
-        // handle per pool slot per 10s; they would otherwise only free at
-        // teardown). The sweep runs before the push, so the just-spawned
-        // handle is never removed.
-        ctx.work_conn_handles.retain(|h| !h.is_finished());
-        ctx.work_conn_handles.push(handle);
+        let Some(session) = ctx.wc_session.as_ref().cloned() else {
+            return;
+        };
+        while ctx.work_conn_handles.try_join_next().is_some() {}
+        crate::work_conn::spawn_work_conn_into(
+            &mut ctx.work_conn_handles,
+            crate::work_conn::WorkConnConfig {
+                session,
+                pool_id: -1,
+                spawned_counter: None,
+            },
+        );
     }
 }
 /// Reclaim a stale XTCP entry whose NatHoleResp never arrived in time.

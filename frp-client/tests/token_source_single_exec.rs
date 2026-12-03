@@ -39,7 +39,7 @@
 //! * an accepted reload (same `[auth]`, a proxy added or moved) never rebuilds
 //!   `Service::auth_cfg`, so `auth.tokenSource` is not resolved again;
 //! * a reload that changes `[auth]` is refused before anything is applied by
-//!   `reload::auth_reload_refusal` (`frp-client/src/service/reload_apply.rs:120-123`,
+//!   `reload::auth_reload_refusal` (`frp-client/src/service/reload_apply.rs:138-141`,
 //!   `frp-client/src/reload.rs:30`/`:86`), so it cannot re-read either.
 //!
 //! Order matters: **the refused reload is last and its file is never rewritten

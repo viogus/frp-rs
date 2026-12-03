@@ -505,11 +505,7 @@ pub(super) async fn udp_port_has_other_owner(
     port: u16,
     exclude: &std::collections::HashSet<String>,
 ) -> bool {
-    state.proxy_manager.list().await.into_iter().any(|info| {
-        info.remote_port == Some(port)
-            && (info.proxy_type == "udp" || info.proxy_type == "sudp")
-            && !exclude.contains(&info.name)
-    })
+    state.proxy_manager.udp_port_has_other_owner(port, exclude)
 }
 
 /// Free the port mark of a registry entry that a superseding control's

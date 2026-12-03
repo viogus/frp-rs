@@ -774,6 +774,25 @@ impl Default for DialOptions {
 const DNS_QTYPE_A: u16 = 1;
 const DNS_QTYPE_AAAA: u16 = 28;
 
+/// Resolve `addr` (`host:port`, or a literal `SocketAddr`) using the process
+/// bounded positive-only 15s DNS cache.
+pub async fn resolve_peers_cached(addr: &str) -> io::Result<Vec<SocketAddr>> {
+    resolve::resolve_peers(addr).await
+}
+
+const MAX_DNS_UDP_CACHE_ENTRIES: usize = 256;
+const DNS_UDP_CACHE_TTL: Duration = Duration::from_secs(15);
+
+struct DnsUdpCacheEntry {
+    host: String,
+    dns_addr: SocketAddr,
+    resolved_at: std::time::Instant,
+    ip: String,
+}
+
+static DNS_UDP_CACHE: std::sync::Mutex<std::collections::VecDeque<DnsUdpCacheEntry>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
 /// Resolve a hostname to an IP address using a specific DNS server.
 ///
 /// Sends standard DNS A and AAAA queries over UDP concurrently and handles
@@ -801,6 +820,18 @@ pub async fn resolve_host_with_dns(host: &str, dns_server: &str) -> Result<Strin
         })?
     };
 
+    let now = std::time::Instant::now();
+    {
+        let cache = DNS_UDP_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.iter().rev().find(|e| {
+            e.host == host
+                && e.dns_addr == dns_addr
+                && now.saturating_duration_since(e.resolved_at) < DNS_UDP_CACHE_TTL
+        }) {
+            return Ok(entry.ip.clone());
+        }
+    }
+
     // Query A and AAAA concurrently. IPv4 is preferred — an A answer wins
     // even when AAAA also succeeds; only fall back to AAAA when A fails.
     // The AAAA query runs in a spawned task so an A success returns
@@ -810,7 +841,7 @@ pub async fn resolve_host_with_dns(host: &str, dns_server: &str) -> Result<Strin
     let aaaa_task =
         tokio::spawn(async move { dns_query(&host_for_aaaa, dns_addr, DNS_QTYPE_AAAA).await });
     let a_result = dns_query(host, dns_addr, DNS_QTYPE_A).await;
-    match a_result {
+    let resolved = match a_result {
         Ok(ip) => {
             aaaa_task.abort();
             Ok(ip)
@@ -819,7 +850,25 @@ pub async fn resolve_host_with_dns(host: &str, dns_server: &str) -> Result<Strin
             Ok(Ok(ip)) => Ok(ip),
             _ => Err(a_err),
         },
+    };
+    if let Ok(ref ip) = resolved {
+        let mut cache = DNS_UDP_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = cache
+            .iter()
+            .position(|e| e.host == host && e.dns_addr == dns_addr)
+        {
+            cache.remove(pos);
+        } else if cache.len() >= MAX_DNS_UDP_CACHE_ENTRIES {
+            cache.pop_front();
+        }
+        cache.push_back(DnsUdpCacheEntry {
+            host: host.to_string(),
+            dns_addr,
+            resolved_at: std::time::Instant::now(),
+            ip: ip.clone(),
+        });
     }
+    resolved
 }
 
 /// Send one DNS query for `qtype` (A or AAAA) to `dns_addr` over UDP and

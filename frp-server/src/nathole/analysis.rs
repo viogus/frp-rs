@@ -349,6 +349,10 @@ fn default_fallback() -> (RecommendBehavior, RecommendBehavior) {
 
 // --------------- Analyzer ---------------
 
+/// Hard upper bound on cached NAT feature records to prevent unbounded growth
+/// under distinct peer churn spikes.
+const MAX_ANALYZER_RECORDS: usize = 4_096;
+
 /// Central analyzer: stores scored behavior histories keyed by NAT feature hash.
 pub struct Analyzer {
     records: Mutex<HashMap<String, MakeHoleRecords>>,
@@ -374,9 +378,29 @@ impl Analyzer {
     ) -> (i32, i32, RecommendBehavior, RecommendBehavior) {
         let (mode, index) = {
             let mut records = self.records.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = records
-                .entry(key.to_string())
-                .or_insert_with(|| MakeHoleRecords::new(c_feature, v_feature));
+            let entry = if let Some(existing) = records.get_mut(key) {
+                existing
+            } else {
+                if records.len() >= MAX_ANALYZER_RECORDS {
+                    let now = Instant::now();
+                    let reserve = self.data_reserve_duration;
+                    records.retain(|_, r| now.duration_since(r.last_update_time) < reserve);
+                    while records.len() >= MAX_ANALYZER_RECORDS {
+                        if let Some(oldest_key) = records
+                            .iter()
+                            .min_by_key(|(_, r)| r.last_update_time)
+                            .map(|(k, _)| k.clone())
+                        {
+                            records.remove(&oldest_key);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                records
+                    .entry(key.to_string())
+                    .or_insert_with(|| MakeHoleRecords::new(c_feature, v_feature))
+            };
             entry.recommend()
         };
 
@@ -433,6 +457,19 @@ impl Analyzer {
 mod tests {
     use super::*;
     use crate::nathole::classify::classify_nat_feature;
+
+    #[test]
+    fn analyzer_bounds_records_at_cap() {
+        let analyzer = Analyzer::new(Duration::from_secs(3600));
+        let easy =
+            classify_nat_feature(&["1.2.3.4:1000".into(), "1.2.3.4:1000".into()], &[]).unwrap();
+        for i in 0..(MAX_ANALYZER_RECORDS + 32) {
+            let key = format!("peer-{i}");
+            analyzer.get_recommend_behaviors(&key, &easy, &easy);
+        }
+        let len = analyzer.records.lock().unwrap().len();
+        assert_eq!(len, MAX_ANALYZER_RECORDS);
+    }
 
     #[test]
     fn test_mode_0_both_easy() {

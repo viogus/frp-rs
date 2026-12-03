@@ -13,10 +13,11 @@
 //!   are observed, this may be the cause. No action item at this time
 //!   — tracked as a potential future compatibility concern.
 
+use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
 use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -576,6 +577,145 @@ pub async fn dial_quic_connection_with_params(
         }
     };
 
+    let quic_tls =
+        cached_quic_client_tls_config(ca_file, cert_file, key_file, skip_verify, use_system_ca)?;
+
+    let mut client_config = quinn::ClientConfig::new(quic_tls);
+    client_config.transport_config(Arc::new(build_quic_transport_config(&params)));
+
+    // Bind to the correct address family for the remote peer (IPv4 or IPv6).
+    let bind_addr = if remote.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let socket = std::net::UdpSocket::bind(bind_addr)?;
+    configure_quic_udp_socket(&socket);
+    let mut endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        None,
+        socket,
+        Arc::new(quinn::TokioRuntime),
+    )
+    .map_err(|e| io::Error::other(format!("quinn endpoint: {e}")))?;
+    endpoint.set_default_client_config(client_config);
+
+    let connecting = endpoint
+        .connect(remote, server_name)
+        .map_err(|e| io::Error::other(format!("quinn connect: {e}")))?;
+
+    // Bound the handshake like TCP dials (dial_server_timeout): on a
+    // blackholed server quinn's idle timeout (~30s) would otherwise hang the
+    // dial well past the 10s TCP bound. quinn's own handshake timers are
+    // untouched; only the pathological case is bounded.
+    let conn = match dial_timeout_secs {
+        Some(secs) => tokio::time::timeout(std::time::Duration::from_secs(secs), connecting)
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("QUIC dial timeout to {addr}"),
+                )
+            })?,
+        None => connecting.await,
+    };
+    let conn = conn.map_err(|e| io::Error::other(format!("quinn connecting: {e}")))?;
+
+    Ok(QuicConnection { conn })
+}
+
+/// Dial a QUIC connection on an existing UDP socket (XTCP QUIC data plane).
+///
+/// The socket that won the NAT hole punch is handed directly to quinn so the
+/// NAT mapping is preserved — matching Go frp v0.70.1's `quic.Dial` on the
+/// hole-punched UDP conn. TLS skips certificate verification
+/// (InsecureSkipVerify=true) because Go frp uses a runtime self-signed cert,
+/// and the ALPN is `frp`. Returns only the `QuicConnection` handle — used by
+/// the persistent XTCP tunnel session (Go `QUICTunnelSession.Init` dials
+/// without opening a stream).
+const MAX_QUIC_CLIENT_TLS_CACHE: usize = 16;
+
+static QUIC_CLIENT_TLS_CACHE: RwLock<
+    VecDeque<(
+        crate::transport::tls::ConnectorKey,
+        Arc<quinn::crypto::rustls::QuicClientConfig>,
+    )>,
+> = RwLock::new(VecDeque::new());
+
+fn cached_insecure_quic_client_config() -> io::Result<Arc<quinn::crypto::rustls::QuicClientConfig>>
+{
+    static CFG: OnceLock<Result<Arc<quinn::crypto::rustls::QuicClientConfig>, String>> =
+        OnceLock::new();
+    CFG.get_or_init(|| {
+        let verifier = std::sync::Arc::new(crate::transport::InsecureSkipVerify);
+        let mut tls_config = crate::transport::tls::client_config_builder()
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+        tls_config.alpn_protocols = vec![b"frp".to_vec()];
+        quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)
+            .map(Arc::new)
+            .map_err(|e| format!("QUIC TLS config: {e}"))
+    })
+    .clone()
+    .map_err(io::Error::other)
+}
+
+fn log_quic_insecure_skip_verify(skip_verify: bool) {
+    if skip_verify {
+        tracing::error!(
+            "QUIC TLS certificate verification is DISABLED (InsecureSkipVerify=true). \
+             All control and data-plane traffic is vulnerable to MITM attacks."
+        );
+    } else {
+        tracing::error!(
+            "QUIC TLS certificate verification is DISABLED (InsecureSkipVerify=true). \
+             All control and data-plane traffic is vulnerable to MITM attacks. \
+             Set tls.trusted_ca_file in config to enable verification."
+        );
+    }
+}
+
+fn cached_quic_client_tls_config(
+    ca_file: Option<&str>,
+    cert_file: Option<&str>,
+    key_file: Option<&str>,
+    skip_verify: bool,
+    use_system_ca: bool,
+) -> io::Result<Arc<quinn::crypto::rustls::QuicClientConfig>> {
+    let ca_file = crate::transport::tls::non_empty(ca_file);
+    let cert_file = crate::transport::tls::non_empty(cert_file);
+    let key_file = crate::transport::tls::non_empty(key_file);
+    let key = crate::transport::tls::cached_connector_key(
+        ca_file,
+        cert_file,
+        key_file,
+        skip_verify,
+        use_system_ca,
+    );
+    if !skip_verify
+        && !use_system_ca
+        && !key.has_ca()
+        && (cert_file.is_some() || key_file.is_some())
+    {
+        return Err(io::Error::other(
+            "QUIC: client certificate (mTLS) requires a CA file (tls_trusted_ca_file)",
+        ));
+    }
+    if skip_verify || (!use_system_ca && !key.has_ca()) {
+        log_quic_insecure_skip_verify(skip_verify);
+    }
+    if let Some(cached) = QUIC_CLIENT_TLS_CACHE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .rev()
+        .find(|(k, _)| k == &key)
+        .map(|(_, cfg)| cfg.clone())
+    {
+        return Ok(cached);
+    }
+
     let roots = crate::transport::build_root_store(ca_file)
         .map_err(|e| io::Error::other(format!("QUIC TLS roots: {e}")))?;
 
@@ -588,10 +728,6 @@ pub async fn dial_quic_connection_with_params(
     // same precedence the stream transports use.
     let mut tls_config = if skip_verify {
         let verifier = std::sync::Arc::new(crate::transport::InsecureSkipVerify);
-        tracing::error!(
-            "QUIC TLS certificate verification is DISABLED (InsecureSkipVerify=true). \
-             All control and data-plane traffic is vulnerable to MITM attacks."
-        );
         crate::transport::tls::client_config_builder()
             .dangerous()
             .with_custom_certificate_verifier(verifier)
@@ -647,11 +783,6 @@ pub async fn dial_quic_connection_with_params(
             ));
         }
         let verifier = std::sync::Arc::new(crate::transport::InsecureSkipVerify);
-        tracing::error!(
-            "QUIC TLS certificate verification is DISABLED (InsecureSkipVerify=true). \
-             All control and data-plane traffic is vulnerable to MITM attacks. \
-             Set tls.trusted_ca_file in config to enable verification."
-        );
         crate::transport::tls::client_config_builder()
             .dangerous()
             .with_custom_certificate_verifier(verifier)
@@ -660,82 +791,30 @@ pub async fn dial_quic_connection_with_params(
 
     tls_config.alpn_protocols = vec![b"frp".to_vec()];
 
-    let quic_tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)
-        .map_err(|e| io::Error::other(format!("QUIC TLS config: {e}")))?;
-
-    let mut client_config = quinn::ClientConfig::new(Arc::new(quic_tls));
-    client_config.transport_config(Arc::new(build_quic_transport_config(&params)));
-
-    // Bind to the correct address family for the remote peer (IPv4 or IPv6).
-    let bind_addr = if remote.is_ipv6() {
-        "[::]:0"
-    } else {
-        "0.0.0.0:0"
-    };
-    let socket = std::net::UdpSocket::bind(bind_addr)?;
-    configure_quic_udp_socket(&socket);
-    let mut endpoint = quinn::Endpoint::new(
-        quinn::EndpointConfig::default(),
-        None,
-        socket,
-        Arc::new(quinn::TokioRuntime),
-    )
-    .map_err(|e| io::Error::other(format!("quinn endpoint: {e}")))?;
-    endpoint.set_default_client_config(client_config);
-
-    let connecting = endpoint
-        .connect(remote, server_name)
-        .map_err(|e| io::Error::other(format!("quinn connect: {e}")))?;
-
-    // Bound the handshake like TCP dials (dial_server_timeout): on a
-    // blackholed server quinn's idle timeout (~30s) would otherwise hang the
-    // dial well past the 10s TCP bound. quinn's own handshake timers are
-    // untouched; only the pathological case is bounded.
-    let conn = match dial_timeout_secs {
-        Some(secs) => tokio::time::timeout(std::time::Duration::from_secs(secs), connecting)
-            .await
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("QUIC dial timeout to {addr}"),
-                )
-            })?,
-        None => connecting.await,
-    };
-    let conn = conn.map_err(|e| io::Error::other(format!("quinn connecting: {e}")))?;
-
-    Ok(QuicConnection { conn })
+    let quic_tls = Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)
+            .map_err(|e| io::Error::other(format!("QUIC TLS config: {e}")))?,
+    );
+    let mut cache = QUIC_CLIENT_TLS_CACHE
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    if !cache.iter().any(|(k, _)| k == &key) {
+        if cache.len() >= MAX_QUIC_CLIENT_TLS_CACHE {
+            cache.pop_front();
+        }
+        cache.push_back((key, quic_tls.clone()));
+    }
+    Ok(quic_tls)
 }
 
-/// Dial a QUIC connection on an existing UDP socket (XTCP QUIC data plane).
-///
-/// The socket that won the NAT hole punch is handed directly to quinn so the
-/// NAT mapping is preserved — matching Go frp v0.70.1's `quic.Dial` on the
-/// hole-punched UDP conn. TLS skips certificate verification
-/// (InsecureSkipVerify=true) because Go frp uses a runtime self-signed cert,
-/// and the ALPN is `frp`. Returns only the `QuicConnection` handle — used by
-/// the persistent XTCP tunnel session (Go `QUICTunnelSession.Init` dials
-/// without opening a stream).
 pub async fn quic_dial_conn_on_socket(
     socket: std::net::UdpSocket,
     remote: SocketAddr,
     server_name: &str,
     params: QuicTransportParams,
 ) -> io::Result<QuicConnection> {
-    // No CA on a hole-punched peer socket: skip certificate verification
-    // (InsecureSkipVerify=true), matching Go frp's auto-generated certs.
-    let verifier = std::sync::Arc::new(crate::transport::InsecureSkipVerify);
-    let mut tls_config = crate::transport::tls::client_config_builder()
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
-
-    tls_config.alpn_protocols = vec![b"frp".to_vec()];
-
-    let quic_tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)
-        .map_err(|e| io::Error::other(format!("QUIC TLS config: {e}")))?;
-
-    let mut client_config = quinn::ClientConfig::new(Arc::new(quic_tls));
+    let quic_tls = cached_insecure_quic_client_config()?;
+    let mut client_config = quinn::ClientConfig::new(quic_tls);
     client_config.transport_config(Arc::new(build_quic_transport_config(&params)));
 
     configure_quic_udp_socket(&socket);
@@ -1034,5 +1113,20 @@ mod tests {
         // IP-literal addresses keep working without DNS.
         let addr: SocketAddr = "127.0.0.1:7000".parse().expect("IP literal parses");
         assert!(addr.ip().is_loopback());
+    }
+
+    #[test]
+    fn quic_client_tls_cache_normalizes_empty_paths() {
+        let cfg_none = cached_quic_client_tls_config(None, None, None, true, false)
+            .expect("skip_verify with None paths succeeds");
+        let cfg_empty = cached_quic_client_tls_config(Some(""), Some(""), Some(""), true, false)
+            .expect("skip_verify with empty string paths matches None");
+        assert!(Arc::ptr_eq(&cfg_none, &cfg_empty));
+
+        // mTLS check with empty strings + no CA behaves identically to None (no error).
+        let cfg_mtls_empty =
+            cached_quic_client_tls_config(Some(""), Some(""), Some(""), false, false)
+                .expect("empty cert/key paths should not trigger mTLS-without-CA error");
+        assert!(!Arc::ptr_eq(&cfg_none, &cfg_mtls_empty));
     }
 }
