@@ -979,9 +979,9 @@ mod tests {
                 let nib = fec.nibble_table(pi, di);
                 let lo: &[u8; 16] = nib[..16].try_into().expect("lo half is 16 bytes");
                 let hi: &[u8; 16] = nib[16..].try_into().expect("hi half is 16 bytes");
-                let mut got = vec![0u8; len];
+                let mut got = vec![0x55u8; len];
                 // SAFETY: AVX2 verified immediately above; lengths equal.
-                unsafe { xor_mul_avx2(&mut got, &src, lo, hi) };
+                unsafe { xor_mul_avx2::<true>(&mut got, &src, lo, hi) };
                 let mut want = vec![0u8; len];
                 for (w, &b) in want.iter_mut().zip(src.iter()) {
                     *w = table[b as usize];
@@ -993,7 +993,7 @@ mod tests {
                 let mut long = vec![0u8; len];
                 long.extend_from_slice(&[0xAAu8; 5]);
                 // SAFETY: as above; `xor_mul_avx2` bounds itself with min().
-                unsafe { xor_mul_avx2(&mut long, &src, lo, hi) };
+                unsafe { xor_mul_avx2::<false>(&mut long, &src, lo, hi) };
                 assert_eq!(&long[..len], &want[..], "prefix len {len}");
                 assert!(
                     long[len..].iter().all(|&b| b == 0xAA),
