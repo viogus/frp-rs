@@ -159,7 +159,7 @@ impl Service {
 
                                                         ..Default::default()
                                                         };
-                                                        match mux::server_mux(tls_stream, &mux_cfg, accept_deadline).await {
+                                                        match mux::server_mux(IoStream::Tls(Box::new(tls_stream), addr), &mux_cfg, accept_deadline).await {
                                                             Ok((control_stream, incoming)) => {
                                                                 let mut io = IoStream::Yamux(control_stream);
                                                                 tracing::info!(addr = ?addr, "Yamux over WS+TLS session established for {:?}", addr);

@@ -2865,7 +2865,8 @@ fi
 # ---------------------------------------------------------------- sizes
 if [ "${1:-}" = "--sizes" ]; then
   hdr "Release binary sizes (slow — builds)"
-  cargo build --release -p frps -p frpc >/dev/null 2>&1
+  cargo build --release -p frps >/dev/null 2>&1
+  cargo build --release -p frpc >/dev/null 2>&1
   for b in frps frpc; do
     f="target/release/$b"
     [ -f "$f" ] && printf '  %-6s %s\n' "$b" "$(du -h "$f" | cut -f1)"

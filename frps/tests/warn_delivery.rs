@@ -161,14 +161,17 @@ const SERVER_KEY: &str = "tls_enable has no effect on the server";
 /// * the config's **shape** — a config that writes `[web_server]` (every
 ///   `frps_config` shape) gets three dashboard records in a build that compiles
 ///   the feature (`Dashboard web UI starting on …`, `Dashboard: no admin auth
-///   configured …`, `Dashboard listening on …`); one that does not (every
-///   `frps_config_server_tls` shape) gets none. The seven shared records are
-///   `frps (Rust) v0.71.0 starting...`, `no existing store file, starting
-///   fresh`, `frps starting on …`, `No TLS cert files configured —
-///   auto-generating …`, `SIGUSR1 reload ready`, `TLS enabled with
-///   auto-generated …`, `frps listener started on …`; the warning a row counts
-///   is one more (first on `-c`; on `--config-dir` second, after the `starting 1
-///   services from config directory` line that replaces nothing).
+///   configured …`, `Dashboard listening on …`), plus `no existing store file,
+///   starting fresh` from `Self::init_store` (`STORE_INIT_EXTRA`, emitted in
+///   every `dashboard` build regardless of whether `[web_server]` is present);
+///   a config that does not write `[web_server]` (every `frps_config_server_tls`
+///   shape) gets no `[web_server]` dashboard records. The six shared records are
+///   `frps (Rust) v0.71.0 starting...`, `frps starting on …`, `No TLS cert
+///   files configured — auto-generating …`, `SIGUSR1 reload ready`, `TLS
+///   enabled with auto-generated …`, `frps listener started on …`; the warning
+///   a row counts is one more (first on `-c`; on `--config-dir` second, after
+///   the `starting 1 services from config directory` line that replaces
+///   nothing).
 /// * the **features compiled in** — `profiling` adds one record (the SIGUSR2
 ///   handler's `SIGUSR2 profiling ready (pid=…)`, `frps/src/main.rs`), so every
 ///   shape is one higher under `--all-features`.
@@ -178,7 +181,14 @@ const SERVER_KEY: &str = "tls_enable has no effect on the server";
 /// and both addends in the message. That is the point — the set was previously
 /// uncounted, so an emit-site mutant that appended a **second well-formed
 /// `warn!`** left the whole lane green.
-const BOOT_RECORDS_BASE: usize = 7;
+const BOOT_RECORDS_BASE: usize = 6;
+/// The extra startup record `Self::init_store` emits (`no existing store file,
+/// starting fresh`) in builds that compile `dashboard` (every shape, regardless
+/// of whether `[web_server]` is configured).
+#[cfg(feature = "dashboard")]
+const STORE_INIT_EXTRA: usize = 1;
+#[cfg(not(feature = "dashboard"))]
+const STORE_INIT_EXTRA: usize = 0;
 /// The extra records a build that compiles `profiling` emits: the SIGUSR2
 /// handler's ready record (measured once per process, in every shape).
 #[cfg(feature = "profiling")]
@@ -195,21 +205,22 @@ const DASHBOARD_EXTRA: usize = 0;
 /// config is unchanged: `main.rs` logs `SIGUSR1: config reloaded: no changes
 /// detected`. The re-emitted diagnostic a reload row counts is its own extra
 /// `want`, so it is not in here. Measured with the same harness run (the flat
-/// lane: its capture totals 8 before the signal and 9 after).
+/// lane: its capture totals 8 before the signal and 9 after when `dashboard` is
+/// compiled in, or 7 before and 8 after without `dashboard`).
 const RELOAD_EXTRA_RECORDS: usize = 1;
 
 /// The `-c` boot baseline for tests whose config writes **no** `[web_server]`
 /// section (`frps_config_server_tls` shapes).
 fn boot_records_no_dashboard() -> usize {
-    BOOT_RECORDS_BASE + PROFILING_EXTRA
+    BOOT_RECORDS_BASE + STORE_INIT_EXTRA + PROFILING_EXTRA
 }
 
 /// The `-c` boot baseline for tests whose config writes `[web_server]`: the
-/// shape's three dashboard records when the feature is compiled in, plus the
-/// profiling record when that one is. The two are independent, so this is the
-/// sum, not a choice.
+/// store-init and three dashboard records when the feature is compiled in, plus
+/// the profiling record when that one is. The two are independent, so this is
+/// the sum, not a choice.
 fn boot_records_with_dashboard() -> usize {
-    BOOT_RECORDS_BASE + DASHBOARD_EXTRA + PROFILING_EXTRA
+    BOOT_RECORDS_BASE + STORE_INIT_EXTRA + DASHBOARD_EXTRA + PROFILING_EXTRA
 }
 
 /// The record count a complete capture of this shape must reach, for
@@ -239,13 +250,13 @@ fn capture_floor(warning: bool, web: bool) -> usize {
 /// Measured: 11 records for this shape under `--all-features` versus 12 for the
 /// same shape on `-c`.
 fn boot_records_with_dashboard_config_dir() -> usize {
-    BOOT_RECORDS_BASE + DASHBOARD_EXTRA
+    BOOT_RECORDS_BASE + STORE_INIT_EXTRA + DASHBOARD_EXTRA
 }
 
 /// [`boot_records_flat_tls_enable`] for the `--config-dir` startup path (no
 /// profiling record — see [`boot_records_with_dashboard_config_dir`]).
 fn boot_records_flat_tls_enable_config_dir() -> usize {
-    BOOT_RECORDS_BASE
+    BOOT_RECORDS_BASE + STORE_INIT_EXTRA
 }
 
 /// [`capture_floor`] for the `--config-dir` startup paths. The `web` shape owes

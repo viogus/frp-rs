@@ -26,7 +26,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use aes::Aes128;
+use aes::Aes128Enc;
 
 pub trait AsyncReadWriteUnpin: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncReadWriteUnpin for T {}
@@ -57,17 +57,17 @@ pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
 /// the corresponding ciphertext byte is shifted into the feedback register.
 /// When all 16 keystream bytes are consumed, the feedback register (now filled
 /// with 16 bytes of ciphertext) is re-encrypted to produce the next keystream.
-struct CfbState {
-    aes: Aes128,
+pub(crate) struct CfbState {
+    aes: Aes128Enc,
     feedback: [u8; 16],  // feedback register (IV initially, then ciphertext)
     keystream: [u8; 16], // current 16-byte keystream block
     used: usize,         // how many keystream bytes consumed (0..16)
 }
 
 impl CfbState {
-    fn new(key: &[u8; 16], iv: &[u8; 16]) -> Self {
+    pub(crate) fn new(key: &[u8; 16], iv: &[u8; 16]) -> Self {
         use aes::cipher::{BlockCipherEncrypt, KeyInit};
-        let aes = Aes128::new_from_slice(key).expect("AES-128 key must be 16 bytes");
+        let aes = Aes128Enc::new_from_slice(key).expect("AES-128 key must be 16 bytes");
         let mut state = CfbState {
             aes,
             feedback: *iv,
@@ -81,7 +81,7 @@ impl CfbState {
     }
 
     /// Refill the keystream by encrypting the current feedback register.
-    #[inline]
+    #[inline(always)]
     fn refill(&mut self) {
         use aes::cipher::BlockCipherEncrypt;
         self.keystream = self.feedback;
@@ -89,8 +89,8 @@ impl CfbState {
         self.used = 0;
     }
 
-    #[inline]
-    fn encrypt(&mut self, data: &mut [u8]) {
+    #[inline(always)]
+    pub(crate) fn encrypt(&mut self, data: &mut [u8]) {
         let n = data.len();
         let mut i = 0;
         while i < n {
@@ -127,8 +127,13 @@ impl CfbState {
         }
     }
 
-    #[inline]
-    fn decrypt(&mut self, data: &mut [u8]) {
+    // Single-block loop kept intentionally under `-Oz`: empirically, calling
+    // `BlockCipherEncrypt::encrypt_blocks` (8-block batch) regressed 64 KiB
+    // decrypt throughput by `-49.1%` (`1.32 GiB/s -> 691 MiB/s` on Apple
+    // arm64) because `aes 0.9.4` `aarch64_aes::batch_enc_round` is not
+    // `#[inline]` and spills NEON registers under `minsize`.
+    #[inline(always)]
+    pub(crate) fn decrypt(&mut self, data: &mut [u8]) {
         let n = data.len();
         let mut i = 0;
         while i < n {
@@ -1209,7 +1214,10 @@ mod tests {
     fn cfb_block_wise_matches_reference_decrypt() {
         let key = [7u8; 16];
         let iv = [0x11u8; 16];
-        for size in [0usize, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 255, 4096] {
+        for size in [
+            0usize, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 143, 144, 145, 255, 256,
+            257, 272, 273, 4096, 65536,
+        ] {
             let mut data = vec![0u8; size];
             fill_pattern(&mut data, size as u64 + 99);
             let mut got = data.clone();
@@ -1232,6 +1240,8 @@ mod tests {
             &[16, 16, 16],
             &[7, 9, 100, 3, 4096],
             &[33, 33, 33],
+            &[16, 128, 127, 256, 144, 17, 513],
+            &[15, 1, 256, 129, 1, 15, 1024],
         ];
         for chunks in splits {
             let total: usize = chunks.iter().sum();

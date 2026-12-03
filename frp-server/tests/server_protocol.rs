@@ -750,7 +750,7 @@ async fn test_login_via_websocket() {
 // (frp-server/tests/server_protocol.rs:782 in this tree), because frp-server's
 // `tls` feature is what builds the acceptor (frp-server/src/service.rs:747) and
 // the `not(feature = "tls")` handler only warns `TLS connection from {} but TLS
-// feature not enabled` and drops (frp-server/src/handlers/transport.rs:669).
+// feature not enabled` and drops (frp-server/src/handlers/transport.rs:671).
 // With `--no-default-features --features tls`, this case is 1 passed / 0
 // failed.
 #[cfg(feature = "tls")]
