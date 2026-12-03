@@ -617,8 +617,9 @@ fn flush_reaches_the_inner_stream_after_draining_a_partial_frame() {
 /// Real TCP pair with a small SO_SNDBUF on the writer side: the first
 /// writev of a multi-MiB frame can only accept a few KiB, so the partial
 /// write → retention → drain → completion → re-poll sequence is hit
-/// deterministically. The peer must receive EXACTLY ONE unmasked server
-/// frame.
+/// deterministically. Because `WsByteStream` clamps outgoing frames at
+/// `MAX_WS_FRAME_PAYLOAD` (65,664 B), the peer must receive exact back-to-back
+/// unmasked server frames (63 × 65,664 B + 1 × 57,472 B) with zero duplicate bytes.
 #[tokio::test]
 async fn ws_partial_write_drain_does_not_duplicate_payload() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -639,8 +640,11 @@ async fn ws_partial_write_drain_does_not_duplicate_payload() {
     let mut ws = WsByteStream::from_raw(Box::new(IoStream::Tcp(server)), false);
 
     let payload = vec![0x5au8; 4 * 1024 * 1024];
-    // 4 MiB > 65535 → 10-byte extended-length header (0x82, 127, u64 len).
-    let expect_total = 10 + payload.len();
+    let max_frame = MAX_WS_FRAME_PAYLOAD as usize;
+    let full_frames = payload.len() / max_frame;
+    let rem = payload.len() % max_frame;
+    // Each full 65,664 B frame uses a 10-byte extended header; the 57,472 B tail uses 4 bytes.
+    let expect_total = full_frames * (10 + max_frame) + if rem > 0 { 4 + rem } else { 0 };
     let wire_payload = payload.clone();
 
     let writer = tokio::spawn(async move {
@@ -680,18 +684,53 @@ async fn ws_partial_write_drain_does_not_duplicate_payload() {
     assert_eq!(
         received.len(),
         expect_total,
-        "peer received {} bytes; expected exactly one frame ({} bytes) — \
+        "peer received {} bytes; expected clamped frames ({} bytes) — \
          the payload was sent more than once",
         received.len(),
         expect_total
     );
-    // The single frame must parse as the exact unmasked server frame.
-    assert_eq!(received[..2], [0x82, 127], "FIN+BINARY, extended length");
-    assert_eq!(
-        u64::from_be_bytes(received[2..10].try_into().unwrap()),
-        payload.len() as u64
-    );
-    assert_eq!(&received[10..], &payload[..]);
+
+    // Walk every RFC 6455 unmasked server frame and verify payload parity.
+    let mut off = 0usize;
+    let mut decoded = Vec::with_capacity(payload.len());
+    let mut frame_idx = 0usize;
+    while off < received.len() {
+        assert_eq!(
+            received[off], 0x82,
+            "FIN+BINARY opcode at frame {frame_idx}"
+        );
+        let len_code = received[off + 1];
+        assert_eq!(len_code & 0x80, 0, "server frames must be unmasked");
+        let (frame_len, hdr_len) = match len_code & 0x7f {
+            126 => (
+                u16::from_be_bytes(received[off + 2..off + 4].try_into().unwrap()) as usize,
+                4usize,
+            ),
+            127 => (
+                u64::from_be_bytes(received[off + 2..off + 10].try_into().unwrap()) as usize,
+                10usize,
+            ),
+            n => (n as usize, 2usize),
+        };
+        assert!(
+            frame_len <= max_frame,
+            "frame {frame_idx} exceeded cap: {frame_len}"
+        );
+        if frame_idx < full_frames {
+            assert_eq!(hdr_len, 10);
+            assert_eq!(frame_len, max_frame);
+        } else {
+            assert_eq!(hdr_len, 4);
+            assert_eq!(frame_len, rem);
+        }
+        let body_start = off + hdr_len;
+        decoded.extend_from_slice(&received[body_start..body_start + frame_len]);
+        off = body_start + frame_len;
+        frame_idx += 1;
+    }
+    assert_eq!(frame_idx, full_frames + usize::from(rem > 0));
+    assert_eq!(off, received.len());
+    assert_eq!(decoded, payload);
 }
 
 /// The poll_flush drain-completion arm must set `drain_completed` so the
@@ -1729,4 +1768,83 @@ fn ws_read_close_reply_partial_write_then_eof() {
         Poll::Ready(Ok(()))
     ));
     assert_eq!(*written.lock().unwrap(), vec![0x88, 0x02, 0x03, 0xe8]);
+}
+
+/// Oversized `poll_write` and `poll_write_vectored` calls (> MAX_WS_FRAME_PAYLOAD)
+/// must clamp each emitted WebSocket frame to `MAX_WS_FRAME_PAYLOAD` rather than
+/// sending an oversized frame the peer rejects, and reclaim idle `write_buf` slab memory.
+#[tokio::test]
+async fn ws_oversized_poll_write_and_vectored_clamp_to_max_frame_payload() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (client_tcp, server_tcp) = tcp_socket_pair().await;
+    let mut client = WsByteStream::from_raw(Box::new(client_tcp), true);
+    let mut server = WsByteStream::from_raw(Box::new(server_tcp), false);
+
+    let payload: Vec<u8> = (0usize..200_000)
+        .map(|i| (i.wrapping_mul(31)) as u8)
+        .collect();
+    let expected = payload.clone();
+
+    let srv_task = tokio::spawn(async move {
+        let mut received = Vec::with_capacity(expected.len() * 2);
+        let mut buf = vec![0u8; 32 * 1024];
+        while received.len() < expected.len() * 2 {
+            let n = server.read(&mut buf).await.unwrap();
+            assert!(n > 0, "unexpected EOF reading oversized WS frames");
+            received.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(&received[..expected.len()], expected.as_slice());
+        assert_eq!(&received[expected.len()..], expected.as_slice());
+
+        // Echo back in one >MAX_WS_FRAME_PAYLOAD write + vectored write (server mode).
+        server.write_all(&expected).await.unwrap();
+        let half = expected.len() / 2;
+        let mut off = 0usize;
+        while off < expected.len() {
+            let s1 = &expected[off..off.max(half).min(expected.len())];
+            let s2 = &expected[off.max(half)..expected.len()];
+            let n = server
+                .write_vectored(&[IoSlice::new(s1), IoSlice::new(s2)])
+                .await
+                .unwrap();
+            assert!(n > 0);
+            off += n;
+        }
+        server.flush().await.unwrap();
+        assert_eq!(
+            server.write_buf.capacity(),
+            0,
+            "drained server vectored WsByteStream must not retain write_buf"
+        );
+    });
+
+    // 1. Plain write_all > MAX_WS_FRAME_PAYLOAD (client mode).
+    client.write_all(&payload).await.unwrap();
+    // 2. Vectored write_vectored > MAX_WS_FRAME_PAYLOAD in first slice (client mode).
+    let mut off = 0usize;
+    while off < payload.len() {
+        let split = (off + payload.len() / 2).min(payload.len());
+        let n = client
+            .write_vectored(&[
+                IoSlice::new(&payload[off..split]),
+                IoSlice::new(&payload[split..]),
+            ])
+            .await
+            .unwrap();
+        assert!(n > 0);
+        off += n;
+    }
+    client.flush().await.unwrap();
+    assert!(
+        client.write_buf.capacity() <= MAX_WS_FRAME_PAYLOAD as usize + 1024,
+        "client write_buf capacity {} exceeded bounded cap",
+        client.write_buf.capacity()
+    );
+
+    let mut back = vec![0u8; payload.len() * 2];
+    client.read_exact(&mut back).await.unwrap();
+    assert_eq!(&back[..payload.len()], payload.as_slice());
+    assert_eq!(&back[payload.len()..], payload.as_slice());
+    srv_task.await.unwrap();
 }

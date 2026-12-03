@@ -2564,14 +2564,23 @@ where
     Ok(IoStream::WebSocket(ws))
 }
 
-/// Serve buffered bytes from `pre_read` starting at `pos`.
+/// Serve buffered bytes from `pre_read` starting at `pos`, dropping the buffer
+/// once exhausted so long-lived connections retain 0 B.
 /// Returns `true` if bytes were served from the buffer, `false` if exhausted.
-pub(crate) fn poll_pre_read(pre_read: &[u8], pos: &mut usize, buf: &mut ReadBuf<'_>) -> bool {
+pub(crate) fn poll_pre_read(
+    pre_read: &mut Vec<u8>,
+    pos: &mut usize,
+    buf: &mut ReadBuf<'_>,
+) -> bool {
     if *pos < pre_read.len() {
         let remaining = &pre_read[*pos..];
         let n = remaining.len().min(buf.remaining());
         buf.put_slice(&remaining[..n]);
         *pos += n;
+        if *pos >= pre_read.len() {
+            *pre_read = Vec::new();
+            *pos = 0;
+        }
         true
     } else {
         false
@@ -2604,7 +2613,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for PreReadStream<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if poll_pre_read(&this.pre_read, &mut this.pos, buf) {
+        if poll_pre_read(&mut this.pre_read, &mut this.pos, buf) {
             return Poll::Ready(Ok(()));
         }
         Pin::new(&mut this.inner).poll_read(cx, buf)

@@ -426,6 +426,22 @@ This is a code-path audit: neither Go symptom was reproduced here, because the
 busy-loop argument is a reachability one (no caller can spin) and the
 blocked-write finding is a *missing* mechanism (no deadline exists to test).
 
+## Patch: small-frame `body_pool` threshold & `Chunks` tail coalescing
+
+When a peer emits bursts of small (< 4096 B) yamux frames (SSH keystrokes,
+DNS packets, HTTP/2 control frames), drawing 64 KiB `body_pool` buffers for
+each tiny frame or holding one `Vec<u8>` + `VecDeque<Chunk>` entry per frame
+amplifies per-stream RSS:
+
+- `src/frame/io.rs`: bypass `body_pool.pop()` when `body_len < 4096`,
+  allocating exact-size `vec![0u8; body_len]` instead.
+- `src/connection/stream.rs`: return drained buffers to `body_pool` only when
+  `buf.capacity() >= 4096 && buf.capacity() <= self.config.split_send_size`, so
+  small exact-size allocations never displace pooled 64 KiB slabs.
+- `src/chunks.rs`: coalesce small incoming chunks (`<= 4096` bytes) into the
+  tail `Chunk` up to `16 KiB` total vector length, and shrink `seq` back toward
+  `16` when drained after exceeding capacity `64`.
+
 ## Minor deviations (not patches)
 
 - `frame::header::internal_error()` / `Frame::internal_error()` (GoAway
@@ -498,8 +514,9 @@ difference, by file:
 | `src/connection.rs` | — | per-stream RST on inbound cap; exact outbound-ACK counter; threads the body pool into `Active`/`frame::Writer`; `new_split` + driver-owned `Writer` with burst flush (`poll_writes`, `writer_needs_flush`, `reply_in_flight`) |
 | `src/connection/stream/flow_control.rs` | 210 | receive-window cap clamp; seed-RTT growth gate (`window_growth_gate_open`) |
 | `src/lib.rs` | 101 | `max_stream_receive_window` + setter; `window_growth_seed_rtt` + accessors, `WINDOW_GROWTH_SEED_RTT`, `Config::default()` seed; `web_time::Duration` import; clause additions inside upstream's `#[cfg(test)] impl Arbitrary for Config` (repair #3 above) |
-| `src/frame/io.rs` | — | `Io` split into `Reader`/`Writer`; pooled read/write bodies (`vec![0u8; len]` + `ZERO_CHUNK` slab fill under `opt-level = "z"`), `split_send_size` field, body return at `WriteState::Body` completion; `poll_finish_current`/`poll_send_frame`/`poll_flush_io` |
-| `src/connection/stream.rs` | — | body-pool field + `poll_write` reuse + immediate `poll_read` consumed-chunk return; test call site gains the pool (repair #2 above) |
+| `src/frame/io.rs` | — | `Io` split into `Reader`/`Writer`; pooled read/write bodies (`body_len >= 4096` threshold, `vec![0u8; len]` + `ZERO_CHUNK` slab fill under `opt-level = "z"`), `split_send_size` field, body return at `WriteState::Body` completion; `poll_finish_current`/`poll_send_frame`/`poll_flush_io` |
+| `src/chunks.rs` | — | coalesce small (`<= 4096 B`) incoming chunks up to `16 KiB` per tail `Chunk`; shrink drained `VecDeque` capacity > 64 back to 16; unit tests |
+| `src/connection/stream.rs` | — | body-pool field + `poll_write` reuse + immediate `poll_read` consumed-chunk return (`capacity >= 4096`); test call site gains the pool (repair #2 above) |
 | `src/connection/closing.rs` | — | takes ownership of the `frame::Writer` transferred from `Active` and drains it (`poll_drain`) |
 | `src/frame/header.rs` | 4 | `#[allow(dead_code)]` on `internal_error()` |
 | `src/frame.rs` | 4 | same, on `Frame::internal_error()` |

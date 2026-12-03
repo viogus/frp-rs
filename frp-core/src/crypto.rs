@@ -466,7 +466,16 @@ impl AeadStream {
                     return Poll::Ready(Ok(false)); // clean EOF at frame boundary
                 }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => {
+                    if !self.read.header_have
+                        && self.read.read_filled == 0
+                        && self.read.buf.capacity() > 4096
+                    {
+                        self.read.buf.clear();
+                        self.read.buf.shrink_to(1024);
+                    }
+                    return Poll::Pending;
+                }
             }
         }
         let header = self.read.header_buf;
@@ -772,7 +781,11 @@ impl AsyncWrite for AeadStream {
         let this = &mut *self;
         // Flush any pending write data first
         match this.poll_flush_pending(cx) {
-            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Ok(())) => {
+                if this.write.pending.capacity() > 8192 {
+                    this.write.pending.shrink_to(1024);
+                }
+            }
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Pending => return Poll::Pending,
         }

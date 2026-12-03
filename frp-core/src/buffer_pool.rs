@@ -8,7 +8,7 @@
 //! guard per connection (reused across all chunks of that bridge), and
 //! concurrent releases during connection churn must not serialize on a
 //! mutex). Fixed capacity:
-//! `MAX_POOLED_BUFFERS` (128, env-overridable via `FRP_BRIDGE_POOL_MAX`).
+//! `MAX_POOLED_BUFFERS` (128 with `tls`, 32 without, env-overridable).
 //! Excess buffers are dropped.
 
 use crossbeam_queue::ArrayQueue;
@@ -22,11 +22,11 @@ use std::sync::LazyLock;
 /// window-credit hand-off per chunk. The derived split is capped at 64 KiB,
 /// which leaves the 12-byte frame header inside the WebSocket transport's
 /// 65664-byte read limit (65548 of 65664 at 64 KiB), so anything above 64 KiB
-/// does not buy more frames. It is also **not** harmless: with
-/// `tcpMux` off, a WebSocket connection writes one transport frame per bridge
-/// chunk, and above 64 KiB the peer rejects it ("WS frame too large") and drops
-/// the session — keep `FRP_BRIDGE_BUF_KB` at or below 64 on `ws`/`wss` unless
-/// `tcpMux` is on.
+/// does not buy more frames. On `ws`/`wss` without `tcpMux`, `WsByteStream`
+/// clamps outgoing frames at `MAX_WS_FRAME_PAYLOAD` (65664 bytes), splitting
+/// larger writes across multiple RFC 6455 binary frames so larger
+/// `FRP_BRIDGE_BUF_KB` values or incompressible Snappy chunks never trigger a
+/// peer "WS frame too large" rejection.
 ///
 /// Measured on a 4-vCPU Linux VM against Go frp v0.72.0, five interleaved
 /// pairs of the same binary with only this knob changing: `tcpMux` + TLS
@@ -81,7 +81,7 @@ fn resolve_buffer_size(raw: Option<&str>) -> usize {
 
 /// Maximum number of buffers to retain in the pool.
 ///
-/// Default 128 (8 MiB of 64 KiB buffers); override via
+/// Default 128 (`tls` on, 8 MiB of 64 KiB buffers) or 32 (`!tls`); override via
 /// `FRP_BRIDGE_POOL_MAX` (capped at 4096). 32 was too small under high
 /// connection churn — excess buffers were dropped and re-allocated. The
 /// retained bytes scale with `FRP_BRIDGE_BUF_KB`: 128 x 64 KiB is the default
@@ -98,7 +98,7 @@ static MAX_POOLED_BUFFERS: LazyLock<usize> = LazyLock::new(|| {
         // Lower bound 4: a 0-capacity ArrayQueue drops every buffer and the
         // pool degrades to per-bridge allocation.
         .filter(|n| *n >= 4 && *n <= 4096)
-        .unwrap_or(128)
+        .unwrap_or(if cfg!(feature = "tls") { 128 } else { 32 })
 });
 
 /// A pool of reusable `Vec<u8>` buffers.
@@ -149,6 +149,49 @@ impl BufferPool {
 /// Global buffer pool instance shared across all bridge calls.
 pub static BUFFER_POOL: LazyLock<BufferPool> = LazyLock::new(BufferPool::default);
 
+/// Two-slot per-worker-thread LIFO cache in front of [`BUFFER_POOL`], eliminating
+/// cross-core atomic CAS contention on `PoolGuard::acquire`/`drop` under normal
+/// chunked traffic while capping retained per-thread memory to `2 * BUFFER_SIZE`.
+struct LocalGuardCache {
+    slots: [Option<Vec<u8>>; 2],
+}
+
+impl LocalGuardCache {
+    #[inline]
+    fn pop(&mut self) -> Option<Vec<u8>> {
+        self.slots[1].take().or_else(|| self.slots[0].take())
+    }
+
+    #[inline]
+    fn push(&mut self, buf: Vec<u8>) -> Option<Vec<u8>> {
+        if self.slots[0].is_none() {
+            self.slots[0] = Some(buf);
+            None
+        } else if self.slots[1].is_none() {
+            self.slots[1] = Some(buf);
+            None
+        } else {
+            Some(buf)
+        }
+    }
+}
+
+impl Drop for LocalGuardCache {
+    fn drop(&mut self) {
+        for slot in &mut self.slots {
+            if let Some(buf) = slot.take() {
+                BUFFER_POOL.release(buf);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static LOCAL_POOL: std::cell::RefCell<LocalGuardCache> = const {
+        std::cell::RefCell::new(LocalGuardCache { slots: [None, None] })
+    };
+}
+
 /// RAII guard that returns a buffer to the pool on drop.
 ///
 /// Use in bridge loops instead of bare `Vec<u8>` to ensure the buffer
@@ -164,7 +207,11 @@ impl PoolGuard {
     /// non-empty and `read()` can actually read data into it.
     #[inline]
     pub fn acquire() -> Self {
-        let mut buf = BUFFER_POOL.acquire();
+        let cached = LOCAL_POOL
+            .try_with(|c| c.try_borrow_mut().ok().and_then(|mut lc| lc.pop()))
+            .ok()
+            .flatten();
+        let mut buf = cached.unwrap_or_else(|| BUFFER_POOL.acquire());
         // Only stretch a freshly allocated (len 0) buffer up to BUFFER_SIZE.
         // Recycled buffers already have length BUFFER_SIZE. We use an
         // uninitialized `set_len` instead of `resize(.., 0)` so the pool-miss
@@ -207,9 +254,22 @@ impl PoolGuard {
 impl Drop for PoolGuard {
     fn drop(&mut self) {
         // Take the buffer, leaving an empty Vec (cheap) in its place.
-        // The taken buffer is returned to the pool.
-        let buf = std::mem::take(&mut self.buf);
-        BUFFER_POOL.release(buf);
+        // Return to the 2-slot thread-local cache first, spilling excess or
+        // TLS-teardown buffers to the global pool without panicking.
+        let mut buf = std::mem::take(&mut self.buf);
+        if buf.capacity() == 0 {
+            return;
+        }
+        let _ = LOCAL_POOL.try_with(|c| {
+            if let Ok(mut lc) = c.try_borrow_mut() {
+                if let Some(overflow) = lc.push(std::mem::take(&mut buf)) {
+                    buf = overflow;
+                }
+            }
+        });
+        if buf.capacity() > 0 {
+            BUFFER_POOL.release(buf);
+        }
     }
 }
 
@@ -302,6 +362,43 @@ mod tests {
 
     #[test]
     fn test_global_pool_works() {
+        let buf = BUFFER_POOL.acquire();
+        assert!(buf.capacity() >= *BUFFER_SIZE);
+        BUFFER_POOL.release(buf);
+    }
+
+    #[test]
+    fn test_thread_local_pool_cache_and_exit_flush() {
+        // Spawning a dedicated thread isolates LOCAL_POOL from parallel tests.
+        let handle = std::thread::spawn(|| {
+            // Drain up to 2 cached slots, verify 3 simultaneous guards work,
+            // then drop all 3: 2 land in LOCAL_POOL, 1 spills to BUFFER_POOL.
+            let g1 = PoolGuard::acquire();
+            let g2 = PoolGuard::acquire();
+            let g3 = PoolGuard::acquire();
+            assert_eq!(g1.raw_buf().len(), *BUFFER_SIZE);
+            assert_eq!(g2.raw_buf().len(), *BUFFER_SIZE);
+            assert_eq!(g3.raw_buf().len(), *BUFFER_SIZE);
+            drop(g1);
+            drop(g2);
+            drop(g3);
+
+            // Re-acquiring immediately hits LOCAL_POOL cleanly without resize.
+            let g4 = PoolGuard::acquire();
+            assert_eq!(g4.raw_buf().len(), *BUFFER_SIZE);
+            drop(g4);
+
+            // Confirm LOCAL_POOL actually holds 2 entries right before exit.
+            LOCAL_POOL.with(|c| {
+                let lc = c.borrow();
+                let count = lc.slots.iter().filter(|s| s.is_some()).count();
+                assert_eq!(count, 2);
+            });
+        });
+        handle.join().unwrap();
+
+        // Thread exit flushed its 2 local buffers back to global BUFFER_POOL,
+        // so at least one subsequent acquire is available.
         let buf = BUFFER_POOL.acquire();
         assert!(buf.capacity() >= *BUFFER_SIZE);
         BUFFER_POOL.release(buf);

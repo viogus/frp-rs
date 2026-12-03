@@ -350,7 +350,7 @@ impl AsyncRead for Stream {
                 // the configured split-send size is simply dropped.
                 if let Some(chunk) = shared.buffer.pop() {
                     let buf = chunk.into_vec();
-                    if !buf.is_empty() && buf.capacity() <= self.config.split_send_size {
+                    if buf.capacity() >= 4096 && buf.capacity() <= self.config.split_send_size {
                         let _ = self.body_pool.push(buf);
                     }
                 }
@@ -363,7 +363,7 @@ impl AsyncRead for Stream {
             if chunk.is_empty() {
                 if let Some(chunk) = shared.buffer.pop() {
                     let buf = chunk.into_vec();
-                    if !buf.is_empty() && buf.capacity() <= self.config.split_send_size {
+                    if buf.capacity() >= 4096 && buf.capacity() <= self.config.split_send_size {
                         let _ = self.body_pool.push(buf);
                     }
                 }
@@ -425,7 +425,11 @@ impl AsyncWrite for Stream {
             // returns the buffer to the pool once the frame is fully written
             // (`frame::Io` WriteState::Body completion). A full pool just
             // allocates fresh — this is a cache, not a guarantee.
-            let mut body = self.body_pool.pop().unwrap_or_default();
+            let mut body = if k >= 4096 {
+                self.body_pool.pop().unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             body.clear();
             body.extend_from_slice(&buf[..k]);
             body
