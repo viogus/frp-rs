@@ -26,7 +26,7 @@ use frp_core::config::PluginConfig;
 use frp_core::transport::{build_tls_acceptor_with_alpn, build_tls_connector_skip_verify};
 
 #[cfg(feature = "http2http")]
-use super::h2::{serve_h2_connection, Backend};
+use super::h2::{serve_h2_connection_shared, Backend, H2PluginShared};
 #[cfg(feature = "tls")]
 use super::serve_plugin;
 #[cfg(feature = "tls")]
@@ -69,8 +69,22 @@ pub async fn start_https2https_plugin(cfg: &PluginConfig) -> Result<PluginHandle
         build_tls_connector_skip_verify(None, None, None, false, false).map_err(|e| {
             frp_core::Error::Transport(format!("https2https plugin: TLS connector: {e}").into())
         })?;
-    let (backend_host, backend_port) = split_host_port(&target_addr);
-    let backend_host = backend_host.to_string();
+    #[cfg(feature = "http2http")]
+    let h2_shared = enable_h2.then(|| {
+        let (backend_host, backend_port) = split_host_port(&target_addr);
+        std::sync::Arc::new(H2PluginShared::new(
+            target_addr.clone(),
+            host_rewrite.clone(),
+            request_headers.clone(),
+            Backend::Tls {
+                connector: tls_connector.clone(),
+                host: backend_host.to_string(),
+                port: backend_port,
+            },
+        ))
+    });
+    #[cfg(not(feature = "http2http"))]
+    let h2_shared = ();
     serve_plugin(
         "https2https",
         (
@@ -79,11 +93,9 @@ pub async fn start_https2https_plugin(cfg: &PluginConfig) -> Result<PluginHandle
             request_headers,
             tls_acceptor,
             tls_connector,
-            backend_host,
-            backend_port,
-            enable_h2,
+            h2_shared,
         ),
-        |tcp, peer, (target, rewrite, headers, acceptor, connector, _host, _port, _enable_h2)| {
+        |tcp, peer, (target, rewrite, headers, acceptor, connector, _h2_shared)| {
             async move {
                 // M9: peer.ip() is always 127.0.0.1 (the plugin listener is
                 // loopback); the real tunnel peer comes from StartWorkConn via
@@ -97,16 +109,10 @@ pub async fn start_https2https_plugin(cfg: &PluginConfig) -> Result<PluginHandle
                     Ok(client_tls) => {
                         #[cfg(feature = "http2http")]
                         {
-                            if _enable_h2 && client_tls.get_ref().1.alpn_protocol() == Some(b"h2") {
-                                let backend = Backend::Tls {
-                                    connector,
-                                    host: _host,
-                                    port: _port,
-                                };
-                                serve_h2_connection(
-                                    client_tls, target, rewrite, headers, backend, real_peer,
-                                )
-                                .await;
+                            if let Some(shared) = _h2_shared
+                                .filter(|_| client_tls.get_ref().1.alpn_protocol() == Some(b"h2"))
+                            {
+                                serve_h2_connection_shared(client_tls, shared, real_peer).await;
                             } else if let Err(e) = handle_conn(
                                 client_tls, &target, &rewrite, &headers, &connector, real_peer,
                             )

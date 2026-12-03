@@ -14,9 +14,12 @@
 //! `http2http` / `http2https` are unaffected: Go defines no `enableHTTP2`
 //! field on those options (plaintext inbound, HTTP/1.1 only).
 
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Duration;
+use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes, BytesMut};
 use h2::server::SendResponse;
@@ -41,6 +44,10 @@ const BACKEND_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// while preventing deadlock if an unusually huge header block exceeds the
 /// socket send buffer).
 const INLINE_HEAD_WRITE_CAP: usize = 16 * 1024;
+/// Maximum idle backend HTTP/1.1 connections kept per plugin instance.
+const POOL_MAX_IDLE: usize = 64;
+/// Idle timeout for pooled backend HTTP/1.1 connections.
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Backend the h2 request is forwarded to. `https2http` uses plain TCP;
 /// `https2https` wraps it in TLS (Go https2https.go connects with
@@ -58,8 +65,169 @@ pub(crate) enum Backend {
     },
 }
 
-type BoxedBackendRead = Box<dyn AsyncRead + Unpin + Send>;
-type BoxedBackendWrite = Box<dyn AsyncWrite + Unpin + Send>;
+/// Unsplit HTTP/1.1 backend connection stored in the idle keep-alive pool.
+enum BackendConn {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+enum BackendRead {
+    Plain(tokio::net::tcp::OwnedReadHalf),
+    Tls(tokio::io::ReadHalf<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+enum BackendWrite {
+    Plain(tokio::net::tcp::OwnedWriteHalf),
+    Tls(tokio::io::WriteHalf<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl BackendConn {
+    fn into_split(self) -> (BackendRead, BackendWrite) {
+        match self {
+            Self::Plain(s) => {
+                let (r, w) = s.into_split();
+                (BackendRead::Plain(r), BackendWrite::Plain(w))
+            }
+            Self::Tls(tls) => {
+                let (r, w) = tokio::io::split(*tls);
+                (BackendRead::Tls(r), BackendWrite::Tls(w))
+            }
+        }
+    }
+
+    fn reunite(r: BackendRead, w: BackendWrite) -> Option<Self> {
+        match (r, w) {
+            (BackendRead::Plain(r), BackendWrite::Plain(w)) => r.reunite(w).ok().map(Self::Plain),
+            (BackendRead::Tls(r), BackendWrite::Tls(w)) => Some(Self::Tls(Box::new(r.unsplit(w)))),
+            _ => None,
+        }
+    }
+
+    /// Non-blocking readiness check before reusing a pooled backend connection:
+    /// healthy idle connections report `Poll::Pending`; EOF, errors, or
+    /// unexpected unread bytes evict the entry so the caller dials fresh.
+    fn is_healthy(&mut self) -> bool {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut buf = [0u8; 1];
+        let mut read_buf = tokio::io::ReadBuf::new(&mut buf);
+        // Bypass Tokio's per-task coop budget so exhausted budgets cannot
+        // return synthetic `Poll::Pending` and treat a closed/dirty socket
+        // as healthy.
+        let mut probe =
+            tokio::task::coop::unconstrained(std::future::poll_fn(|poll_cx| match self {
+                Self::Plain(s) => Pin::new(s).poll_read(poll_cx, &mut read_buf),
+                Self::Tls(s) => Pin::new(&mut **s).poll_read(poll_cx, &mut read_buf),
+            }));
+        matches!(
+            std::future::Future::poll(Pin::new(&mut probe), &mut cx),
+            Poll::Pending
+        )
+    }
+}
+
+impl AsyncRead for BackendRead {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(r) => Pin::new(r).poll_read(cx, buf),
+            Self::Tls(r) => Pin::new(r).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for BackendWrite {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(w) => Pin::new(w).poll_write(cx, buf),
+            Self::Tls(w) => Pin::new(w).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(w) => Pin::new(w).poll_flush(cx),
+            Self::Tls(w) => Pin::new(w).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(w) => Pin::new(w).poll_shutdown(cx),
+            Self::Tls(w) => Pin::new(w).poll_shutdown(cx),
+        }
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(w) => Pin::new(w).poll_write_vectored(cx, bufs),
+            Self::Tls(w) => Pin::new(w).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Plain(w) => w.is_write_vectored(),
+            Self::Tls(w) => w.is_write_vectored(),
+        }
+    }
+}
+
+struct IdleConn {
+    conn: BackendConn,
+    idle_since: Instant,
+}
+
+/// Bounded LIFO keep-alive pool for backend HTTP/1.1 connections.
+struct BackendPool {
+    idle: Mutex<VecDeque<IdleConn>>,
+}
+
+impl BackendPool {
+    fn new() -> Self {
+        Self {
+            idle: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    fn take(&self) -> Option<BackendConn> {
+        let now = Instant::now();
+        let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(entry) = guard.pop_back() {
+            if now.duration_since(entry.idle_since) > POOL_IDLE_TIMEOUT {
+                continue;
+            }
+            let mut conn = entry.conn;
+            if conn.is_healthy() {
+                return Some(conn);
+            }
+        }
+        None
+    }
+
+    fn put(&self, conn: BackendConn) {
+        let now = Instant::now();
+        let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|entry| now.duration_since(entry.idle_since) <= POOL_IDLE_TIMEOUT);
+        while guard.len() >= POOL_MAX_IDLE {
+            guard.pop_front();
+        }
+        guard.push_back(IdleConn {
+            conn,
+            idle_since: now,
+        });
+    }
+}
 
 struct H2ConnConfig {
     target: String,
@@ -68,13 +236,37 @@ struct H2ConnConfig {
     backend: Backend,
 }
 
-/// Serve one inbound TLS connection whose ALPN negotiated `h2`.
-pub(crate) async fn serve_h2_connection<S>(
+/// Shared plugin state across all inbound HTTP/2 connections for one
+/// `https2http` or `https2https` listener.
+pub(crate) struct H2PluginShared {
+    cfg: Arc<H2ConnConfig>,
+    pool: BackendPool,
+}
+
+impl H2PluginShared {
+    pub(crate) fn new(
+        target: String,
+        host_rewrite: String,
+        request_headers: HashMap<String, String>,
+        backend: Backend,
+    ) -> Self {
+        Self {
+            cfg: Arc::new(H2ConnConfig {
+                target,
+                host_rewrite,
+                request_headers,
+                backend,
+            }),
+            pool: BackendPool::new(),
+        }
+    }
+}
+
+/// Serve one inbound TLS connection whose ALPN negotiated `h2` using a plugin's
+/// shared configuration and keep-alive backend pool.
+pub(crate) async fn serve_h2_connection_shared<S>(
     stream: S,
-    target: String,
-    host_rewrite: String,
-    request_headers: HashMap<String, String>,
-    backend: Backend,
+    shared: Arc<H2PluginShared>,
     real_peer: std::net::IpAddr,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -109,13 +301,6 @@ pub(crate) async fn serve_h2_connection<S>(
         }
     };
 
-    let cfg = Arc::new(H2ConnConfig {
-        target,
-        host_rewrite,
-        request_headers,
-        backend,
-    });
-
     // Per-stream handlers, collected so they cannot outlive this h2
     // connection. Poll `streams.join_next()` alongside `connection.accept()`
     // so finished streams are reaped even while the keep-alive connection idles.
@@ -127,9 +312,9 @@ pub(crate) async fn serve_h2_connection<S>(
         };
         match accepted {
             Some(Ok((request, respond))) => {
-                let cfg = cfg.clone();
+                let shared = Arc::clone(&shared);
                 streams.spawn(async move {
-                    if let Err(e) = handle_stream(request, respond, &cfg, real_peer).await {
+                    if let Err(e) = handle_stream(request, respond, &shared, real_peer).await {
                         debug!(error = %e, "https plugin h2 stream error");
                     }
                 });
@@ -149,135 +334,268 @@ pub(crate) async fn serve_h2_connection<S>(
     while streams.join_next().await.is_some() {}
 }
 
+/// Serve one inbound TLS connection whose ALPN negotiated `h2`.
+#[allow(dead_code)]
+pub(crate) async fn serve_h2_connection<S>(
+    stream: S,
+    target: String,
+    host_rewrite: String,
+    request_headers: HashMap<String, String>,
+    backend: Backend,
+    real_peer: std::net::IpAddr,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let shared = Arc::new(H2PluginShared::new(
+        target,
+        host_rewrite,
+        request_headers,
+        backend,
+    ));
+    serve_h2_connection_shared(stream, shared, real_peer).await;
+}
+
+fn is_idempotent_method(method: &http::Method) -> bool {
+    matches!(
+        *method,
+        http::Method::GET
+            | http::Method::HEAD
+            | http::Method::OPTIONS
+            | http::Method::TRACE
+            | http::Method::PUT
+            | http::Method::DELETE
+    )
+}
+
+async fn write_head_and_read_response(
+    remote_r: &mut BackendRead,
+    remote_w: &mut BackendWrite,
+    head: &[u8],
+) -> Result<(Vec<u8>, ParsedHead, bool), ReadHeadError> {
+    // Still read from `remote_r` on write error so early backend rejections
+    // (431/400) reach the client instead of being masked as 502 (matching Go
+    // ReverseProxy); never pool a connection whose write or flush failed.
+    let write_ok = if let Err(e) = remote_w.write_all(head).await {
+        debug!(error = %e, "https plugin h2 head write failed; reading backend response");
+        false
+    } else {
+        remote_w.flush().await.is_ok()
+    };
+    let (resp_head, parsed) = read_final_response_head(remote_r).await?;
+    Ok((resp_head, parsed, write_ok))
+}
+
+fn parse_request_content_length(headers: &http::HeaderMap) -> Result<Option<u64>, ()> {
+    let mut parsed: Option<u64> = None;
+    for value in headers.get_all(http::header::CONTENT_LENGTH) {
+        let trimmed = trim_ascii_ws(value.as_bytes());
+        if trimmed.is_empty() || !trimmed.iter().all(|b| b.is_ascii_digit()) {
+            return Err(());
+        }
+        let n = std::str::from_utf8(trimmed)
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok())
+            .ok_or(())? as u64;
+        if let Some(prev) = parsed {
+            if prev != n {
+                return Err(());
+            }
+        } else {
+            parsed = Some(n);
+        }
+    }
+    Ok(parsed)
+}
+
 /// Handle one HTTP/2 stream: forward to the backend as plain HTTP/1.1 and
 /// re-encode the backend's response (with chunked decoding) as h2 frames.
 async fn handle_stream(
     request: http::Request<RecvStream>,
     respond: SendResponse<Bytes>,
-    cfg: &H2ConnConfig,
+    shared: &H2PluginShared,
     real_peer: std::net::IpAddr,
 ) -> Result<(), h2::Error> {
     let is_head = request.method() == http::Method::HEAD;
-    let has_content_length = request.headers().contains_key("content-length");
-    let declared_length = request
-        .headers()
-        .get("content-length")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<usize>().ok());
+    let Ok(declared_length) = parse_request_content_length(request.headers()) else {
+        debug!(target = %shared.cfg.target, "https plugin h2 invalid request content-length");
+        return send_h2_error(respond, 400, &[], Bytes::new()).await;
+    };
+    let has_content_length = declared_length.is_some();
+    let allow_pool = !request_wants_close(request.headers());
+    let idempotent = is_idempotent_method(request.method());
     let head = build_http1_request_head(
         &request,
-        &cfg.host_rewrite,
-        &cfg.request_headers,
+        &shared.cfg.host_rewrite,
+        &shared.cfg.request_headers,
         real_peer,
         request.body().is_end_stream(),
     );
 
     // A refused/unreachable/timed-out backend answers 502 (Go ReverseProxy ErrorHandler).
-    let (mut remote_r, mut remote_w) = match connect_backend(&cfg.backend).await {
-        Ok(halves) => halves,
+    let (conn, from_pool) = match acquire_backend(shared).await {
+        Ok(acquired) => acquired,
         Err(e) => {
-            debug!(target = %cfg.target, error = %e, "https plugin h2 backend connect failed");
+            debug!(target = %shared.cfg.target, error = %e, "https plugin h2 backend connect failed");
             return send_h2_error(respond, 502, &[], Bytes::new()).await;
         }
     };
+    let (mut remote_r, mut remote_w) = conn.into_split();
 
     let mut body = request.into_body();
     let end_stream = body.is_end_stream();
-    let is_tls = matches!(cfg.backend, Backend::Tls { .. });
 
     // Fast path for normal bodyless requests (GET/HEAD/DELETE with modest
-    // headers): write the head inline without spawning a task. On write error,
-    // still read from `remote_r` so early backend rejections (e.g. 431/400)
-    // reach the client instead of being masked as 502 (matching Go
-    // ReverseProxy); if the backend genuinely died without replying,
-    // `stream_h2_response` answers 502. Skip `shutdown()` on TLS backends so
-    // we do not emit a TLS `close_notify` before reading the response.
+    // headers): write the head inline without spawning a task, keeping `remote_w`
+    // open for HTTP/1.1 keep-alive pooling. Retry once on a fresh backend
+    // connection if a pooled socket closed cleanly with 0 response bytes.
     if end_stream && head.len() <= INLINE_HEAD_WRITE_CAP {
-        if let Err(e) = remote_w.write_all(&head).await {
-            debug!(error = %e, "https plugin h2 head write failed; reading backend response");
-        } else {
-            let _ = remote_w.flush().await;
-            if !is_tls {
-                let _ = remote_w.shutdown().await;
-            }
-        }
-        drop(remote_w);
-        return stream_h2_response(&mut remote_r, respond, is_head).await;
+        let (resp_head, parsed, write_ok) =
+            match write_head_and_read_response(&mut remote_r, &mut remote_w, &head).await {
+                Ok(ok) => ok,
+                Err(ReadHeadError::EmptyClose) if from_pool && idempotent => {
+                    drop((remote_r, remote_w));
+                    let fresh = match connect_backend(&shared.cfg.backend).await {
+                        Ok(c) => c,
+                        Err(e) => {
+                            debug!(
+                                target = %shared.cfg.target,
+                                error = %e,
+                                "https plugin h2 pooled retry connect failed"
+                            );
+                            return send_h2_error(respond, 502, &[], Bytes::new()).await;
+                        }
+                    };
+                    (remote_r, remote_w) = fresh.into_split();
+                    match write_head_and_read_response(&mut remote_r, &mut remote_w, &head).await {
+                        Ok(ok) => ok,
+                        Err(_) => return send_h2_error(respond, 502, &[], Bytes::new()).await,
+                    }
+                }
+                Err(_) => return send_h2_error(respond, 502, &[], Bytes::new()).await,
+            };
+        return forward_h2_response(
+            remote_r,
+            WriterSource::Inline(remote_w),
+            respond,
+            is_head,
+            allow_pool && write_ok,
+            &shared.pool,
+            resp_head,
+            parsed,
+        )
+        .await;
     }
 
     // Requests carrying a body (or a very large header block) run the write
     // direction on a separate task so a slow upload cannot deadlock an early
-    // backend response. Guarded by `AbortOnDrop` so cancelling `handle_stream`
+    // backend response. Guarded by `BodyTaskGuard` so cancelling `handle_stream`
     // (e.g. via `streams.abort_all()`) aborts `body_task` and drops `remote_w`.
-    let _body_guard = AbortOnDrop(tokio::spawn(async move {
-        if remote_w.write_all(&head).await.is_err() {
-            return;
-        }
-        let mut remaining = declared_length;
-        let mut chunk_buf: Vec<u8> = Vec::new();
-        while let Some(res) = body.data().await {
-            let Ok(data) = res else {
-                // Client reset/aborted the stream mid-upload: shut down the
-                // write half immediately (WriteHalf on TLS has no Drop
-                // shutdown) WITHOUT emitting `0\r\n\r\n`, so the backend sees
-                // premature EOF instead of stalling or treating a truncated
-                // upload as complete.
-                let _ = remote_w.shutdown().await;
-                return;
-            };
-            let len = data.len();
-            if !data.is_empty() {
-                let (next_remaining, n) = cap_chunk(len, remaining);
-                if remaining.is_none() {
-                    use std::io::Write;
-                    const SIZE_BUF_LEN: usize = 16;
-                    let mut size_buf = [0u8; SIZE_BUF_LEN];
-                    let mut sink: &mut [u8] = &mut size_buf;
-                    let _ = write!(sink, "{:X}\r\n", len);
-                    let size_len = SIZE_BUF_LEN - sink.len();
-                    if len <= MAX_CHUNK_SIZE {
-                        chunk_buf.clear();
-                        chunk_buf.reserve_exact(size_len + len + 2);
-                        chunk_buf.extend_from_slice(&size_buf[..size_len]);
-                        chunk_buf.extend_from_slice(&data);
-                        chunk_buf.extend_from_slice(b"\r\n");
-                        if remote_w.write_all(&chunk_buf).await.is_err() {
-                            return;
-                        }
-                    } else if remote_w.write_all(&size_buf[..size_len]).await.is_err()
-                        || remote_w.write_all(&data).await.is_err()
-                        || remote_w.write_all(b"\r\n").await.is_err()
-                    {
-                        return;
+    let upload_eof_seen = Arc::new(std::sync::atomic::AtomicBool::new(end_stream));
+    let upload_eof_seen_task = Arc::clone(&upload_eof_seen);
+    let body_guard = BodyTaskGuard {
+        handle: Some(tokio::spawn(async move {
+            if remote_w.write_all(&head).await.is_err() {
+                return None;
+            }
+            let mut remaining = declared_length;
+            let mut surplus_dropped = false;
+            let mut chunk_buf: Vec<u8> = Vec::new();
+            while let Some(res) = body.data().await {
+                let Ok(data) = res else {
+                    // Client reset/aborted the stream mid-upload: shut down the
+                    // write half immediately (WriteHalf on TLS has no Drop
+                    // shutdown) WITHOUT emitting `0\r\n\r\n`, so the backend sees
+                    // premature EOF instead of stalling or treating a truncated
+                    // upload as complete.
+                    let _ = remote_w.shutdown().await;
+                    return None;
+                };
+                let len = data.len();
+                if !data.is_empty() {
+                    let (next_remaining, n) = cap_chunk(len, remaining);
+                    if n < len {
+                        surplus_dropped = true;
                     }
-                } else if n > 0 && remote_w.write_all(&data[..n]).await.is_err() {
-                    return;
+                    if remaining.is_none() {
+                        use std::io::Write;
+                        const SIZE_BUF_LEN: usize = 16;
+                        let mut size_buf = [0u8; SIZE_BUF_LEN];
+                        let mut sink: &mut [u8] = &mut size_buf;
+                        let _ = write!(sink, "{:X}\r\n", len);
+                        let size_len = SIZE_BUF_LEN - sink.len();
+                        if len <= MAX_CHUNK_SIZE {
+                            chunk_buf.clear();
+                            chunk_buf.reserve_exact(size_len + len + 2);
+                            chunk_buf.extend_from_slice(&size_buf[..size_len]);
+                            chunk_buf.extend_from_slice(&data);
+                            chunk_buf.extend_from_slice(b"\r\n");
+                            if remote_w.write_all(&chunk_buf).await.is_err() {
+                                return None;
+                            }
+                        } else if remote_w.write_all(&size_buf[..size_len]).await.is_err()
+                            || remote_w.write_all(&data).await.is_err()
+                            || remote_w.write_all(b"\r\n").await.is_err()
+                        {
+                            return None;
+                        }
+                    } else if n > 0 && remote_w.write_all(&data[..n]).await.is_err() {
+                        return None;
+                    }
+                    remaining = next_remaining;
                 }
-                remaining = next_remaining;
+                let _ = body.flow_control().release_capacity(len);
             }
-            let _ = body.flow_control().release_capacity(len);
-        }
-        if !has_content_length && !end_stream {
-            if let Err(e) = remote_w.write_all(b"0\r\n\r\n").await {
+            upload_eof_seen_task.store(true, std::sync::atomic::Ordering::Release);
+            if matches!(remaining, Some(rem) if rem > 0) {
+                // Client closed stream short of declared Content-Length: signal EOF
+                // to backend and never return this socket to the pool.
+                let _ = remote_w.shutdown().await;
+                return None;
+            }
+            if !has_content_length && !end_stream && remote_w.write_all(b"0\r\n\r\n").await.is_err()
+            {
+                return None;
+            }
+            if let Err(e) = remote_w.flush().await {
                 tracing::debug!(error = %e, "plugin relay error: {}", e);
+                return None;
             }
-        }
-        if let Err(e) = remote_w.flush().await {
-            tracing::debug!(error = %e, "plugin relay error: {}", e);
-        }
-        if !is_tls {
-            if let Err(e) = remote_w.shutdown().await {
-                tracing::debug!(error = %e, "plugin relay error: {}", e);
+            if surplus_dropped {
+                None
+            } else {
+                Some(remote_w)
             }
-        }
-    }));
+        })),
+        upload_eof_seen,
+    };
 
-    stream_h2_response(&mut remote_r, respond, is_head).await
+    let (resp_head, parsed) = match read_final_response_head(&mut remote_r).await {
+        Ok(ok) => ok,
+        Err(_) => return send_h2_error(respond, 502, &[], Bytes::new()).await,
+    };
+    forward_h2_response(
+        remote_r,
+        WriterSource::Task(body_guard),
+        respond,
+        is_head,
+        allow_pool,
+        &shared.pool,
+        resp_head,
+        parsed,
+    )
+    .await
 }
 
-async fn connect_backend(
-    backend: &Backend,
-) -> std::io::Result<(BoxedBackendRead, BoxedBackendWrite)> {
+async fn acquire_backend(shared: &H2PluginShared) -> std::io::Result<(BackendConn, bool)> {
+    if let Some(conn) = shared.pool.take() {
+        return Ok((conn, true));
+    }
+    connect_backend(&shared.cfg.backend)
+        .await
+        .map(|conn| (conn, false))
+}
+
+async fn connect_backend(backend: &Backend) -> std::io::Result<BackendConn> {
     match backend {
         Backend::Plain { host, port } => {
             let s = tokio::time::timeout(
@@ -292,8 +610,7 @@ async fn connect_backend(
                 )
             })??;
             set_nodelay(&s);
-            let (r, w) = s.into_split();
-            Ok((Box::new(r), Box::new(w)))
+            Ok(BackendConn::Plain(s))
         }
         Backend::Tls {
             connector,
@@ -322,8 +639,7 @@ async fn connect_backend(
                         "backend TLS handshake timed out",
                     )
                 })??;
-            let (r, w) = tokio::io::split(tls);
-            Ok((Box::new(r), Box::new(w)))
+            Ok(BackendConn::Tls(Box::new(tls)))
         }
     }
 }
@@ -336,11 +652,11 @@ async fn connect_backend(
 ///
 /// `None` remaining means the request had no Content-Length: the whole chunk
 /// is forwarded (the caller applies chunked framing) and `None` is returned.
-fn cap_chunk(len: usize, remaining: Option<usize>) -> (Option<usize>, usize) {
+fn cap_chunk(len: usize, remaining: Option<u64>) -> (Option<u64>, usize) {
     match remaining {
         None => (None, len),
-        Some(rem) if rem >= len => (Some(rem - len), len),
-        Some(rem) => (Some(0), rem),
+        Some(rem) if rem >= len as u64 => (Some(rem - len as u64), len),
+        Some(rem) => (Some(0), rem as usize),
     }
 }
 
@@ -420,10 +736,16 @@ fn build_http1_request_head<B>(
             .collect()
     };
 
-    let has_content_length = request.headers().contains_key("content-length");
+    let declared_content_length = parse_request_content_length(request.headers())
+        .ok()
+        .flatten();
+    let has_content_length = declared_content_length.is_some();
     for (name, value) in request.headers() {
         let n = name.as_str();
-        if is_hop_by_hop(n) || n.eq_ignore_ascii_case("host") {
+        if is_hop_by_hop(n)
+            || n.eq_ignore_ascii_case("host")
+            || n.eq_ignore_ascii_case("content-length")
+        {
             continue;
         }
         // Skip headers that request_headers will override (Go Header.Set).
@@ -511,7 +833,10 @@ fn build_http1_request_head<B>(
         head.extend_from_slice(xff);
         head.extend_from_slice(b"\r\n");
     }
-    if !has_content_length {
+    if let Some(cl) = declared_content_length {
+        use std::io::Write;
+        let _ = write!(&mut head, "Content-Length: {cl}\r\n");
+    } else if !has_content_length {
         // Go http.Transport egress framing (transferWriter): an open stream of
         // unknown length is chunked-framed; a body-less request emits
         // `Content-Length: 0` — except for GET and HEAD, which omit the line
@@ -547,8 +872,25 @@ fn build_http1_request_head<B>(
             }
         }
     }
-    head.extend_from_slice(b"Connection: close\r\n\r\n");
+    if request_wants_close(request.headers()) {
+        head.extend_from_slice(b"Connection: close\r\n\r\n");
+    } else {
+        head.extend_from_slice(b"\r\n");
+    }
     head
+}
+
+fn header_has_token(value: &[u8], token: &[u8]) -> bool {
+    value
+        .split(|&b| b == b',')
+        .any(|part| trim_ascii_ws(part).eq_ignore_ascii_case(token))
+}
+
+fn request_wants_close(headers: &http::HeaderMap) -> bool {
+    headers
+        .get_all(http::header::CONNECTION)
+        .iter()
+        .any(|v| header_has_token(v.as_bytes(), b"close"))
 }
 
 /// Send a body-less (or single-chunk) HTTP/2 error response.
@@ -592,10 +934,15 @@ async fn send_h2_error(
 /// past ITS terminator may already hold the final head (or its body) and
 /// must replay — the loop scans the seeded buffer before touching the
 /// stream (mirror of frp-server vhost_h2c's `read_until_head_from`).
+enum ReadHeadError {
+    EmptyClose,
+    Failed,
+}
+
 async fn read_until_head(
     r: &mut (impl AsyncRead + Unpin),
     mut buf: Vec<u8>,
-) -> std::io::Result<Vec<u8>> {
+) -> Result<Vec<u8>, ReadHeadError> {
     let mut tmp = [0u8; 4096];
     // Round-18 finding C2: the per-iteration `head_end` full-buffer rescan
     // is O(n²) for a head that arrives in many small chunks (each read
@@ -619,17 +966,24 @@ async fn read_until_head(
         }
         // Guard against a malicious backend with unbounded headers.
         if buf.len() > 1024 * 1024 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "response head exceeds 1 MiB",
-            ));
+            return Err(ReadHeadError::Failed);
         }
-        let n = r.read(&mut tmp).await?;
+        let n = match r.read(&mut tmp).await {
+            Ok(n) => n,
+            Err(_) => {
+                return Err(if buf.is_empty() {
+                    ReadHeadError::EmptyClose
+                } else {
+                    ReadHeadError::Failed
+                });
+            }
+        };
         if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "connection closed before response head",
-            ));
+            return Err(if buf.is_empty() {
+                ReadHeadError::EmptyClose
+            } else {
+                ReadHeadError::Failed
+            });
         }
         buf.extend_from_slice(&tmp[..n]);
     }
@@ -650,6 +1004,8 @@ struct ParsedHead {
     /// never re-derives the framing from the raw row (round-18 FIX 2) — a
     /// head whose TE shape Go refuses never reaches the body leg at all.
     chunked: bool,
+    /// Whether the backend connection may be pooled after this response.
+    keep_alive: bool,
     /// Offset into the original head buffer where the body begins.
     body_offset: usize,
 }
@@ -741,7 +1097,7 @@ fn parse_response_head(head: &[u8]) -> Option<ParsedHead> {
     //     the merged value with leading SP/HTAB stripped (readMIMEHeader
     //     TrimLeft) — trailing spaces survive, so "X: a" + " " folds
     //     store "a ".
-    let mut record: Option<(Vec<u8>, Vec<u8>)> = None; // (name, value)
+    let mut record: Option<(&[u8], Cow<'_, [u8]>)> = None; // (name, value)
     for line in head_bytes[first_nl + 1..head_end].split(|&b| b == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.is_empty() {
@@ -756,13 +1112,14 @@ fn parse_response_head(head: &[u8]) -> Option<ParsedHead> {
             if value_bytes_have_ctl(piece) {
                 return None; // CTL byte in a folded value line
             }
-            value.push(b' ');
-            value.extend_from_slice(piece);
+            let owned = value.to_mut();
+            owned.push(b' ');
+            owned.extend_from_slice(piece);
             continue;
         }
         // New record: flush the completed one before opening the next.
         if let Some((name, value)) = record.take() {
-            let Some((n, v)) = header_row(name, value) else {
+            let Some((n, v)) = header_row(name, &value) else {
                 return None; // unreachable: the gates below already passed
             };
             headers.push((n, v));
@@ -782,10 +1139,10 @@ fn parse_response_head(head: &[u8]) -> Option<ParsedHead> {
         if value_bytes_have_ctl(raw_value) {
             return None; // CTL byte in a value: validHeaderValueByte fails
         }
-        record = Some((name.to_vec(), raw_value.to_vec()));
+        record = Some((name, Cow::Borrowed(raw_value)));
     }
     if let Some((name, value)) = record.take() {
-        let Some((n, v)) = header_row(name, value) else {
+        let Some((n, v)) = header_row(name, &value) else {
             return None; // unreachable: the gates above already passed
         };
         headers.push((n, v));
@@ -840,8 +1197,8 @@ fn parse_response_head(head: &[u8]) -> Option<ParsedHead> {
         // Normalize the row to exactly the bytes this gate validated, at the
         // one place that both trims the value and knows the row is a
         // Content-Length; the parsed count still rides out on `ParsedHead`.
-        let value = trim_ascii_ws(headers[idx].1.as_bytes()).to_vec();
-        let parsed = std::str::from_utf8(&value).ok().and_then(|s| {
+        let trimmed = trim_ascii_ws(headers[idx].1.as_bytes());
+        let parsed = std::str::from_utf8(trimmed).ok().and_then(|s| {
             if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
                 s.parse::<i64>().ok()
             } else {
@@ -851,7 +1208,9 @@ fn parse_response_head(head: &[u8]) -> Option<ParsedHead> {
         let Some(n) = parsed else {
             return None; // parseContentLength failure (Go ParseUint bitSize 63)
         };
-        headers[idx].1 = http::HeaderValue::from_bytes(&value).ok()?;
+        if trimmed.len() != headers[idx].1.len() {
+            headers[idx].1 = http::HeaderValue::from_bytes(trimmed).ok()?;
+        }
         content_length = Some(n as u64);
     }
     // Go parseTransferEncoding parity (net/http/transfer.go, round-18 FIX
@@ -876,11 +1235,34 @@ fn parse_response_head(head: &[u8]) -> Option<ParsedHead> {
             return None; // unsupported / duplicated Transfer-Encoding
         }
     }
+    let mut has_close = false;
+    let mut has_keep_alive = false;
+    for (name, val) in &headers {
+        let key = name.as_str();
+        if key.eq_ignore_ascii_case("connection") || key.eq_ignore_ascii_case("proxy-connection") {
+            if header_has_token(val.as_bytes(), b"close") {
+                has_close = true;
+            }
+            if header_has_token(val.as_bytes(), b"keep-alive") {
+                has_keep_alive = true;
+            }
+        }
+    }
+    let keep_alive = if has_close {
+        false
+    } else if version.eq_ignore_ascii_case("HTTP/1.1") {
+        true
+    } else if version.eq_ignore_ascii_case("HTTP/1.0") {
+        has_keep_alive
+    } else {
+        false
+    };
     Some(ParsedHead {
         status,
         headers,
         content_length,
         chunked,
+        keep_alive,
         body_offset: head_end,
     })
 }
@@ -889,10 +1271,10 @@ fn parse_response_head(head: &[u8]) -> Option<ParsedHead> {
 /// [`parse_response_head`] run first, so both conversions are total; a
 /// failure here still fails the whole head (fail-closed, never a silently
 /// dropped row).
-fn header_row(name: Vec<u8>, value: Vec<u8>) -> Option<(http::HeaderName, http::HeaderValue)> {
+fn header_row(name: &[u8], value: &[u8]) -> Option<(http::HeaderName, http::HeaderValue)> {
     Some((
-        http::HeaderName::from_bytes(&name).ok()?,
-        http::HeaderValue::from_bytes(&value).ok()?,
+        http::HeaderName::from_bytes(name).ok()?,
+        http::HeaderValue::from_bytes(value).ok()?,
     ))
 }
 
@@ -971,14 +1353,95 @@ const BODY_MIN_RESERVE: usize = 16 * 1024;
 /// slabs inside `h2`'s send queue.
 const ZERO_COPY_MIN_BYTES: usize = 4096;
 
-/// RAII guard that aborts a spawned helper task when dropped, preventing a
-/// detached `body_task` from leaking backend TCP/TLS sockets if `handle_stream`
+/// RAII guard that aborts a spawned `body_task` when dropped, preventing a
+/// detached upload task from leaking backend TCP/TLS sockets if `handle_stream`
 /// is cancelled (e.g. via `streams.abort_all()`).
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+struct BodyTaskGuard {
+    handle: Option<tokio::task::JoinHandle<Option<BackendWrite>>>,
+    upload_eof_seen: Arc<std::sync::atomic::AtomicBool>,
+}
 
-impl Drop for AbortOnDrop {
+impl BodyTaskGuard {
+    async fn finish(mut self, allow_wait: bool) -> Option<BackendWrite> {
+        if !allow_wait {
+            if let Some(h) = self.handle.take() {
+                h.abort();
+            }
+            return None;
+        }
+        if !self
+            .upload_eof_seen
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            let finished = self.handle.as_ref().is_some_and(|h| h.is_finished());
+            if !finished {
+                tokio::task::yield_now().await;
+            }
+            let ready_now = self
+                .upload_eof_seen
+                .load(std::sync::atomic::Ordering::Acquire)
+                || self.handle.as_ref().is_some_and(|h| h.is_finished());
+            if !ready_now {
+                if let Some(h) = self.handle.take() {
+                    h.abort();
+                }
+                return None;
+            }
+        }
+        // Keep `self.handle` in place across the `.await` so cancelling `finish`
+        // (e.g., via `streams.abort_all()`) still runs `Drop::abort` on it.
+        let res = {
+            let handle = self.handle.as_mut()?;
+            tokio::time::timeout(Duration::from_millis(50), handle).await
+        };
+        match res {
+            Ok(Ok(w)) => {
+                self.handle = None;
+                w
+            }
+            Ok(Err(_)) => {
+                self.handle = None;
+                None
+            }
+            Err(_) => {
+                if let Some(h) = self.handle.take() {
+                    h.abort();
+                }
+                None
+            }
+        }
+    }
+}
+
+impl Drop for BodyTaskGuard {
     fn drop(&mut self) {
-        self.0.abort();
+        if let Some(h) = self.handle.take() {
+            h.abort();
+        }
+    }
+}
+
+enum WriterSource {
+    Inline(BackendWrite),
+    Task(BodyTaskGuard),
+}
+
+async fn finish_and_maybe_pool(
+    remote_r: BackendRead,
+    writer: WriterSource,
+    pool: &BackendPool,
+    can_reuse: bool,
+) {
+    let maybe_w = match writer {
+        WriterSource::Inline(w) => can_reuse.then_some(w),
+        WriterSource::Task(guard) => guard.finish(can_reuse).await,
+    };
+    if can_reuse {
+        if let Some(remote_w) = maybe_w {
+            if let Some(conn) = BackendConn::reunite(remote_r, remote_w) {
+                pool.put(conn);
+            }
+        }
     }
 }
 
@@ -1224,58 +1687,11 @@ async fn abort_stream(send: &mut SendStream<Bytes>) -> Result<bool, h2::Error> {
     Ok(true)
 }
 
-/// Read the backend HTTP/1.1 response from `r`, send the HTTP/2 response head,
-/// then stream the body (decoding chunked transfer-encoding) as HTTP/2 DATA
-/// frames. A backend that closes before the head produces `502 Bad Gateway`
-/// (Go ReverseProxy semantics).
-async fn stream_h2_response<R: AsyncRead + Unpin>(
+/// Read and parse the final non-1xx HTTP/1.1 response head from `r`.
+/// Swallows interim 1xx heads up to `INTERIM_HEAD_BUDGET` and rejects 101.
+async fn read_final_response_head<R: AsyncRead + Unpin>(
     r: &mut R,
-    mut respond: SendResponse<Bytes>,
-    is_head: bool,
-) -> Result<(), h2::Error> {
-    // Interim 1xx heads (100 Continue / 102 / 103) are swallowed and the
-    // read continues to the FINAL head — Go's Transport readResponse loop
-    // (go1.25 transport.go: `for` over readResponse, 1xx and 101 excluded
-    // from `resp`; the old code forwarded the first 1xx head as THE
-    // response, truncating every real response a backend sends after an
-    // interim). 101 Switching Protocols is NOT swallowable: h2 has no raw
-    // 101 representation (an upgrade handshake cannot map onto an h2
-    // stream — a 101 forwarded as an h2 response is a protocol error that
-    // would kill the whole h2 session), so a backend 101 answers 502 and
-    // the stream ends (mirror of frp-server vhost_h2c's GOAWAY-rationale
-    // handling). Read errors between heads are 502s like a missing first
-    // head (Go: the RoundTrip error mid-1xx-loop is a transport error).
-    // Byte budget (audit round-7 finding + round-15 FIX 4 + round-16 FIX 3
-    // comment correction): the swallow loop is otherwise unbounded across
-    // heads. Go's Transport enforces maxHeaderResponseSize (10 MiB default)
-    // as pc.readLimit, set ONCE per readLoop iteration — i.e. per
-    // RoundTrip, not per head (go1.25 transport.go:2274). The only
-    // intra-response re-arm lives in readResponse's 1xx loop, gated on
-    // trace.Got1xxResponse != nil (transport.go:2486-2490: without a trace
-    // hook "we limit the size of all headers (including both 1xx and the
-    // final response) to maxHeaderResponseSize") — and Go frp sets no
-    // trace hook, so a Go frp backend read draws interim AND final heads
-    // from ONE cumulative 10 MiB bucket; an endless-1xx backend exhausts
-    // it and the RoundTrip fails (502). frp-rs is bounded on both axes
-    // with the same magnitude: INTERIM_HEAD_BUDGET mirrors Go's single
-    // bucket restricted to the 1xx class, and read_until_head caps every
-    // head — interim and final alike, one per call — at its own 1 MiB read
-    // cap (+ one 4 KiB read slack), far under Go's 10 MiB. A giant final
-    // head therefore fails the per-head cap and answers 502 without ever
-    // touching the interim budget; the worst-case cumulative (~11 MiB =
-    // 10 MiB of interim heads + one 1 MiB final head) is slightly LARGER
-    // than Go's 10 MiB single bucket — deliberate: this listener binds
-    // the operator's own 127.0.0.1 port and serves only their local
-    // browser, the same operator-local face that keeps the plugin-h2
-    // max_header_list_size at Go's 16 MiB default (see the round-13
-    // note in plugin/h2.rs) — the tight 10 MiB budget exists on the
-    // untrusted public vhost surface, not here. Past the budget the
-    // response fails the way an oversized single head fails — 502.
-    // Every wire byte counts exactly once: `head` always starts with
-    // the carried seed (read_until_head only appends), so `head.len() -
-    // carried` is the new bytes, and bytes past the terminator that rode
-    // in the read buffer are counted here and never re-counted (the next
-    // iteration's seed subtraction removes them).
+) -> Result<(Vec<u8>, ParsedHead), ReadHeadError> {
     let mut seed: Vec<u8> = Vec::new();
     let mut interim_bytes: usize = 0;
     // Go's own budget shape (transport.go:2274 + 2486-2490): one
@@ -1286,18 +1702,22 @@ async fn stream_h2_response<R: AsyncRead + Unpin>(
     // 1 MiB per-head cap — so no backend can make this h2 stream read more
     // than ~11 MiB of heads (Go: 10 MiB).
     const INTERIM_HEAD_BUDGET: usize = 10 * 1024 * 1024;
-    let (head, parsed) = loop {
+    loop {
         let carried = seed.len();
         let head = match read_until_head(r, seed).await {
             Ok(h) => h,
-            Err(_e) => {
+            Err(err) => {
                 debug!("https plugin backend closed before response head, sending 502");
-                return send_h2_error(respond, 502, &[], Bytes::new()).await;
+                return Err(if interim_bytes == 0 {
+                    err
+                } else {
+                    ReadHeadError::Failed
+                });
             }
         };
         let Some(parsed) = parse_response_head(&head) else {
             debug!("https plugin backend sent a malformed response head, sending 502");
-            return send_h2_error(respond, 502, &[], Bytes::new()).await;
+            return Err(ReadHeadError::Failed);
         };
         if (100..=199).contains(&parsed.status) {
             if parsed.status == 101 {
@@ -1305,7 +1725,7 @@ async fn stream_h2_response<R: AsyncRead + Unpin>(
                     "https plugin backend sent 101 Switching Protocols, sending 502 \
                      (h2 cannot represent a raw 101 upgrade)"
                 );
-                return send_h2_error(respond, 502, &[], Bytes::new()).await;
+                return Err(ReadHeadError::Failed);
             }
             interim_bytes += head.len() - carried;
             if interim_bytes > INTERIM_HEAD_BUDGET {
@@ -1314,7 +1734,7 @@ async fn stream_h2_response<R: AsyncRead + Unpin>(
                     "https plugin backend exceeded the 10 MiB interim-1xx head budget, \
                      sending 502"
                 );
-                return send_h2_error(respond, 502, &[], Bytes::new()).await;
+                return Err(ReadHeadError::Failed);
             }
             debug!(
                 status = parsed.status,
@@ -1326,13 +1746,40 @@ async fn stream_h2_response<R: AsyncRead + Unpin>(
             seed = head[parsed.body_offset..].to_vec();
             continue;
         }
-        break (head, parsed);
-    };
+        return Ok((head, parsed));
+    }
+}
+
+enum StreamEnd {
+    Aborted,
+    HeadNoBody {
+        respond: SendResponse<Bytes>,
+        resp: Box<http::Response<()>>,
+        reuse: bool,
+    },
+    BodyDone {
+        send: SendStream<Bytes>,
+        last_chunk: Bytes,
+        reuse: bool,
+    },
+}
+
+/// Forward a parsed HTTP/1.1 response head and body frames onto the HTTP/2
+/// stream, returning before emitting the final `END_STREAM` so callers can
+/// release the borrow on `r` and return clean connections to the pool first.
+async fn stream_h2_response_body<R: AsyncRead + Unpin>(
+    r: &mut R,
+    mut respond: SendResponse<Bytes>,
+    is_head: bool,
+    head: Vec<u8>,
+    parsed: ParsedHead,
+) -> Result<StreamEnd, h2::Error> {
     let ParsedHead {
         status,
         headers,
         content_length,
         chunked,
+        keep_alive,
         body_offset,
     } = parsed;
 
@@ -1358,14 +1805,20 @@ async fn stream_h2_response<R: AsyncRead + Unpin>(
         if status == 204 || status == 304 {
             resp.headers_mut().remove("content-length");
         }
-        respond.send_response(resp, true)?;
-        return Ok(());
+        return Ok(StreamEnd::HeadNoBody {
+            respond,
+            resp: Box::new(resp),
+            reuse: keep_alive && status >= 200 && head.len() == body_offset,
+        });
     }
     if chunked {
         resp.headers_mut().remove("content-length");
     } else if content_length == Some(0) {
-        respond.send_response(resp, true)?;
-        return Ok(());
+        return Ok(StreamEnd::HeadNoBody {
+            respond,
+            resp: Box::new(resp),
+            reuse: keep_alive && status >= 200 && head.len() == body_offset,
+        });
     }
 
     let mut send = respond.send_response(resp, false)?;
@@ -1377,9 +1830,17 @@ async fn stream_h2_response<R: AsyncRead + Unpin>(
 
     if chunked {
         if stream_chunked_body(&mut reader, &mut send).await? {
-            return Ok(()); // truncated: stream reset, no clean end
+            return Ok(StreamEnd::Aborted); // truncated: stream reset, no clean end
         }
-    } else if let Some(mut remaining) = content_length {
+        let reuse = keep_alive && status >= 200 && reader.buf.is_empty();
+        return Ok(StreamEnd::BodyDone {
+            send,
+            last_chunk: Bytes::new(),
+            reuse,
+        });
+    }
+    if let Some(mut remaining) = content_length {
+        let mut last_chunk: Option<Bytes> = None;
         while remaining > 0 {
             let n = remaining.min(MAX_CHUNK_SIZE as u64) as usize;
             let chunk = match reader.take_chunk(n).await {
@@ -1389,29 +1850,108 @@ async fn stream_h2_response<R: AsyncRead + Unpin>(
                         "https plugin backend truncated a Content-Length-bounded body, \
                          resetting the stream"
                     );
-                    return abort_stream(&mut send).await.map(|_| ());
+                    abort_stream(&mut send).await?;
+                    return Ok(StreamEnd::Aborted);
                 }
             };
             remaining -= chunk.len() as u64;
-            send_h2_data(&mut send, chunk, remaining == 0).await?;
+            if remaining == 0 {
+                last_chunk = Some(chunk);
+                break;
+            }
+            send_h2_data(&mut send, chunk, false).await?;
         }
-        return Ok(());
-    } else {
-        loop {
-            match reader.take_chunk_or_eof(MAX_CHUNK_SIZE).await {
-                Ok(Some(chunk)) => {
-                    send_h2_data(&mut send, chunk, false).await?;
-                }
-                Ok(None) => break,
-                Err(_) => {
-                    debug!("https plugin backend body read error, resetting the stream");
-                    return abort_stream(&mut send).await.map(|_| ());
-                }
+        let reuse = keep_alive && status >= 200 && reader.buf.is_empty();
+        return Ok(StreamEnd::BodyDone {
+            send,
+            last_chunk: last_chunk.unwrap_or_default(),
+            reuse,
+        });
+    }
+
+    loop {
+        match reader.take_chunk_or_eof(MAX_CHUNK_SIZE).await {
+            Ok(Some(chunk)) => {
+                send_h2_data(&mut send, chunk, false).await?;
+            }
+            Ok(None) => break,
+            Err(_) => {
+                debug!("https plugin backend body read error, resetting the stream");
+                abort_stream(&mut send).await?;
+                return Ok(StreamEnd::Aborted);
             }
         }
     }
-    send.send_data(Bytes::new(), true)?;
-    Ok(())
+    Ok(StreamEnd::BodyDone {
+        send,
+        last_chunk: Bytes::new(),
+        reuse: false,
+    })
+}
+
+/// Forward a parsed HTTP/1.1 backend response head + body as HTTP/2 frames,
+/// returning clean keep-alive connections to `pool` before sending the final
+/// HTTP/2 `END_STREAM`.
+#[allow(clippy::too_many_arguments)]
+async fn forward_h2_response(
+    mut remote_r: BackendRead,
+    writer: WriterSource,
+    respond: SendResponse<Bytes>,
+    is_head: bool,
+    allow_pool: bool,
+    pool: &BackendPool,
+    head: Vec<u8>,
+    parsed: ParsedHead,
+) -> Result<(), h2::Error> {
+    match stream_h2_response_body(&mut remote_r, respond, is_head, head, parsed).await? {
+        StreamEnd::Aborted => {
+            drop(writer);
+            Ok(())
+        }
+        StreamEnd::HeadNoBody {
+            mut respond,
+            resp,
+            reuse,
+        } => {
+            finish_and_maybe_pool(remote_r, writer, pool, allow_pool && reuse).await;
+            respond.send_response(*resp, true)?;
+            Ok(())
+        }
+        StreamEnd::BodyDone {
+            mut send,
+            last_chunk,
+            reuse,
+        } => {
+            finish_and_maybe_pool(remote_r, writer, pool, allow_pool && reuse).await;
+            send_h2_data(&mut send, last_chunk, true).await
+        }
+    }
+}
+
+#[cfg(test)]
+async fn stream_h2_response<R: AsyncRead + Unpin>(
+    r: &mut R,
+    respond: SendResponse<Bytes>,
+    is_head: bool,
+) -> Result<(), h2::Error> {
+    let (head, parsed) = match read_final_response_head(r).await {
+        Ok(ok) => ok,
+        Err(_) => return send_h2_error(respond, 502, &[], Bytes::new()).await,
+    };
+    match stream_h2_response_body(r, respond, is_head, head, parsed).await? {
+        StreamEnd::Aborted => Ok(()),
+        StreamEnd::HeadNoBody {
+            mut respond, resp, ..
+        } => {
+            respond.send_response(*resp, true)?;
+            Ok(())
+        }
+        StreamEnd::BodyDone {
+            mut send,
+            last_chunk,
+            ..
+        } => send_h2_data(&mut send, last_chunk, true).await,
+    }
 }
 
 #[cfg(test)]

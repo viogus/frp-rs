@@ -1,6 +1,6 @@
 use super::{
     build_http1_request_head, cap_chunk, header_value, parse_hex, parse_response_head,
-    serve_h2_connection, Backend,
+    serve_h2_connection, serve_h2_connection_shared, Backend, H2PluginShared,
 };
 use std::collections::HashMap;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -83,7 +83,7 @@ fn cap_chunk_limits_to_declared_content_length() {
     // (Go's http.Transport body reader stops at the declared length, so
     // the surplus must not reach the HTTP/1.1 connection as a pipelined
     // request).
-    let mut remaining = Some(10usize);
+    let mut remaining = Some(10u64);
     let mut forwarded = 0usize;
     for chunk in [8usize, 5, 3, 4] {
         let (next, n) = cap_chunk(chunk, remaining);
@@ -1536,4 +1536,355 @@ async fn h2_plugin_chunked_mixed_lf_crlf_line_ordering() {
     assert_eq!(status, http::StatusCode::OK);
     assert!(err.is_none(), "mixed LF/CRLF chunk framing must succeed");
     assert_eq!(body, b"hello");
+}
+
+async fn read_one_http1_request(conn: &mut tokio::net::TcpStream) -> Option<(String, Vec<u8>)> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 2048];
+    let head_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        let n = conn.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    };
+    let head_str = String::from_utf8_lossy(&buf[..head_end]).to_string();
+    let content_length = head_str
+        .lines()
+        .find_map(|line| {
+            let (name, val) = line.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                val.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    while buf.len() < head_end + content_length {
+        let n = conn.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    let body = buf[head_end..head_end + content_length].to_vec();
+    Some((head_str, body))
+}
+
+async fn send_h2_req(
+    send_request: &mut h2::client::SendRequest<bytes::Bytes>,
+    method: &str,
+    path: &str,
+    body: Option<&'static [u8]>,
+) -> (http::StatusCode, Vec<u8>) {
+    let mut builder = http::Request::builder().method(method).uri(path);
+    if let Some(b) = body {
+        builder = builder.header("content-length", b.len().to_string());
+    }
+    let req = builder.body(()).unwrap();
+    let end_stream = body.is_none();
+    let (resp_fut, mut send_stream) = send_request.send_request(req, end_stream).unwrap();
+    if let Some(b) = body {
+        send_stream
+            .send_data(bytes::Bytes::from_static(b), true)
+            .unwrap();
+    }
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(5), resp_fut)
+        .await
+        .expect("response head timed out")
+        .expect("h2 response failed");
+    let status = resp.status();
+    let mut recv = resp.into_body();
+    let mut out = Vec::new();
+    while let Some(chunk) = recv.data().await {
+        let data = chunk.expect("h2 body chunk failed");
+        let len = data.len();
+        out.extend_from_slice(&data);
+        let _ = recv.flow_control().release_capacity(len);
+    }
+    (status, out)
+}
+
+#[tokio::test]
+async fn h2_pool_reuses_backend_conn_across_sequential_get_post_get() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let Some(listener) = bind_or_skip().await else {
+        return;
+    };
+    let addr = listener.local_addr().unwrap();
+    let accept_count = Arc::new(AtomicUsize::new(0));
+    let accept_count_srv = Arc::clone(&accept_count);
+
+    tokio::spawn(async move {
+        while let Ok((mut conn, _)) = listener.accept().await {
+            accept_count_srv.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                while let Some((head, body)) = read_one_http1_request(&mut conn).await {
+                    let resp_body: Vec<u8> = if head.starts_with("POST ") {
+                        assert_eq!(body, b"ping");
+                        b"pong".to_vec()
+                    } else if head.starts_with("GET /1 ") {
+                        b"res1".to_vec()
+                    } else {
+                        b"res3".to_vec()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                        resp_body.len()
+                    );
+                    if conn.write_all(resp.as_bytes()).await.is_err()
+                        || conn.write_all(&resp_body).await.is_err()
+                        || conn.flush().await.is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let shared = Arc::new(H2PluginShared::new(
+        String::new(),
+        String::new(),
+        HashMap::new(),
+        Backend::Plain {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+        },
+    ));
+
+    // Inbound h2 connection 1: GET /1 then POST /2.
+    let (client_io1, plugin_io1) = tokio::io::duplex(1 << 17);
+    let shared1 = Arc::clone(&shared);
+    tokio::spawn(async move {
+        serve_h2_connection_shared(plugin_io1, shared1, "127.0.0.1".parse().unwrap()).await;
+    });
+    let (mut sr1, conn1) = h2::client::handshake(client_io1).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn1.await;
+    });
+    assert_eq!(
+        send_h2_req(&mut sr1, "GET", "/1", None).await,
+        (http::StatusCode::OK, b"res1".to_vec())
+    );
+    assert_eq!(
+        send_h2_req(&mut sr1, "POST", "/2", Some(b"ping")).await,
+        (http::StatusCode::OK, b"pong".to_vec())
+    );
+    drop(sr1);
+
+    // Inbound h2 connection 2 sharing the same H2PluginShared: GET /3 must
+    // still reuse the single backend TCP connection pooled above.
+    let (client_io2, plugin_io2) = tokio::io::duplex(1 << 17);
+    let shared2 = Arc::clone(&shared);
+    tokio::spawn(async move {
+        serve_h2_connection_shared(plugin_io2, shared2, "127.0.0.1".parse().unwrap()).await;
+    });
+    let (mut sr2, conn2) = h2::client::handshake(client_io2).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn2.await;
+    });
+    assert_eq!(
+        send_h2_req(&mut sr2, "GET", "/3", None).await,
+        (http::StatusCode::OK, b"res3".to_vec())
+    );
+    assert_eq!(
+        accept_count.load(Ordering::SeqCst),
+        1,
+        "all 3 sequential requests across GET/POST/GET must reuse 1 backend TCP conn"
+    );
+}
+
+#[tokio::test]
+async fn h2_pool_retries_transparently_when_idle_backend_closes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let Some(listener) = bind_or_skip().await else {
+        return;
+    };
+    let addr = listener.local_addr().unwrap();
+    let accept_count = Arc::new(AtomicUsize::new(0));
+    let accept_count_srv = Arc::clone(&accept_count);
+
+    tokio::spawn(async move {
+        // Conn 1: serve req 1 cleanly, then read req 2's head and close without
+        // replying so the client exercises the stale-pool EmptyClose retry path.
+        if let Ok((mut conn1, _)) = listener.accept().await {
+            accept_count_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = read_one_http1_request(&mut conn1).await;
+            let _ = conn1
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await;
+            let _ = conn1.flush().await;
+            let _ = read_one_http1_request(&mut conn1).await;
+            drop(conn1);
+        }
+        // Conn 2: serve the retried GET /2.
+        if let Ok((mut conn2, _)) = listener.accept().await {
+            accept_count_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = read_one_http1_request(&mut conn2).await;
+            let _ = conn2
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok2")
+                .await;
+            let _ = conn2.flush().await;
+        }
+    });
+
+    let shared = Arc::new(H2PluginShared::new(
+        String::new(),
+        String::new(),
+        HashMap::new(),
+        Backend::Plain {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+        },
+    ));
+    let (client_io, plugin_io) = tokio::io::duplex(1 << 17);
+    tokio::spawn(async move {
+        serve_h2_connection_shared(plugin_io, shared, "127.0.0.1".parse().unwrap()).await;
+    });
+    let (mut sr, conn) = h2::client::handshake(client_io).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    assert_eq!(
+        send_h2_req(&mut sr, "GET", "/1", None).await,
+        (http::StatusCode::OK, b"ok".to_vec())
+    );
+    assert_eq!(
+        send_h2_req(&mut sr, "GET", "/2", None).await,
+        (http::StatusCode::OK, b"ok2".to_vec())
+    );
+    assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn h2_pool_does_not_reuse_after_connection_close_response() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let Some(listener) = bind_or_skip().await else {
+        return;
+    };
+    let addr = listener.local_addr().unwrap();
+    let accept_count = Arc::new(AtomicUsize::new(0));
+    let accept_count_srv = Arc::clone(&accept_count);
+
+    tokio::spawn(async move {
+        // Conn 1: advertise Connection: close while keeping TCP socket open briefly
+        // so only response-header handling prevents pooling.
+        if let Ok((mut conn1, _)) = listener.accept().await {
+            accept_count_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = read_one_http1_request(&mut conn1).await;
+            let _ = conn1
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok")
+                .await;
+            let _ = conn1.flush().await;
+            tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    conn1.read(&mut buf),
+                )
+                .await;
+            });
+        }
+        // Conn 2: must receive GET /2 on a fresh backend socket.
+        if let Ok((mut conn2, _)) = listener.accept().await {
+            accept_count_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = read_one_http1_request(&mut conn2).await;
+            let _ = conn2
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok2")
+                .await;
+            let _ = conn2.flush().await;
+        }
+    });
+
+    let shared = Arc::new(H2PluginShared::new(
+        String::new(),
+        String::new(),
+        HashMap::new(),
+        Backend::Plain {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+        },
+    ));
+    let (client_io, plugin_io) = tokio::io::duplex(1 << 17);
+    tokio::spawn(async move {
+        serve_h2_connection_shared(plugin_io, shared, "127.0.0.1".parse().unwrap()).await;
+    });
+    let (mut sr, conn) = h2::client::handshake(client_io).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    assert_eq!(
+        send_h2_req(&mut sr, "GET", "/1", None).await,
+        (http::StatusCode::OK, b"ok".to_vec())
+    );
+    assert_eq!(
+        send_h2_req(&mut sr, "GET", "/2", None).await,
+        (http::StatusCode::OK, b"ok2".to_vec())
+    );
+    assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn h2_invalid_request_content_length_answers_400_without_connecting_backend() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let Some(listener) = bind_or_skip().await else {
+        return;
+    };
+    let addr = listener.local_addr().unwrap();
+    let accept_count = Arc::new(AtomicUsize::new(0));
+    let accept_count_srv = Arc::clone(&accept_count);
+    tokio::spawn(async move {
+        while listener.accept().await.is_ok() {
+            accept_count_srv.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let shared = Arc::new(H2PluginShared::new(
+        String::new(),
+        String::new(),
+        HashMap::new(),
+        Backend::Plain {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+        },
+    ));
+    let (client_io, plugin_io) = tokio::io::duplex(1 << 17);
+    tokio::spawn(async move {
+        serve_h2_connection_shared(plugin_io, shared, "127.0.0.1".parse().unwrap()).await;
+    });
+    let (mut sr, conn) = h2::client::handshake(client_io).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    // h2 0.4 allows an empty content-length header (`parse_u64(b"") -> Ok(0)`),
+    // so an empty-body request with `content-length: ""` reaches `handle_stream`;
+    // h2.rs must reject it with 400 before dialing or touching the backend pool.
+    let req = http::Request::builder()
+        .method("POST")
+        .uri("/bad-cl")
+        .header("content-length", "")
+        .body(())
+        .unwrap();
+    let (resp_fut, _send_stream) = sr.send_request(req, true).unwrap();
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(5), resp_fut)
+        .await
+        .expect("response timed out")
+        .expect("400 response");
+    assert_eq!(resp.status(), http::StatusCode::BAD_REQUEST);
+    assert_eq!(accept_count.load(Ordering::SeqCst), 0);
 }
