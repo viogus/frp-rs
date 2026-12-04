@@ -3,6 +3,8 @@
 //!
 //! Go frp compat: StaticFilePlugin.
 
+#![cfg(feature = "client-plugins")]
+
 use std::path::PathBuf;
 use std::time::Duration;
 

@@ -687,22 +687,24 @@ All fields available in the `[proxies.plugin]` section:
 
 ## Feature Gate Summary
 
-| Plugin           | Requires TLS feature | Requires Unix | Required config fields        |
-|------------------|----------------------|---------------|-------------------------------|
-| http_proxy       | no                   | no            | —                             |
-| socks5           | no                   | no            | —                             |
-| static_file      | no                   | no            | `local_path`                  |
-| unix_domain_socket | no                 | **yes**       | `local_addr`                  |
-| http2http        | no                   | no            | `local_addr`                  |
-| http2https       | **yes**              | no            | `local_addr`                  |
-| https2http       | **yes**              | no            | `local_addr`, `crt_file`, `key_file` |
-| https2https      | **yes**              | no            | `local_addr`, `crt_file`, `key_file` |
-| tls2raw          | **yes**              | no            | `local_addr`, `crt_file`, `key_file` |
-| http2connect     | no (gated by `http2http`; TLS optional) | no | — (optional `crt_file`/`key_file`) |
-| virtual_net      | no                   | no            | `[virtualNet] address`        |
+Local client plugins are gated behind default-on `client-plugins` (`frp-client` and `frpc`, enabled in `default` and `tiny`, disabled in `frpc-micro`); `visitor_plugin` stays compiled unconditionally, and `virtual_net` is gated by `vnet`:
 
-Plugins compiled without the required feature will return a descriptive error
-at startup rather than silently failing.
+| Plugin             | Required Cargo features                         | Requires Unix | Required config fields               |
+|--------------------|-------------------------------------------------|---------------|--------------------------------------|
+| http_proxy         | `client-plugins`                                | no            | —                                    |
+| socks5             | `client-plugins`                                | no            | —                                    |
+| static_file        | `client-plugins`                                | no            | `local_path`                         |
+| unix_domain_socket | `client-plugins`                                | **yes**       | `local_addr`                         |
+| http2http          | `client-plugins`                                | no            | `local_addr`                         |
+| http2https         | `client-plugins`, `tls`                         | no            | `local_addr`                         |
+| https2http         | `client-plugins`, `tls`                         | no            | `local_addr`, `crt_file`, `key_file` |
+| https2https        | `client-plugins`, `tls`                         | no            | `local_addr`, `crt_file`, `key_file` |
+| tls2raw            | `client-plugins`, `tls`                         | no            | `local_addr`, `crt_file`, `key_file` |
+| http2connect       | `http2http` (implies `tls`, `client-plugins`)   | no            | — (optional `crt_file`/`key_file`)   |
+| visitor_plugin     | — (always compiled, including `frpc-micro`)     | no            | visitor runtime context              |
+| virtual_net        | `vnet`                                          | no            | `[virtualNet] address`               |
+
+Listener plugins whose required `client-plugins` or `http2http` Cargo feature is disabled return `Error::Config` at startup, while `tls` or Unix-socket feature gaps return `Error::Transport` rather than silently failing or panicking (`virtual_net` skips local listener startup and instead handles work connections on the `vnet`-gated `work_conn` path).
 
 ------------------------------------------------------------------------------
 

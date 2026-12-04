@@ -28,7 +28,7 @@
 //! head would say `127.0.0.1` (fallback) or carry no XFF line at all — both
 //! failure modes are asserted against.
 
-#![cfg(feature = "tls")]
+#![cfg(all(feature = "tls", feature = "client-plugins"))]
 
 mod common;
 

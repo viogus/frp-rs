@@ -5,6 +5,8 @@
 //! TCP control connection performs the handshake and UDP ASSOCIATE, then a
 //! UDP socket exchanges SOCKS5-framed datagrams with the advertised relay.
 
+#![cfg(feature = "client-plugins")]
+
 use std::net::SocketAddr;
 use std::time::Duration;
 

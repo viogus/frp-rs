@@ -3,7 +3,7 @@
 //!
 //! Go frp compat: UnixDomainSocketPlugin.
 
-#![cfg(unix)]
+#![cfg(all(unix, feature = "client-plugins"))]
 
 use std::path::PathBuf;
 use std::time::Duration;

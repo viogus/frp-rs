@@ -21,8 +21,9 @@ admin = ["frp-client/admin"]
 compression = ["frp-client/compression"]
 chacha20 = ["frp-client/chacha20"]
 tcp-mux = ["frp-client/tcp-mux"]
-# Tiny: removes heavy protocols (QUIC/KCP/WS/OIDC) but keeps TLS + tcp-mux
-tiny = ["frp-client/tls", "frp-client/tcp-mux"]
+client-plugins = ["frp-client/client-plugins"]
+# Tiny: removes heavy protocols (QUIC/KCP/WS/OIDC) but keeps TLS + tcp-mux + client-plugins
+tiny = ["frp-client/tls", "frp-client/tcp-mux", "frp-client/client-plugins"]
 # Micro: absolutely minimal — just TCP + V1/V2 core, no optional deps
 micro = []
 # Enable debug/trace logging for development. Default: info only.

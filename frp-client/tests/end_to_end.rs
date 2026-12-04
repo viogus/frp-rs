@@ -1,16 +1,18 @@
 mod common;
 
-use common::{
-    allocate_port, allocate_udp_port, init_tracing, start_echo_server, start_frps,
-    start_udp_echo_server, wait_for_port, TestHarness,
-};
+use common::{allocate_port, init_tracing, start_echo_server, wait_for_port, TestHarness};
+#[cfg(feature = "client-plugins")]
+use common::{allocate_udp_port, start_frps, start_udp_echo_server};
+#[cfg(feature = "client-plugins")]
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use frp_client::service::Service as ClientService;
-use frp_core::config::{ClientConfig, PluginConfig, ProxyConfig, ServerConfig};
+#[cfg(feature = "client-plugins")]
+use frp_core::config::PluginConfig;
+use frp_core::config::{ClientConfig, ProxyConfig, ServerConfig};
 use frp_server::service::Service as ServerService;
 
 fn tls_cert_dir() -> PathBuf {
@@ -110,7 +112,7 @@ async fn test_e2e_tcp_proxy_encrypted() {
 /// -p frp-client --no-default-features --test end_to_end
 /// test_e2e_tcp_proxy_over_websocket` exits 101, panicking at the
 /// `await.expect("proxy port ready")` this gate guards
-/// (frp-client/tests/end_to_end.rs:223 in this tree); with
+/// (frp-client/tests/end_to_end.rs:225 in this tree); with
 /// `--no-default-features --features websocket` the target is 7 passed /
 /// 0 failed. The gate is on frp-client's own `websocket`, not frp-core's:
 /// measured with `cargo check -p frp-client --no-default-features --test
@@ -599,6 +601,7 @@ async fn test_e2e_tcp_proxy_over_yamux() {
     assert_eq!(&buf2, payload2, "second yamux echo should match");
 }
 
+#[cfg(feature = "client-plugins")]
 async fn socks5_connect_with_retry(proxy_port: u16, target_port: u16) -> tokio::net::TcpStream {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -637,6 +640,7 @@ async fn socks5_connect_with_retry(proxy_port: u16, target_port: u16) -> tokio::
 /// `ClientConfig::inject_socks5_udp_companions` register `<name>__udp` on the
 /// same `remote_port`, so the client sees one port for TCP CONNECT and UDP
 /// ASSOCIATE. No manual `type = "udp"` proxy is configured.
+#[cfg(feature = "client-plugins")]
 #[tokio::test]
 async fn test_e2e_socks5_udp_auto_companion_same_port() {
     init_tracing();

@@ -80,7 +80,6 @@ hyper-util = { version = "0.1", features = ["client-legacy", "tokio", "http1"] }
 # is already in the tree via axum/hyper; zero additional size.
 tower-service = "0.3"
 http-body-util = "0.1"
-webpki-roots = "1"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "json", "query", "tracing"] }
 prometheus = { version = "0.14", default-features = false }
 yamux = "0.14"

@@ -124,29 +124,33 @@ struct PluginDef {
     cfg: HttpPluginConfig,
     /// HTTP client honoring the plugin's TLS verify setting
     /// (Go http.go: InsecureSkipVerify: !options.TLSVerify).
-    /// `None` when the client could not be built at all — the plugin is then
-    /// skipped on every notify (logged at debug) instead of panicking.
-    client: Option<frp_core::http_client::HttpClient>,
+    /// Build failures are retained and cause every matching `notify` call to
+    /// fail closed instead of bypassing plugin enforcement.
+    client: Result<frp_core::http_client::HttpClient, String>,
 }
 
 impl HttpPluginManager {
     /// Create a new manager from plugin configs.
     pub fn new(configs: Vec<HttpPluginConfig>) -> Self {
+        let users = std::sync::RwLock::new(std::collections::HashMap::new());
+        if configs.is_empty() {
+            return Self {
+                plugins: Arc::new(Vec::new()),
+                users,
+            };
+        }
         // Per-plugin timeout is enforced by tokio::time::timeout below.
         // No client-level timeout — the tokio wrapper covers connect + full
         // request lifecycle and respects per-plugin timeout config.
-        let client = match frp_core::http_client::HttpClientBuilder::new().build() {
-            Ok(c) => Some(c),
-            Err(e) => {
+        let default_client = frp_core::http_client::HttpClientBuilder::new()
+            .build()
+            .map_err(|e| {
                 tracing::error!(
                     "Failed to build default HTTP plugin client: {e}. \
-                     HTTP plugin notifications will be unavailable."
+                     HTTP plugin notifications will fail closed."
                 );
-                // Degrade instead of panicking: leave the client as None and
-                // skip every plugin notification (logged at debug on notify).
-                None
-            }
-        };
+                e
+            });
         let plugins = configs
             .into_iter()
             .map(|mut cfg| {
@@ -160,29 +164,26 @@ impl HttpPluginManager {
                 let base = join_plugin_base(&cfg.addr, &cfg.path);
                 let client = if base.starts_with("https://") && !cfg.tls_verify {
                     // Go compat: tlsVerify=false → InsecureSkipVerify.
-                    match frp_core::http_client::HttpClientBuilder::new()
+                    frp_core::http_client::HttpClientBuilder::new()
                         .tls_skip_verify(true)
                         .build()
-                    {
-                        Ok(c) => Some(c),
-                        Err(e) => {
-                            tracing::warn!(
+                        .map_err(|e| {
+                            tracing::error!(
                                 plugin_name = %cfg.name,
                                 error = %e,
-                                "Failed to build insecure HTTP plugin client, falling back to default"
+                                "Failed to build insecure HTTP plugin client; failing closed"
                             );
-                            client.clone()
-                        }
-                    }
+                            e
+                        })
                 } else {
-                    client.clone()
+                    default_client.clone()
                 };
                 PluginDef { cfg, client }
             })
             .collect();
         Self {
             plugins: Arc::new(plugins),
-            users: std::sync::RwLock::new(std::collections::HashMap::new()),
+            users,
         }
     }
 
@@ -304,15 +305,25 @@ impl HttpPluginManager {
                 HeaderValue::from_str(&reqid).map_err(|e| format!("invalid reqid header: {e}"))?,
             );
             headers.insert("Content-Type", HeaderValue::from_static("application/json"));
-            // Client is None (initial build failed): skip this plugin's
-            // notify — it would fail for every request anyway. Never panic.
-            let Some(client) = &plugin.client else {
-                tracing::debug!(
-                    plugin_name = %plugin.cfg.name, op = %op,
-                    "HTTP plugin client unavailable, skipping plugin '{}' for op '{}'",
-                    plugin.cfg.name, op
-                );
-                continue;
+            // Fail closed if the HTTP client failed to initialize: a broken
+            // plugin must reject matching operations rather than pass them through.
+            let client = match &plugin.client {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::error!(
+                        plugin_name = %plugin.cfg.name,
+                        op = %op,
+                        error = %e,
+                        "Server plugin '{}' HTTP client unavailable for op '{}': {}",
+                        plugin.cfg.name,
+                        op,
+                        e
+                    );
+                    return Err(format!(
+                        "send {op} request to plugin [{}] client unavailable",
+                        plugin.cfg.name
+                    ));
+                }
             };
             let result =
                 tokio::time::timeout(timeout, client.post_with_headers(&url, headers, body)).await;
@@ -551,6 +562,34 @@ mod tests {
         assert_eq!(
             join_plugin_base("http://127.0.0.1:4000/handler", ""),
             "http://127.0.0.1:4000/handler"
+        );
+    }
+
+    #[tokio::test]
+    async fn unavailable_client_fails_notify_closed() {
+        let manager = HttpPluginManager {
+            plugins: super::Arc::new(vec![super::PluginDef {
+                cfg: frp_core::config::HttpPluginConfig {
+                    name: "broken-plugin".into(),
+                    addr: "http://127.0.0.1:1".into(),
+                    path: "/handler".into(),
+                    ops: vec!["Login".into()],
+                    timeout: 5,
+                    enable_control: true,
+                    tls_verify: true,
+                },
+                client: Err("simulated client init failure".into()),
+            }]),
+            users: std::sync::RwLock::new(std::collections::HashMap::new()),
+        };
+
+        let err = manager
+            .notify("login", serde_json::json!({}))
+            .await
+            .expect_err("unavailable plugin client must fail notify closed");
+        assert!(
+            err.contains("client unavailable"),
+            "unexpected error: {err}"
         );
     }
 }

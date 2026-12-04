@@ -83,11 +83,12 @@ Feature flags across crates:
 | `oidc` | frp-core | OIDC auth (in-tree ring JWT verify, hyper) |
 | `ssh` | frp-server | SSH gateway (russh, rand 0.10) |
 | `dashboard` | frp-server | Metrics/status API (prometheus, axum) |
-| `tls` | frp-core/server/client | TLS encryption (rustls, webpki-roots) |
+| `tls` | frp-core/server/client | TLS encryption (rustls, rustls-platform-verifier) |
 | `compression` | frp-core | Snappy bridge compression (snap) |
 | `chacha20` | frp-core | XChaCha20-Poly1305 V2 cipher (AES-256-GCM stays) |
 | `http-proxy` | frp-server | HTTP proxy plugin (hyper/http-client) |
-| `http2http` | frp-client | HTTP/2 (h2) for https2*/http2connect plugins; implies `tls` |
+| `http2http` | frp-client | HTTP/2 (h2) for https2*/http2connect plugins; implies `tls` + `client-plugins` |
+| `client-plugins` | frp-client | Local client plugins (`http_proxy`, `socks5`, `static_file`, `https2*`, `unix_domain_socket`, `tls2raw`; default + tiny ON, micro OFF) |
 | `tcp-mux` | frp-core/server/client | yamux stream multiplexing (~80KB) |
 | `vnet` | frp-core/server/client | L3 VPN / TUN device routing |
 | `admin` | frp-client | frpc admin API (axum) |
@@ -99,12 +100,12 @@ Feature flags across crates:
 | `debug-logs` | frp-core | debug/trace logging (dev only) |
 
 **Default features:**
-- `frps`: `websocket`, `kcp`, `quic`, `oidc`, `tls`, `http-proxy`, `compression`, `chacha20`, `tcp-mux`, `ssh`; `frpc`: drops `http-proxy`/`ssh`, adds `http2http` + client-only `stun`
+- `frps`: `websocket`, `kcp`, `quic`, `oidc`, `tls`, `http-proxy`, `compression`, `chacha20`, `tcp-mux`, `ssh`; `frpc`: drops `http-proxy`/`ssh`, adds `http2http`, `client-plugins`, and client-only `stun`
 - Implications: `quic`→`tls`, `oidc`→`http-client`; `frp-core` enables `vnet` by default while `frps`/`frpc` keep `tcp-mux` (`frpc` keeps `stun`) and leave `vnet` opt-in
 
 **Opt-in (NOT default):**
 - Optional: `admin` (`frpc` ~1MB), `dashboard`, `mimalloc`, `otel`, `debug-logs`, `profiling`, `mem-profile`, `vnet`
-- `http-proxy`: **default-on** on `frps` (`[[httpPlugins]]` + h2c vhost); client `http_proxy` compiles unconditionally
+- `http-proxy`: **default-on** on `frps` (`[[httpPlugins]]` + h2c vhost); client plugins gated by default-on `client-plugins` (off in `frpc-micro`)
 - `mem-profile`: `CountingAlloc` + 1 Hz `MEMPROFILE` stderr emitter, cfg-exclusive with `mimalloc` (off in all release builds)
 - Memory baseline only: `cargo build -p frps -p frpc --features mem-profile`
 
@@ -147,7 +148,7 @@ a review must refuse to accept — is in
 
 ## Current Health
 
-**Last verified: 2026-11-29 at `5ad60fd8`.** Round-by-round history is in
+**Last verified: 2026-12-04 at `e106ca59`.** Round-by-round history is in
 [`docs/history/development-log.md`](docs/history/development-log.md).
 
 Countable figures are **generated, not hand-maintained** — run
@@ -263,6 +264,7 @@ Pre-approved tech stack. Use these unless strong reason to deviate:
 - `tokio-tungstenite` — replaced by in-tree manual RFC 6455 framing (`frp-core/src/transport/websocket.rs`)
 - `jsonwebtoken` — replaced by in-tree ring-based JWS verification (`frp-core/src/auth/oidc_jwt.rs`) on 2026-10-30; 11.x has no `ring` backend, so the 9.3.1 line could not be upgraded
 - `uuid` — replaced by inline `frp_core::new_uuid_v4()` on `rand::rngs::SysRng`
+- `webpki-roots` — replaced by `rustls-platform-verifier` (OS trust store; Docker `FROM scratch` ships `/etc/ssl/certs/ca-certificates.crt`)
 - `libc` — active direct dependency (frp-core Linux splice(2), frp-vnet TUN ioctl)
 
 > Note: "banned" means no **direct** dependency. Several remain **transitively** in default `frps` via the SSH feature chain (russh 0.65.4 → ssh-key): `data-encoding`, `sha2`, `hkdf`, `hmac` (plus `lazy_static` via `tracing-subscriber`). Elsewhere in the workspace/lockfile, `base64` enters only via `axum`/dev `rcgen` rather than default `frps`, and `aes-gcm` survives only as an orphaned `Cargo.lock` entry. Direct use stays forbidden.

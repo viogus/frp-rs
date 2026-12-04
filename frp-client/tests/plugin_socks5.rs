@@ -3,6 +3,8 @@
 //!
 //! Go frp compat: Socks5ProxyPlugin.
 
+#![cfg(feature = "client-plugins")]
+
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
