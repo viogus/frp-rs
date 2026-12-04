@@ -514,6 +514,9 @@ pub fn format_socket_addr(host: &str, port: u16) -> String {
     }
 }
 
+#[cfg(any(feature = "tls", feature = "http-client"))]
+pub(crate) mod tls_verifier;
+
 #[cfg(test)]
 mod uuid_tests {
     #[test]

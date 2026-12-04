@@ -19,6 +19,8 @@
 //! Pin 2 (unchanged behavior): a health-configured LOCAL-port proxy whose
 //! probe target stays unhealthy (silent listener) still does NOT register.
 
+#![cfg(feature = "client-plugins")]
+
 mod common;
 
 use std::sync::Arc;

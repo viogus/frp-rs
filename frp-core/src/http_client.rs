@@ -163,8 +163,32 @@ impl tokio::io::AsyncWrite for TunnelStream {
 #[derive(Clone)]
 struct HttpConnect {
     proxy_url: Option<String>,
-    tls_config: Arc<rustls::ClientConfig>,
+    tls_config: Arc<LazyTlsConfig>,
     dial_timeout: Duration,
+}
+
+struct LazyTlsConfig {
+    skip_verify: bool,
+    custom_store: Option<rustls::RootCertStore>,
+    cached: std::sync::OnceLock<Result<Arc<rustls::ClientConfig>, String>>,
+}
+
+impl LazyTlsConfig {
+    fn new(skip_verify: bool, custom_store: Option<rustls::RootCertStore>) -> Self {
+        Self {
+            skip_verify,
+            custom_store,
+            cached: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn get_or_init(&self) -> Result<Arc<rustls::ClientConfig>, String> {
+        self.cached
+            .get_or_init(|| {
+                build_tls_config_from_store(self.skip_verify, self.custom_store.clone())
+            })
+            .clone()
+    }
 }
 
 impl tower_service::Service<Uri> for HttpConnect {
@@ -200,6 +224,14 @@ impl tower_service::Service<Uri> for HttpConnect {
                     80
                 });
             let is_tls = uri.scheme_str() == Some("https");
+            // Initialize TLS config lazily on first HTTPS request so plaintext
+            // HTTP clients succeed on certless hosts, while HTTPS still fails
+            // closed before dialing if the OS trust store is unavailable.
+            let tls_config = if is_tls {
+                Some(tls_config.get_or_init().map_err(std::io::Error::other)?)
+            } else {
+                None
+            };
 
             // host may be an IPv6 literal; hyper's Uri::host() strips the
             // brackets from "[::1]" (the authority keeps them). Normalize
@@ -241,7 +273,7 @@ impl tower_service::Service<Uri> for HttpConnect {
                 }
             };
 
-            if is_tls {
+            if let Some(tls_config) = tls_config {
                 let server_name = rustls::pki_types::ServerName::try_from(host_bare.to_string())
                     .map_err(std::io::Error::other)?;
                 let connector = tokio_rustls::TlsConnector::from(tls_config);
@@ -310,45 +342,51 @@ impl rustls::client::danger::ServerCertVerifier for NoCertificateVerification {
     }
 }
 
-fn build_tls_config(
+fn parse_custom_ca_pem(pem: &[u8]) -> Result<rustls::RootCertStore, String> {
+    let certs = rustls::pki_types::pem::PemObject::pem_slice_iter(pem)
+        .collect::<Result<Vec<CertificateDer<'_>>, _>>()
+        .map_err(|e| format!("OIDC: failed to parse CA certificate PEM: {e}"))?;
+    if certs.is_empty() {
+        return Err("OIDC: no certificates found in CA certificate PEM — \
+             check the file format (expecting PEM-encoded X.509)"
+            .into());
+    }
+    let mut root_store = rustls::RootCertStore::empty();
+    for cert in certs {
+        root_store
+            .add(cert)
+            .map_err(|e| format!("OIDC: invalid CA certificate: {e}"))?;
+    }
+    Ok(root_store)
+}
+
+fn build_tls_config_from_store(
     skip_verify: bool,
-    ca_cert_pem: Option<&[u8]>,
+    custom_store: Option<rustls::RootCertStore>,
 ) -> Result<Arc<rustls::ClientConfig>, String> {
-    if skip_verify {
-        let config = rustls::ClientConfig::builder()
+    let provider = crate::tls_verifier::preferred_crypto_provider();
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("OIDC: TLS protocol versions: {e}"))?;
+    let mut config = if skip_verify {
+        builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
-            .with_no_client_auth();
-        return Ok(Arc::new(config));
-    }
-
-    let mut root_store = rustls::RootCertStore::empty();
-    // Load webpki-roots (Mozilla CA store). ~150 embedded CA certs,
-    // ~200 KB in release binaries — far less than the ICU data reqwest
-    // pulled in via url → idna.
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
-    // If a custom CA cert was provided, add it (extends the store; does not
-    // replace it — matching reqwest's add_root_certificate semantics).
-    if let Some(pem) = ca_cert_pem {
-        let certs = rustls::pki_types::pem::PemObject::pem_slice_iter(pem)
-            .collect::<Result<Vec<CertificateDer<'_>>, _>>()
-            .map_err(|e| format!("OIDC: failed to parse CA certificate PEM: {e}"))?;
-        if certs.is_empty() {
-            return Err("OIDC: no certificates found in CA certificate PEM — \
-                 check the file format (expecting PEM-encoded X.509)"
-                .into());
-        }
-        for cert in certs {
-            root_store
-                .add(cert)
-                .map_err(|e| format!("OIDC: invalid CA certificate: {e}"))?;
-        }
-    }
-
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+            .with_no_client_auth()
+    } else {
+        // When a custom CA cert was provided, pass it alongside the platform
+        // trust store (falls back to the custom store if no system CA bundle
+        // is present).
+        let verifier = crate::tls_verifier::build_server_verifier(custom_store, true)?;
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth()
+    };
+    // Force HTTP/1.1 ALPN: hyper-util's legacy client speaks HTTP/1.1
+    // here (http1-only), and without ALPN some servers fail to
+    // negotiate. The old HttpsConnectorBuilder set this implicitly.
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Arc::new(config))
 }
 
@@ -413,8 +451,8 @@ impl HttpClientBuilder {
     }
 
     /// Add a custom CA certificate in PEM format.
-    /// This extends the root store; webpki-roots built-in CAs are
-    /// still trusted.
+    /// This extends the host platform trust store when available and acts as
+    /// the fallback verifier if the system CA store is unavailable.
     pub fn tls_ca_cert_pem(mut self, pem: Option<Vec<u8>>) -> Self {
         self.ca_cert_pem = pem;
         self
@@ -429,15 +467,17 @@ impl HttpClientBuilder {
 
     /// Build the HTTP client.
     pub fn build(self) -> Result<HttpClient, String> {
-        let mut tls_config = build_tls_config(self.skip_verify, self.ca_cert_pem.as_deref())?;
-        // Force HTTP/1.1 ALPN: hyper-util's legacy client speaks HTTP/1.1
-        // here (http1-only), and without ALPN some servers fail to
-        // negotiate. The old HttpsConnectorBuilder set this implicitly.
-        Arc::make_mut(&mut tls_config).alpn_protocols = vec![b"http/1.1".to_vec()];
+        // Parse custom CA PEM eagerly so invalid/empty PEM fails at build time,
+        // while system trust store loading stays lazy until the first HTTPS request.
+        let custom_store = self
+            .ca_cert_pem
+            .as_deref()
+            .map(parse_custom_ca_pem)
+            .transpose()?;
 
         let connector = HttpConnect {
             proxy_url: self.proxy_url,
-            tls_config,
+            tls_config: Arc::new(LazyTlsConfig::new(self.skip_verify, custom_store)),
             dial_timeout: self.timeout,
         };
         let client: HttpsClient = Client::builder(TokioExecutor::new()).build(connector);
@@ -972,5 +1012,175 @@ mod tests {
 
         origin_task.await.unwrap();
         proxy_task.await.unwrap();
+    }
+
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn https_with_custom_ca_cert_pem_verifies_origin() {
+        use rcgen::{CertificateParams, KeyPair};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+        let key = KeyPair::generate().unwrap();
+        let params = CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let cert_der = CertificateDer::from(cert.der().to_vec());
+        let key_der = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key.serialize_der()));
+
+        let b64 = crate::base64::encode(cert_der.as_ref());
+        let mut ca_pem = String::from("-----BEGIN CERTIFICATE-----\n");
+        for chunk in b64.as_bytes().chunks(64) {
+            ca_pem.push_str(std::str::from_utf8(chunk).unwrap());
+            ca_pem.push('\n');
+        }
+        ca_pem.push_str("-----END CERTIFICATE-----\n");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let provider = crate::tls_verifier::preferred_crypto_provider();
+        let server_cfg = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+
+        let origin = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let mut buf = [0u8; 1024];
+            let n = tls.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("GET /ca-ok"));
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nca-ok")
+                .await
+                .unwrap();
+            tls.flush().await.unwrap();
+            tls.shutdown().await.unwrap();
+        });
+
+        let client = HttpClientBuilder::new()
+            .timeout(Duration::from_secs(5))
+            .tls_ca_cert_pem(Some(ca_pem.into_bytes()))
+            .build()
+            .unwrap();
+        let resp = client
+            .get(&format!("https://127.0.0.1:{}/ca-ok", addr.port()))
+            .await
+            .unwrap();
+        assert!(resp.status().is_success());
+        assert_eq!(resp.text().await.unwrap(), "ca-ok");
+        origin.await.unwrap();
+    }
+
+    #[test]
+    fn invalid_or_empty_ca_pem_fails_eagerly_at_build() {
+        let empty_err = HttpClientBuilder::new()
+            .tls_ca_cert_pem(Some(Vec::new()))
+            .build()
+            .unwrap_err();
+        assert!(
+            empty_err.contains("no certificates found"),
+            "unexpected empty PEM error: {empty_err}"
+        );
+
+        let no_block_err = HttpClientBuilder::new()
+            .tls_ca_cert_pem(Some(b"not a pem".to_vec()))
+            .build()
+            .unwrap_err();
+        assert!(
+            no_block_err.contains("no certificates found"),
+            "unexpected headerless PEM error: {no_block_err}"
+        );
+
+        let bad_err = HttpClientBuilder::new()
+            .tls_ca_cert_pem(Some(
+                b"-----BEGIN CERTIFICATE-----\n!!!not-base64!!!\n-----END CERTIFICATE-----\n"
+                    .to_vec(),
+            ))
+            .build()
+            .unwrap_err();
+        assert!(
+            bad_err.contains("failed to parse CA certificate PEM"),
+            "unexpected malformed PEM error: {bad_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_platform_ca_allows_plain_http_and_fails_closed_on_https() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tower_service::Service;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = accepts.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(req.starts_with("GET /plain "), "unexpected req: {req:?}");
+                sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nplain-ok")
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let cached = std::sync::OnceLock::from(Err(
+            "platform verifier: simulated missing system CA bundle".to_string(),
+        ));
+        let mut connector = HttpConnect {
+            proxy_url: None,
+            tls_config: Arc::new(LazyTlsConfig {
+                skip_verify: false,
+                custom_store: None,
+                cached,
+            }),
+            dial_timeout: Duration::from_secs(5),
+        };
+        let tls_uri: Uri = format!("https://{addr}/tls").parse().unwrap();
+        let conn_err = connector
+            .call(tls_uri)
+            .await
+            .err()
+            .expect("connector must fail closed on https without system CA");
+        assert!(
+            conn_err
+                .to_string()
+                .contains("simulated missing system CA bundle"),
+            "unexpected connector HTTPS error: {conn_err}"
+        );
+
+        let client = HttpClient {
+            inner: Client::builder(TokioExecutor::new()).build(connector),
+            timeout: Duration::from_secs(5),
+        };
+
+        let resp = client.get(&format!("http://{addr}/plain")).await.unwrap();
+        assert!(resp.status().is_success());
+        assert_eq!(resp.text().await.unwrap(), "plain-ok");
+
+        let err = client
+            .get(&format!("https://{addr}/tls"))
+            .await
+            .err()
+            .expect("HTTPS request must fail closed without system CA store");
+        assert!(
+            err.contains("client error (Connect)"),
+            "unexpected HTTPS error: {err}"
+        );
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "failed HTTPS requests must abort before opening a TCP socket"
+        );
+        server.abort();
     }
 }

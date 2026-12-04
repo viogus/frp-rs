@@ -28,11 +28,9 @@ libc.workspace = true
 frp-core = { path = "../frp-core", default-features = false }
 frp-vnet = { workspace = true, optional = true }
 futures-util.workspace = true
-# "fs": static_file.rs wraps a std file handle via tokio::fs::File::from_std
-# (round-8 static_file streaming change); the workspace tokio features do not
-# include "fs" and no other crate requests it, so enable it here — client-only,
-# keeps frps/frpc-server graphs free of the fs module.
-tokio = { workspace = true, features = ["fs"] }
+# "fs": enabled only by `client-plugins` (static_file) and `admin`, keeping
+# `micro` builds free of tokio's fs/spawn_blocking machinery.
+tokio.workspace = true
 tokio-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -53,14 +51,15 @@ rand.workspace = true
 # default frpc. Build with `--features admin` (or `cargo build -p frpc --features admin`)
 # to enable the admin API; `frpc reload`/`status` talk to a running frpc built
 # with this feature and `web_server.port > 0` configured.
-default = ["tls", "kcp", "quic", "websocket", "oidc", "compression", "chacha20", "tcp-mux", "http2http"]
-admin = ["dep:axum", "frp-core/admin-auth", "dep:toml"]
+default = ["tls", "kcp", "quic", "websocket", "oidc", "compression", "chacha20", "tcp-mux", "http2http", "client-plugins"]
+client-plugins = ["tokio/fs"]
+admin = ["dep:axum", "frp-core/admin-auth", "dep:toml", "tokio/fs"]
 tls = ["frp-core/tls", "dep:rustls", "dep:tokio-rustls"]
 # HTTP/2 (h2) support for the https2http/https2https plugins (enableHTTP2
 # path). Implies `tls` — h2 only makes sense on a TLS listener. Kept out of
 # `tls` itself so tiny builds (tls without http2http) skip h2/indexmap/bytes
 # (audit v0.70.1 P2-A3).
-http2http = ["dep:h2", "dep:http", "dep:bytes", "tls"]
+http2http = ["dep:h2", "dep:http", "dep:bytes", "tls", "client-plugins"]
 quic = ["frp-core/quic"]
 kcp = ["frp-core/kcp", "frp-core/stun"]
 websocket = ["frp-core/websocket"]

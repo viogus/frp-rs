@@ -29,7 +29,7 @@ RUN case "${TARGETARCH}" in \
 
 # Install build dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc libc6-dev curl xz-utils && \
+    ca-certificates gcc libc6-dev curl xz-utils && \
     rm -rf /var/lib/apt/lists/*
 
 # Install zig 0.14.0 (matches release workflow version)
@@ -111,6 +111,7 @@ RUN zig cc -target $(cat /tmp/zig_target) -static -O2 \
 # (zig-static) have zero runtime deps. Total image ~3 MB.
 # Reference: ~/Codes/scripts/docker/frp/Dockerfile
 FROM scratch
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=builder /usr/bin/frp /usr/bin/frp
 COPY --from=builder /entrypoint /entrypoint
 ENV FRP_CONF=/app/frp.toml

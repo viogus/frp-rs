@@ -8,7 +8,7 @@
 //! guard per connection (reused across all chunks of that bridge), and
 //! concurrent releases during connection churn must not serialize on a
 //! mutex). Fixed capacity:
-//! `MAX_POOLED_BUFFERS` (128 with `tls`, 32 without, env-overridable).
+//! `MAX_POOLED_BUFFERS` (128 on full builds, 32 on tiny/micro, env-overridable).
 //! Excess buffers are dropped.
 
 use crossbeam_queue::ArrayQueue;
@@ -81,8 +81,8 @@ fn resolve_buffer_size(raw: Option<&str>) -> usize {
 
 /// Maximum number of buffers to retain in the pool.
 ///
-/// Default 128 (`tls` on, 8 MiB of 64 KiB buffers) or 32 (`!tls`); override via
-/// `FRP_BRIDGE_POOL_MAX` (capped at 4096). 32 was too small under high
+/// Default 128 on full builds (8 MiB of 64 KiB buffers) or 32 (`tiny`/`micro`, 2 MiB);
+/// override via `FRP_BRIDGE_POOL_MAX` (capped at 4096). 32 was too small under high
 /// connection churn — excess buffers were dropped and re-allocated. The
 /// retained bytes scale with `FRP_BRIDGE_BUF_KB`: 128 x 64 KiB is the default
 /// ceiling, and a 1 MiB buffer size reaches 128 MiB at the same count. The pool
@@ -98,7 +98,7 @@ static MAX_POOLED_BUFFERS: LazyLock<usize> = LazyLock::new(|| {
         // Lower bound 4: a 0-capacity ArrayQueue drops every buffer and the
         // pool degrades to per-bridge allocation.
         .filter(|n| *n >= 4 && *n <= 4096)
-        .unwrap_or(if cfg!(feature = "tls") { 128 } else { 32 })
+        .unwrap_or(default_pool_max_buffers())
 });
 
 /// A pool of reusable `Vec<u8>` buffers.
@@ -299,6 +299,24 @@ pub(crate) fn pad_zeroes_to(buf: &mut Vec<u8>, target_len: usize) {
     }
 }
 
+/// Default pool slot ceiling: 128 (8 MiB) on full builds, 32 (2 MiB) on
+/// tiny/micro embedded tiers.
+const fn default_pool_max_buffers() -> usize {
+    if cfg!(all(
+        feature = "tls",
+        any(
+            feature = "compression",
+            feature = "kcp",
+            feature = "quic",
+            feature = "websocket",
+        )
+    )) {
+        128
+    } else {
+        32
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,5 +446,33 @@ mod tests {
         let buf = BUFFER_POOL.acquire();
         assert!(buf.capacity() >= *BUFFER_SIZE);
         BUFFER_POOL.release(buf);
+    }
+
+    #[test]
+    fn test_default_pool_max_buffers_matches_tier() {
+        #[cfg(not(feature = "tls"))]
+        assert_eq!(default_pool_max_buffers(), 32);
+
+        #[cfg(all(
+            feature = "tls",
+            not(any(
+                feature = "compression",
+                feature = "kcp",
+                feature = "quic",
+                feature = "websocket",
+            ))
+        ))]
+        assert_eq!(default_pool_max_buffers(), 32);
+
+        #[cfg(all(
+            feature = "tls",
+            any(
+                feature = "compression",
+                feature = "kcp",
+                feature = "quic",
+                feature = "websocket",
+            )
+        ))]
+        assert_eq!(default_pool_max_buffers(), 128);
     }
 }

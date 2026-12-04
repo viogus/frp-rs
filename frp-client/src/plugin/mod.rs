@@ -18,7 +18,9 @@
 
 use std::net::SocketAddr;
 
+#[cfg(feature = "client-plugins")]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(feature = "client-plugins")]
 use tokio::net::TcpStream;
 use tracing::{info, warn};
 
@@ -26,35 +28,62 @@ use crate::service::Service;
 use crate::util::opt_if_empty;
 
 mod context;
-#[cfg(feature = "http2http")]
+#[cfg(all(feature = "client-plugins", feature = "http2http"))]
 mod h2;
+#[cfg(feature = "client-plugins")]
 mod http;
-#[cfg(feature = "http2http")]
+#[cfg(all(feature = "client-plugins", feature = "http2http"))]
 mod http2connect;
+#[cfg(feature = "client-plugins")]
 mod http2http;
+#[cfg(feature = "client-plugins")]
 mod http2https;
+#[cfg(feature = "client-plugins")]
 mod https2http;
+#[cfg(feature = "client-plugins")]
 mod https2https;
+#[cfg(feature = "client-plugins")]
 mod socks5;
+#[cfg(feature = "client-plugins")]
 mod socks5_udp;
+#[cfg(feature = "client-plugins")]
 mod static_file;
-#[cfg(test)]
+#[cfg(all(test, feature = "client-plugins"))]
 mod test_support;
+#[cfg(feature = "client-plugins")]
 mod tls2raw;
+#[cfg(feature = "client-plugins")]
 mod unix_socket;
 mod visitor;
 
 pub(crate) use context::PluginContext;
+#[cfg(feature = "client-plugins")]
 pub use http::start_http_proxy;
-#[cfg(feature = "http2http")]
+#[cfg(all(feature = "client-plugins", feature = "http2http"))]
 pub use http2connect::start_http2connect;
+#[cfg(feature = "client-plugins")]
 pub use http2http::start_http2http_plugin;
+#[cfg(feature = "client-plugins")]
 pub use http2https::start_http2https_plugin;
+#[cfg(feature = "client-plugins")]
 pub use https2http::start_https2http_plugin;
+#[cfg(feature = "client-plugins")]
 pub use https2https::start_https2https_plugin;
+#[cfg(feature = "client-plugins")]
 pub use socks5::start_socks5_proxy;
+#[cfg(feature = "client-plugins")]
 pub use static_file::start_static_file_proxy;
+#[cfg(feature = "client-plugins")]
 pub(crate) use tls2raw::start_tls2raw_plugin;
+#[cfg(not(feature = "client-plugins"))]
+pub(crate) async fn start_tls2raw_plugin(
+    _cfg: &frp_core::config::PluginConfig,
+) -> Result<PluginHandle, frp_core::Error> {
+    Err(frp_core::Error::Config(
+        "tls2raw plugin requires the `client-plugins` feature".into(),
+    ))
+}
+#[cfg(feature = "client-plugins")]
 pub use unix_socket::start_unix_socket_plugin;
 pub(crate) use visitor::start_visitor_plugin;
 
@@ -93,19 +122,21 @@ impl Drop for PluginHandle {
 /// http2http/http2https never register or consult this — Go does not call
 /// SetXForwarded there. Lookup miss (health-check or stray dial) falls back
 /// to the loopback peer, which is today's behavior.
+#[cfg(feature = "client-plugins")]
 static REAL_TUNNEL_PEER: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<u16, SocketAddr>>,
 > = std::sync::OnceLock::new();
 
-#[cfg(feature = "tls")]
+#[cfg(all(feature = "client-plugins", feature = "tls"))]
 static REAL_TUNNEL_PEER_NOTIFY: std::sync::OnceLock<tokio::sync::Notify> =
     std::sync::OnceLock::new();
 
+#[cfg(feature = "client-plugins")]
 fn real_tunnel_peer_map() -> &'static std::sync::Mutex<std::collections::HashMap<u16, SocketAddr>> {
     REAL_TUNNEL_PEER.get_or_init(Default::default)
 }
 
-#[cfg(feature = "tls")]
+#[cfg(all(feature = "client-plugins", feature = "tls"))]
 fn real_tunnel_peer_notify() -> &'static tokio::sync::Notify {
     REAL_TUNNEL_PEER_NOTIFY.get_or_init(tokio::sync::Notify::new)
 }
@@ -119,11 +150,13 @@ fn real_tunnel_peer_notify() -> &'static tokio::sync::Notify {
 /// port is stale forever, and when the OS later recycles that port for an
 /// UNRELATED dial the stale entry misattributes that connection's
 /// X-Forwarded-For (the take-once consume would fire on the wrong conn).
+#[cfg(feature = "client-plugins")]
 pub(crate) struct PluginPeerGuard {
     dialer_port: u16,
     real_peer: SocketAddr,
 }
 
+#[cfg(feature = "client-plugins")]
 impl Drop for PluginPeerGuard {
     fn drop(&mut self) {
         // Remove only when the entry is still the one THIS guard registered
@@ -138,11 +171,20 @@ impl Drop for PluginPeerGuard {
     }
 }
 
+#[cfg(not(feature = "client-plugins"))]
+pub(crate) struct PluginPeerGuard;
+
+#[cfg(not(feature = "client-plugins"))]
+pub(crate) fn register_plugin_peer(_dialer_port: u16, _real_peer: SocketAddr) -> PluginPeerGuard {
+    PluginPeerGuard
+}
+
 /// Register the real tunnel peer for one plugin connection, keyed by the
 /// work-conn dialer's local ephemeral port (kernel-assigned, unique per
 /// concurrent dial). Called right after the dial succeeds; the accept
 /// handler for that connection consumes the entry. Returns a guard whose
 /// Drop removes the entry (see PluginPeerGuard).
+#[cfg(feature = "client-plugins")]
 pub(crate) fn register_plugin_peer(dialer_port: u16, real_peer: SocketAddr) -> PluginPeerGuard {
     real_tunnel_peer_map()
         .lock()
@@ -164,6 +206,7 @@ pub(crate) fn register_plugin_peer(dialer_port: u16, real_peer: SocketAddr) -> P
 /// handler is somehow still mid-flight: an entry cleared under it degrades
 /// that one connection to the loopback peer fallback, the status quo
 /// before the registry existed.
+#[cfg(feature = "client-plugins")]
 pub(crate) fn clear_plugin_peers() {
     real_tunnel_peer_map()
         .lock()
@@ -180,7 +223,7 @@ pub(crate) fn clear_plugin_peers() {
 /// registry, so the take side is `tls`-gated: in `micro` (no TLS) it would
 /// be dead code. The register side stays unconditional — `work_conn.rs`
 /// registers for those plugin names in every build.
-#[cfg(feature = "tls")]
+#[cfg(all(feature = "client-plugins", feature = "tls"))]
 fn take_plugin_peer(dialer_port: u16) -> Option<SocketAddr> {
     real_tunnel_peer_map()
         .lock()
@@ -188,7 +231,7 @@ fn take_plugin_peer(dialer_port: u16) -> Option<SocketAddr> {
         .remove(&dialer_port)
 }
 
-#[cfg(feature = "tls")]
+#[cfg(all(feature = "client-plugins", feature = "tls"))]
 pub(crate) async fn plugin_peer_ip(peer: SocketAddr) -> std::net::IpAddr {
     // Fast path: work_conn pre-binds its local loopback port and registers the
     // real tunnel peer BEFORE `connect()` sends SYN, so normal tunneled
@@ -223,6 +266,7 @@ pub(crate) async fn plugin_peer_ip(peer: SocketAddr) -> std::net::IpAddr {
 ///
 /// `handler` receives the accepted `TcpStream`, peer address, and a clone of
 /// `state`. It is spawned as a fresh `tokio::task` per connection.
+#[cfg(feature = "client-plugins")]
 pub(crate) async fn serve_plugin<S, H, Fut>(
     plugin_name: &'static str,
     state: S,
@@ -326,6 +370,7 @@ where
 /// therefore track in-flight concurrency, not cumulative accepts. Handler
 /// errors are already logged inside the handler, so the `()` output is
 /// dropped.
+#[cfg(feature = "client-plugins")]
 fn reap_finished_handlers(handlers: &mut tokio::task::JoinSet<()>) {
     while handlers.try_join_next().is_some() {}
 }
@@ -361,21 +406,40 @@ pub(crate) async fn dispatch_plugin_start(
         );
     }
     match plugin_cfg.plugin_type.as_str() {
+        #[cfg(feature = "client-plugins")]
         "http_proxy" => start_http_proxy(plugin_cfg).await,
+        #[cfg(feature = "client-plugins")]
         "socks5" => start_socks5_proxy(plugin_cfg).await,
+        #[cfg(feature = "client-plugins")]
         "static_file" => start_static_file_proxy(plugin_cfg).await,
+        #[cfg(feature = "client-plugins")]
         "unix_domain_socket" => start_unix_socket_plugin(plugin_cfg).await,
         "tls2raw" => start_tls2raw_plugin(plugin_cfg).await,
+        #[cfg(feature = "client-plugins")]
         "http2http" => start_http2http_plugin(plugin_cfg).await,
-        #[cfg(feature = "http2http")]
+        #[cfg(all(feature = "client-plugins", feature = "http2http"))]
         "http2connect" => start_http2connect(plugin_cfg).await,
-        #[cfg(not(feature = "http2http"))]
+        #[cfg(all(feature = "client-plugins", not(feature = "http2http")))]
         "http2connect" => Err(frp_core::Error::Config(
             "http2connect plugin requires the http2http feature".into(),
         )),
+        #[cfg(feature = "client-plugins")]
         "http2https" => start_http2https_plugin(plugin_cfg).await,
+        #[cfg(feature = "client-plugins")]
         "https2http" => start_https2http_plugin(plugin_cfg).await,
+        #[cfg(feature = "client-plugins")]
         "https2https" => start_https2https_plugin(plugin_cfg).await,
+        #[cfg(not(feature = "client-plugins"))]
+        "http_proxy" | "socks5" | "static_file" | "unix_domain_socket" | "http2connect"
+        | "http2http" | "http2https" | "https2http" | "https2https" => {
+            Err(frp_core::Error::Config(
+                format!(
+                    "plugin `{}` is disabled in this build (requires the `client-plugins` feature)",
+                    plugin_cfg.plugin_type
+                )
+                .into(),
+            ))
+        }
         "visitor_plugin" => {
             let ctx = plugin_ctx.ok_or_else(|| {
                 frp_core::Error::Config("visitor_plugin requires PluginContext".into())
@@ -393,6 +457,7 @@ pub(crate) async fn dispatch_plugin_start(
 /// Uses `frp_core::buffer_pool::PoolGuard` (`FRP_BRIDGE_BUF_KB`, 64 KiB
 /// default) instead of allocating a fresh `BufReader` per request, preserving
 /// flush-on-EOF semantics.
+#[cfg(feature = "client-plugins")]
 pub(super) async fn copy_stream_large<R, W>(mut reader: R, writer: &mut W) -> std::io::Result<u64>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -499,11 +564,13 @@ impl Service {
 /// spurious trailing NUL byte whenever the payload length was not a
 /// multiple of 3 ("u1:p1" decoded to "u1:p1\0", so every valid credential
 /// of that shape failed the compare).
+#[cfg(feature = "client-plugins")]
 pub(super) fn base64_decode(input: &str) -> Result<String, ()> {
     let bytes = frp_core::base64::decode(input).map_err(|_| ())?;
     String::from_utf8(bytes).map_err(|_| ())
 }
 
+#[cfg(feature = "client-plugins")]
 pub(super) fn split_host_port(s: &str) -> (&str, u16) {
     // IPv6 bracket notation: [::1]:8080 or [fe80::1%eth0]:443
     if let Some(rest) = s.strip_prefix('[') {
@@ -533,6 +600,7 @@ pub(super) fn split_host_port(s: &str) -> (&str, u16) {
 /// A parsed HTTP request ready to be forwarded: the rewritten head, the
 /// request-body framing, and any body bytes that arrived in the same read
 /// as the head.
+#[cfg(feature = "client-plugins")]
 pub(super) struct ForwardedRequest {
     /// Rewritten HTTP/1.1 request head, ending in `\r\n\r\n`.
     pub head: String,
@@ -548,6 +616,7 @@ pub(super) struct ForwardedRequest {
 }
 
 /// How a request body is framed on the wire (RFC 7230 §3.3.3).
+#[cfg(feature = "client-plugins")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum BodyFraming {
     /// `Content-Length: N` — forward exactly N raw bytes.
@@ -565,6 +634,7 @@ pub(super) enum BodyFraming {
 /// prefix constants are ASCII, so byte-slice comparison is equivalent and
 /// zero-alloc. `s.len() >= p.len()` mirrors `str::starts_with`'s short-length
 /// short-circuit.
+#[cfg(feature = "client-plugins")]
 pub(super) fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
     let s = s.as_bytes();
     let p = prefix.as_bytes();
@@ -579,6 +649,7 @@ pub(super) fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
 /// `strconv.ParseUint` takes no commas, so net/http answers 400). On error
 /// no framing is inferred here — the head builders reject the request on
 /// that error before any body is forwarded.
+#[cfg(feature = "client-plugins")]
 pub(super) fn parse_request_body_framing<'a>(
     headers: impl Iterator<Item = &'a str>,
 ) -> Option<BodyFraming> {
@@ -625,6 +696,7 @@ pub(super) fn parse_request_body_framing<'a>(
 /// semantics match [`parse_request_body_framing`] (the value is the raw
 /// text after the first ':', trimmed — obs-fold merging is not applied
 /// at this face).
+#[cfg(feature = "client-plugins")]
 fn transfer_encoding_group_ok<'a>(headers: impl Iterator<Item = &'a str>) -> bool {
     let mut values: Vec<&str> = Vec::new();
     for line in headers {
@@ -645,6 +717,7 @@ fn transfer_encoding_group_ok<'a>(headers: impl Iterator<Item = &'a str>) -> boo
 /// 7230 §3.3.3, chunked must be the FINAL coding of a comma-separated list
 /// ("gzip, chunked" is chunked; "chunkedfoo" or any coding after chunked is
 /// not) — a substring check would mis-detect `chunkedfoo`.
+#[cfg(feature = "client-plugins")]
 fn transfer_encoding_is_chunked(value: &str) -> bool {
     value
         .split(',')
@@ -681,6 +754,7 @@ fn transfer_encoding_is_chunked(value: &str) -> bool {
 ///   `Err`: the request framing is invalid and the request must be rejected
 ///   (the connection closes — no 400 is sent, like the other parser
 ///   failures).
+#[cfg(feature = "client-plugins")]
 pub(super) fn resolve_content_length<'a>(
     headers: impl Iterator<Item = &'a str>,
 ) -> Result<Option<usize>, String> {
@@ -725,6 +799,7 @@ pub(super) fn resolve_content_length<'a>(
 /// 63)` — unsigned decimal digits only, no sign, no commas, no whitespace,
 /// capped at 2^63-1. `usize` truncation past 64-bit would already have
 /// failed the 63-bit cap on every supported target.
+#[cfg(feature = "client-plugins")]
 fn parse_content_length_value(value: &str) -> Result<Option<usize>, String> {
     if value.is_empty() {
         return Err("invalid empty Content-Length".into());
@@ -755,6 +830,7 @@ fn parse_content_length_value(value: &str) -> Result<Option<usize>, String> {
 /// that Go forwards; malformed shapes and major != 1 tokens still reject.
 /// (Moved here from plugin/http.rs when the request-line parser became
 /// shared — audit round: strict request-line parse across the h1 plugins.)
+#[cfg(feature = "client-plugins")]
 pub(super) fn go_parse_http_version_ok(version: &str) -> bool {
     match version {
         "HTTP/1.0" | "HTTP/1.1" => true,
@@ -777,6 +853,7 @@ pub(super) fn go_parse_http_version_ok(version: &str) -> bool {
 /// Go's order — readRequest parses the request line, then rejects a
 /// non-tchar method with a badRequestError (http.Server renders 400)
 /// BEFORE routing, so a "G@T" request never reaches the handler.
+#[cfg(feature = "client-plugins")]
 pub(super) fn go_valid_method_ok(method: &str) -> bool {
     !method.is_empty()
         && method.bytes().all(|b| {
@@ -824,6 +901,7 @@ pub(super) fn go_valid_method_ok(method: &str) -> bool {
 /// ParseHTTPVersion semantics). The old split_whitespace collapsed every
 /// whitespace run, so tab-joined tokens parsed and multi-space request
 /// lines were forwarded — accept-where-Go-rejects.
+#[cfg(feature = "client-plugins")]
 pub(super) fn parse_request_line(line: &str) -> Option<(&str, &str, &str)> {
     let mut parts = line.splitn(3, ' ');
     let method = parts.next()?;
@@ -861,6 +939,7 @@ pub(super) fn parse_request_line(line: &str) -> Option<(&str, &str, &str)> {
 /// host-modes it too — probe vs go1.25 http.Server: GET
 /// http://h%41st/x answers 400 — but the fix-list scope for the host
 /// gate is the CONNECT authority; see target_has_invalid_escape).
+#[cfg(feature = "client-plugins")]
 pub(super) fn request_target_has_invalid_escape(method: &str, target: &str) -> bool {
     // Round-17 audit finding A: the CTL sweep covers the WHOLE raw target
     // — query included — before the '?' cut (Go url.go parse, go1.25:
@@ -928,6 +1007,7 @@ pub(super) fn request_target_has_invalid_escape(method: &str, target: &str) -> b
 ///     there is legal when it decodes to a space or to a byte that would
 ///     not need escaping in encodeHost mode ("%41" inside a zone passes)
 ///     — and the rest of the string in encodeHost mode.
+#[cfg(feature = "client-plugins")]
 fn authority_has_invalid_escape(authority: &str) -> bool {
     let bytes = authority.as_bytes();
     // Userinfo: split at the LAST literal '@' (Go parseAuthority).
@@ -977,6 +1057,7 @@ fn authority_has_invalid_escape(authority: &str) -> bool {
 /// Go validUserinfo charset (url.go): unreserved + sub-delims + ':' +
 /// '%' + '@' — an inner '@' is legal (the split takes the LAST '@', and
 /// validUserinfo itself permits more '@'s — issue 3439/22655).
+#[cfg(feature = "client-plugins")]
 fn valid_userinfo_bytes(s: &[u8]) -> bool {
     s.iter().all(|&c| {
         c.is_ascii_alphanumeric()
@@ -1005,6 +1086,7 @@ fn valid_userinfo_bytes(s: &[u8]) -> bool {
 
 /// Every '%' begins a valid two-hex-digit escape (the only escape shape
 /// any unescape mode accepts).
+#[cfg(feature = "client-plugins")]
 fn escape_well_formed(s: &[u8]) -> bool {
     let mut i = 0;
     while i < s.len() {
@@ -1024,6 +1106,7 @@ fn escape_well_formed(s: &[u8]) -> bool {
 /// when it starts with ':' followed only by ASCII digits. The text is
 /// RAW — a '%' or any non-digit fails even when it would parse as a
 /// legal escape (round-17 audit finding C).
+#[cfg(feature = "client-plugins")]
 fn valid_optional_port(port: &[u8]) -> bool {
     if port.is_empty() {
         return true;
@@ -1044,6 +1127,7 @@ fn valid_optional_port(port: &[u8]) -> bool {
 /// authority previously passed the gate and rendered a dial 400 where
 /// Go rejects the head in ReadRequest, silent close on the http_proxy
 /// CONNECT arm). Mirrors Go unescape's encodeHost arms (url.go).
+#[cfg(feature = "client-plugins")]
 fn encode_host_escape_invalid(s: &[u8]) -> bool {
     let mut i = 0;
     while i < s.len() {
@@ -1079,6 +1163,7 @@ fn encode_host_escape_invalid(s: &[u8]) -> bool {
 /// [fe80::1%25en%2D0]:80 parses in go1.25). Raw ASCII bytes are swept
 /// like the host region (Go's default arm gates both encodeHost and
 /// encodeZone modes).
+#[cfg(feature = "client-plugins")]
 fn encode_zone_escape_invalid(s: &[u8]) -> bool {
     let mut i = 0;
     while i < s.len() {
@@ -1109,6 +1194,7 @@ fn encode_zone_escape_invalid(s: &[u8]) -> bool {
 /// (audit round-17 finding F5: the pre-fix set lacked the four marks, so
 /// a raw '~' or a zone escape like "%2D" was rejected where Go accepts
 /// it). Every other byte needs escaping.
+#[cfg(feature = "client-plugins")]
 fn should_escape_encode_host(c: u8) -> bool {
     if c.is_ascii_alphanumeric() {
         return false;
@@ -1169,6 +1255,7 @@ fn should_escape_encode_host(c: u8) -> bool {
 /// CONNECT targets whose FIRST '/' begins the path region, so "%41" in
 /// an origin-form path and in an absolute-form host both stay accepted
 /// — the host-mode gate above covers only the CONNECT authority.)
+#[cfg(feature = "client-plugins")]
 fn target_has_invalid_escape(target: &str) -> bool {
     let path = target.split_once('?').map_or(target, |(p, _q)| p);
     let b = path.as_bytes();
@@ -1209,6 +1296,7 @@ fn target_has_invalid_escape(target: &str) -> bool {
 /// TCP read as the head are returned in [`ForwardedRequest::body_prefix`] so
 /// nothing is lost — Go's http.Server streams request bodies, and discarding
 /// pre-read bytes made backends hang forever on POST/PUT.
+#[cfg(feature = "client-plugins")]
 pub(super) async fn read_request_and_build_forward<
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 >(
@@ -1685,6 +1773,7 @@ pub(super) async fn read_request_and_build_forward<
 /// the Err (the four http2http-family legs treat any Err as a bare close —
 /// the render is the only bytes the client sees, matching what Go's
 /// http.Server face would have answered on the same head).
+#[cfg(feature = "client-plugins")]
 async fn reject_head<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     stream: &mut S,
     render: &str,
@@ -1698,6 +1787,7 @@ async fn reject_head<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
 /// four http2http-family plugin legs, computed in Go textproto
 /// readMIMEHeader shape (reader.go) so the conn gates in
 /// [`read_request_and_build_forward`] mirror server.go exactly.
+#[cfg(feature = "client-plugins")]
 #[derive(Debug, Default)]
 struct LegHeadWalk {
     /// Header records (non-empty, non-continuation lines with a colon) —
@@ -1737,6 +1827,7 @@ struct LegHeadWalk {
 /// and a leading-SP/HTAB first header line ("malformed MIME header initial
 /// line"). Continuation folds (following lines starting with SP/HTAB) join
 /// the current record's value with a single space after both-end trimming.
+#[cfg(feature = "client-plugins")]
 fn walk_leg_head<'a>(headers: &'a str) -> Result<LegHeadWalk, &'static str> {
     let mut walk = LegHeadWalk::default();
     let mut cur_is_host = false;
@@ -1847,12 +1938,14 @@ fn walk_leg_head<'a>(headers: &'a str) -> Result<LegHeadWalk, &'static str> {
 
 /// textproto value CTL scan (validHeaderFieldByte): every byte below
 /// SPACE except HTAB is illegal in a header value, plus DEL.
+#[cfg(feature = "client-plugins")]
 fn value_has_ctl(v: &str) -> bool {
     v.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
 }
 
 /// textproto validHeaderFieldByte for record KEYS (the token set of
 /// RFC 7230 §3.2.6); SPACE is handled by the caller, not here.
+#[cfg(feature = "client-plugins")]
 fn header_field_name_byte_ok(b: u8) -> bool {
     b.is_ascii_alphanumeric()
         || matches!(
@@ -1878,6 +1971,7 @@ fn header_field_name_byte_ok(b: u8) -> bool {
 /// (matches the 64 KiB request-head cap). Shared with the h2 plugin's
 /// response-side chunked reader (plugin/h2.rs), which enforces the same
 /// bound on chunk-size / trailer lines read from the backend.
+#[cfg(feature = "client-plugins")]
 pub(super) const CHUNK_LINE_MAX: usize = 64 * 1024;
 
 /// Bound on the whole HTTP request-head read in the plugins (audit round-8
@@ -1887,6 +1981,7 @@ pub(super) const CHUNK_LINE_MAX: usize = 64 * 1024;
 /// single read. Mirrors Go http.Server's ReadHeaderTimeout, which a fresh
 /// byte does not extend. Request-body reads downstream are deliberately
 /// unbounded (Go parity: a body may stream for the life of the connection).
+#[cfg(feature = "client-plugins")]
 pub(super) const PLUGIN_HEADER_READ_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(60);
 
@@ -1895,6 +1990,7 @@ pub(super) const PLUGIN_HEADER_READ_TIMEOUT: std::time::Duration =
 /// Connection: close, status-text body, NO Content-Length, no trailing CRLF
 /// after the body). Used where the plugins render what Go's http.Server
 /// would for a malformed request head (audit: 400/431 arms).
+#[cfg(feature = "client-plugins")]
 pub(super) const GO_400_RENDER: &str = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n400 Bad Request";
 /// Go conn.serve `badRequestError` render for the missing-Host conn gate
 /// (server.go — "missing required Host header"; wire shape probe-verified
@@ -1902,6 +1998,7 @@ pub(super) const GO_400_RENDER: &str = "HTTP/1.1 400 Bad Request\r\nContent-Type
 /// echoed in the status line AND the body), same shape family as
 /// [`GO_505_RENDER`] (round-17 audit F1: the conn gates fire after the
 /// version gate on the plain http.Server face).
+#[cfg(feature = "client-plugins")]
 pub(super) const GO_400_MISSING_HOST_RENDER: &str =
     "HTTP/1.1 400 Bad Request: missing required Host header\r\n\
     Content-Type: text/plain; charset=utf-8\r\n\
@@ -1910,6 +2007,7 @@ pub(super) const GO_400_MISSING_HOST_RENDER: &str =
     400 Bad Request: missing required Host header";
 /// Same shape family, for the malformed-Host conn gate (server.go
 /// ValidHostHeader on the stored Host value; probe-verified, 149 bytes).
+#[cfg(feature = "client-plugins")]
 pub(super) const GO_400_MALFORMED_HOST_RENDER: &str =
     "HTTP/1.1 400 Bad Request: malformed Host header\r\n\
     Content-Type: text/plain; charset=utf-8\r\n\
@@ -1919,6 +2017,7 @@ pub(super) const GO_400_MALFORMED_HOST_RENDER: &str =
 /// Same shape family, for the invalid-header-name conn gate (issue 34540:
 /// a header name containing SPACE survives the textproto read and fires
 /// this detailed 400 at the conn; probe-verified, 145 bytes).
+#[cfg(feature = "client-plugins")]
 pub(super) const GO_400_INVALID_HEADER_NAME_RENDER: &str =
     "HTTP/1.1 400 Bad Request: invalid header name\r\n\
     Content-Type: text/plain; charset=utf-8\r\n\
@@ -1927,6 +2026,7 @@ pub(super) const GO_400_INVALID_HEADER_NAME_RENDER: &str =
     400 Bad Request: invalid header name";
 /// Same shape as [`GO_400_RENDER`], for request-header-block overflow (Go
 /// MaxHeaderBytes breach).
+#[cfg(feature = "client-plugins")]
 pub(super) const GO_431_RENDER: &str = "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n431 Request Header Fields Too Large";
 /// ReverseProxy-style 502 render for backend dial/TLS failures. NOT
 /// byte-exact Go parity: go1.25's `httputil.ReverseProxy` defaultErrorHandler
@@ -1935,10 +2035,12 @@ pub(super) const GO_431_RENDER: &str = "HTTP/1.1 431 Request Header Fields Too L
 /// KEEPS the client connection alive. frp-rs deliberately diverges: the bare
 /// head below (no Content-Type, no body, no Date — every frp-rs manual
 /// response writer omits Date by convention), followed by a close.
+#[cfg(feature = "client-plugins")]
 pub(super) const GO_502_RENDER: &str = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
 /// Go `http.NotFound` render — probe-captured from go1.25.12 (CL-first
 /// repo order, Date omitted by convention; body is exactly
 /// "404 page not found\n").
+#[cfg(feature = "client-plugins")]
 pub(super) const GO_404_NOT_FOUND_RENDER: &str = "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 19\r\nConnection: close\r\n\r\n404 page not found\n";
 
 /// Write the ReverseProxy-style 502 render ([`GO_502_RENDER`]) to a peer,
@@ -1946,6 +2048,7 @@ pub(super) const GO_404_NOT_FOUND_RENDER: &str = "HTTP/1.1 404 Not Found\r\nCont
 /// caller drops the connection. Deliberate divergence: Go's ReverseProxy
 /// does NOT close — its defaultErrorHandler only WriteHeaders the 502 and
 /// the client connection keep-alives on.
+#[cfg(feature = "client-plugins")]
 pub(super) async fn write_go_502<W>(peer: &mut W, err: String) -> Result<(), String>
 where
     W: tokio::io::AsyncWrite + Unpin,
@@ -1964,6 +2067,7 @@ where
 /// classify a head read that breached the cap (http.rs; static_file.rs never
 /// sees CONNECT — Go gorilla's method gate for the FileServer route is
 /// GET-only).
+#[cfg(feature = "client-plugins")]
 pub(super) fn head_starts_connect(buf: &[u8]) -> bool {
     buf.len() >= 7 && buf[..7].eq_ignore_ascii_case(b"CONNECT")
 }
@@ -1976,7 +2080,7 @@ pub(super) fn head_starts_connect(buf: &[u8]) -> bool {
 /// frp's plugins have no equivalent bound (net/http's ReadHeaderTimeout
 /// applies after TLS); this is Rust-only hardening, shared with tls2raw's
 /// original per-site deadline.
-#[cfg(feature = "tls")]
+#[cfg(all(feature = "client-plugins", feature = "tls"))]
 pub(super) const PLUGIN_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Accept one TLS handshake under the shared [`PLUGIN_HANDSHAKE_TIMEOUT`]
@@ -1984,7 +2088,7 @@ pub(super) const PLUGIN_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Dura
 /// bound at all; tls2raw already bounded its accept with the same 60 s.
 /// Error strings are debug-log only (both sites log and drop the
 /// connection — no 4xx is possible before the request is read).
-#[cfg(feature = "tls")]
+#[cfg(all(feature = "client-plugins", feature = "tls"))]
 pub(super) async fn accept_tls_bounded(
     acceptor: &tokio_rustls::TlsAcceptor,
     stream: tokio::net::TcpStream,
@@ -2015,6 +2119,7 @@ pub(super) async fn accept_tls_bounded(
 /// A HEAD request carries no body at all — the forward is skipped even when
 /// the head declares a Content-Length (RFC 7230 §3.3.2: neither side sends
 /// a body with HEAD).
+#[cfg(feature = "client-plugins")]
 pub(super) async fn forward_request_body<S, W>(
     stream: &mut S,
     writer: &mut W,
@@ -2138,6 +2243,7 @@ where
 /// with the request head first, then falls through to the stream. Mirrors
 /// the h2-plugin `BodyReader` (`plugin/h2.rs`), which handles the same
 /// "body bytes may precede the head split" situation for responses.
+#[cfg(feature = "client-plugins")]
 struct BodyReader<'a, S: tokio::io::AsyncRead + Unpin> {
     stream: &'a mut S,
     /// Remaining unconsumed bytes that arrived with the head.
@@ -2146,6 +2252,7 @@ struct BodyReader<'a, S: tokio::io::AsyncRead + Unpin> {
     pos: usize,
 }
 
+#[cfg(feature = "client-plugins")]
 impl<'a, S: tokio::io::AsyncRead + Unpin> BodyReader<'a, S> {
     fn new(stream: &'a mut S, prefix: &[u8]) -> Self {
         Self {
@@ -2256,12 +2363,14 @@ impl<'a, S: tokio::io::AsyncRead + Unpin> BodyReader<'a, S> {
 }
 
 /// Error for a chunk-size/trailer line that exceeds the cap.
+#[cfg(feature = "client-plugins")]
 fn line_too_long() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, "line too long")
 }
 
 /// Trim leading/trailing spaces and tabs from a byte slice (header values
 /// and chunk-size lines may carry them).
+#[cfg(feature = "client-plugins")]
 fn trim_ascii_ws(mut b: &[u8]) -> &[u8] {
     while let Some((&first, rest)) = b.split_first() {
         if first == b' ' || first == b'\t' {
@@ -2281,6 +2390,7 @@ fn trim_ascii_ws(mut b: &[u8]) -> &[u8] {
 }
 
 /// True when a chunked-body trailer line is blank (only CR/LF/space/tab).
+#[cfg(feature = "client-plugins")]
 fn is_blank_line(b: &[u8]) -> bool {
     b.iter().all(|&c| matches!(c, b'\r' | b'\n' | b' ' | b'\t'))
 }
@@ -2304,6 +2414,7 @@ fn is_blank_line(b: &[u8]) -> bool {
 /// them first (see [`parse_request_line`]'s [`target_has_invalid_escape`]
 /// gate) — but the pass-through leniency below is kept for the helper's
 /// own robustness (defense in depth; the gate is the parity surface).
+#[cfg(feature = "client-plugins")]
 pub(super) fn urlencoding_decode(input: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(input.len());
     let bytes = input.as_bytes();
@@ -2328,6 +2439,7 @@ pub(super) fn urlencoding_decode(input: &str) -> Vec<u8> {
     out
 }
 
+#[cfg(feature = "client-plugins")]
 fn hex_val(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -2337,5 +2449,61 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "client-plugins"))]
 mod tests;
+
+#[cfg(all(test, not(feature = "client-plugins")))]
+mod disabled_plugin_tests {
+    use std::net::SocketAddr;
+
+    use frp_core::config::PluginConfig;
+
+    use super::{dispatch_plugin_start, register_plugin_peer, start_tls2raw_plugin};
+
+    #[tokio::test]
+    async fn disabled_plugins_return_clear_config_error() {
+        for plugin_type in [
+            "http_proxy",
+            "socks5",
+            "static_file",
+            "unix_domain_socket",
+            "tls2raw",
+            "http2connect",
+            "http2http",
+            "http2https",
+            "https2http",
+            "https2https",
+        ] {
+            let cfg = PluginConfig {
+                plugin_type: plugin_type.into(),
+                ..Default::default()
+            };
+            let err = dispatch_plugin_start(&cfg, None)
+                .await
+                .expect_err("disabled plugin must fail with config error");
+            assert!(
+                err.to_string().contains("client-plugins"),
+                "unexpected error for {plugin_type}: {err}"
+            );
+        }
+
+        let unknown_cfg = PluginConfig {
+            plugin_type: "nonexistent_plugin".into(),
+            ..Default::default()
+        };
+        let err = dispatch_plugin_start(&unknown_cfg, None)
+            .await
+            .expect_err("unknown plugin must fail");
+        assert!(err.to_string().contains("unknown plugin type"));
+
+        let tls2raw_err = start_tls2raw_plugin(&PluginConfig::default())
+            .await
+            .expect_err("disabled tls2raw stub must fail");
+        assert!(tls2raw_err.to_string().contains("client-plugins"));
+    }
+
+    #[test]
+    fn disabled_plugin_peer_guard_is_no_op() {
+        let _guard = register_plugin_peer(12345, SocketAddr::from(([127, 0, 0, 1], 8080)));
+    }
+}

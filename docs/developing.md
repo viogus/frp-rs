@@ -908,7 +908,7 @@ mechanism.
 The surface is much smaller than a proxy type's, and unlike a proxy type it has
 **no config allow-list at all**:
 
-- `dispatch_plugin_start` (`frp-client/src/plugin/mod.rs:336`) is the only
+- `dispatch_plugin_start` (`frp-client/src/plugin/mod.rs:381`) is the only
   dispatcher. It matches `plugin_cfg.plugin_type.as_str()` and returns
   `Err(frp_core::Error::Config("unknown plugin type: <name>"))` for anything it
   does not know — at *runtime*, when frpc starts the plugin, not at config load.
@@ -1082,8 +1082,8 @@ member is a root, so the dev-dependency edges enter the graph, and
 `frp-server`'s dev-dependency on `frp-client` (`frp-server/Cargo.toml:66`,
 default features) plus `frp-client`'s on `frp-server` re-enable both crates'
 `default` sets — measured, the micro graph flips from `frp-client = []` to
-`frp-client = [chacha20, compression, default, http2http, kcp, oidc, quic,
-tcp-mux, tls, websocket]`, and `frp-server` from `[]` to
+`frp-client = [chacha20, client-plugins, compression, default, http2http, kcp,
+oidc, quic, tcp-mux, tls, websocket]`, and `frp-server` from `[]` to
 `[chacha20, compression, default, http-proxy, kcp, oidc, quic, ssh, tcp-mux,
 tls, websocket]`.
 `--all-targets` there would therefore drop the tier coverage for those two
@@ -1095,7 +1095,7 @@ reopen its defaults:
 
 ```bash
 RUSTFLAGS="-D warnings" cargo check -p frp-client --no-default-features --all-targets
-RUSTFLAGS="-D warnings" cargo check -p frp-client --no-default-features --features tls,tcp-mux --all-targets
+RUSTFLAGS="-D warnings" cargo check -p frp-client --no-default-features --features tls,tcp-mux,client-plugins --all-targets
 RUSTFLAGS="-D warnings" cargo check -p frp-server --no-default-features --all-targets
 RUSTFLAGS="-D warnings" cargo check -p frp-server --no-default-features --features tls,http-proxy,tcp-mux --all-targets
 RUSTFLAGS="-D warnings" cargo check -p frp-core   --no-default-features --all-targets
@@ -1223,26 +1223,26 @@ default-features `Tests (client integration)` lane.
 
 Neither step was measured on the runner (Linux, cache restored from a
 default-feature build), and neither says anything about the whole-file-cfg'd
-*empty* targets listed below — 9 of `frp-server`'s 35 `tests/*.rs`, 6 of
-`frp-core`'s 10, 4 of `frp-client`'s 40 — which compile to nothing in this
+*empty* targets listed below — 12 of `frp-server`'s 42 `tests/*.rs`, 10 of
+`frp-core`'s 17, 14 of `frp-client`'s 51 — which compile to nothing in this
 configuration and so cannot fail in it.
 
 This is the **no-features** configuration for frp-client — the micro tier — not the
-tiny one. frp-client's tiny set is `tls,tcp-mux`, and it has its own isolated check
-(the `frp-client` tiny-targets step above). That step exists because
-`plugin_h2.rs` was gated on `tls` alone while its `h2`/`http` imports come from
-`http2http` — so in tiny it was selected in and failed to compile (5 errors). It
-is now gated on `http2http`; see [`../TODO.md`](../TODO.md).
+tiny one. frp-client's tiny set is `tls,tcp-mux,client-plugins`, and it has its
+own isolated check (the `frp-client` tiny-targets step above). That step exists
+because `plugin_h2.rs` was gated on `tls` alone while its `h2`/`http` imports come
+from `http2http` — so in tiny it was selected in and failed to compile (5 errors).
+It is now gated on `http2http`; see [`../TODO.md`](../TODO.md).
 
-That run compiles frp-client's test targets with `tls` off, which is what makes
-a missing gate fail: the 5 `tls`-gated items in the
-`frp-client/src/plugin/mod.rs` test module (four tests plus the
-`plugin_peer_ip_now` helper) and the `tls`-gated import plus two tests in
-`frp-client/tests/plugin_http.rs` reference tls-only items, so dropping their
-`#[cfg(feature = "tls")]` turns those references into compile errors (or an
-unused import) under `-D warnings`. With the gates present they are excluded
-and the run is clean — the `tls`-on path of the same tests is compiled by the
-`Lint` lane's `--all-targets --all-features` clippy.
+Because `client-plugins` is off here, `frp-client/src/plugin/tests.rs`
+and `frp-client/tests/plugin_http.rs` are excluded under `--no-default-features`.
+A sibling isolated check (`--no-default-features --features client-plugins
+--all-targets`) compiles them with `client-plugins` ON and `tls` OFF, so dropping
+`#[cfg(feature = "tls")]` on the 6 `tls`-gated `plugin/tests.rs` items
+(`plugin_peer_ip_now` + five tests) or on `plugin_http.rs`'s `tls`-gated import
+and two tests turns them into `-D warnings` errors; with the gates present it stays
+clean, and the `tls`-on path of the same tests is compiled by the `Lint` lane's
+`--all-targets --all-features` clippy.
 
 The frp-server sibling compiles `frp-server`'s test targets with **frp-server's
 own features at the micro set — none of `tls`, `websocket`, `ssh`, `kcp`,
@@ -4074,7 +4074,7 @@ is default-on (`frp-server/Cargo.toml:43`). The `http-proxy` feature is
 than a build gate — the frozen code still compiles into the default and tiny
 tiers, and splitting the feature is not part of this policy. Finally, one of
 the 10 Go-parity client plugins, `virtual_net`, is the TUN-backed path with no
-listener of its own (`frp-client/src/plugin/mod.rs:429`), so it follows the
+listener of its own (`frp-client/src/plugin/mod.rs:494`), so it follows the
 opt-in `vnet` tier: it is named in the Opt-in row above and is the one
 Go-parity client plugin not counted in Keep. `http2connect` is the additional
 frp-rs extension, also named in that row.

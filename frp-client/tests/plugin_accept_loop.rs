@@ -17,6 +17,8 @@
 //! across churn — pre-fix, a single accept error (which any transient
 //! condition can produce) broke the loop permanently.
 
+#![cfg(feature = "client-plugins")]
+
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 

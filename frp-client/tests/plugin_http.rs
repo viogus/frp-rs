@@ -7,6 +7,8 @@
 //! - http2https/https2https connect to the HTTPS backend with
 //!   InsecureSkipVerify (http2https.go:45, https2https.go:45).
 
+#![cfg(feature = "client-plugins")]
+
 use std::collections::HashMap;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

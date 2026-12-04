@@ -28,6 +28,8 @@
 //! `Box::pin`'d and freed at completion and only the task cell itself stays
 //! behind.
 
+#![cfg(feature = "client-plugins")]
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 

@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use rustls_platform_verifier::BuilderVerifierExt;
@@ -18,39 +18,7 @@ use crate::TransportError;
 
 use super::{AsyncReadWrite, BoxedReadHalf, BoxedWriteHalf, Transport};
 
-/// Shared `ring`-backed rustls `CryptoProvider` with hardware-AES cipher-suite
-/// preference on `x86_64` and `aarch64` (`TLS13_AES_128_GCM_SHA256` before
-/// `TLS13_AES_256_GCM_SHA384`). Matches Go `crypto/tls` and `quic-go` (~28%
-/// lower AES-GCM round count while keeping every upstream suite enabled for
-/// peer compatibility).
-pub(crate) fn preferred_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
-    PROVIDER
-        .get_or_init(|| {
-            #[cfg_attr(
-                not(any(target_arch = "x86_64", target_arch = "aarch64")),
-                allow(unused_mut)
-            )]
-            let mut provider = rustls::crypto::ring::default_provider();
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            {
-                provider.cipher_suites.sort_by_key(|cs| match cs.suite() {
-                    rustls::CipherSuite::TLS13_AES_128_GCM_SHA256 => 0u8,
-                    rustls::CipherSuite::TLS13_AES_256_GCM_SHA384 => 1,
-                    rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256 => 2,
-                    rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 => 3,
-                    rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 => 4,
-                    rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 => 5,
-                    rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 => 6,
-                    rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 => 7,
-                    rustls::CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 => 8,
-                    _ => 9,
-                });
-            }
-            Arc::new(provider)
-        })
-        .clone()
-}
+pub(crate) use crate::tls_verifier::preferred_crypto_provider;
 
 pub(crate) fn server_config_builder(
 ) -> rustls::ConfigBuilder<rustls::ServerConfig, rustls::WantsVerifier> {
@@ -401,107 +369,8 @@ pub(crate) fn build_verifier(
     root_store: Option<rustls::RootCertStore>,
     use_system_ca: bool,
 ) -> Result<std::sync::Arc<dyn rustls::client::danger::ServerCertVerifier>, crate::Error> {
-    let file_roots = match root_store {
-        Some(store) => Some(
-            rustls::client::WebPkiServerVerifier::builder(Arc::new(store))
-                .build()
-                .map_err(|e| {
-                    crate::Error::Transport(TransportError::Other(format!(
-                        "build webpki verifier: {e}"
-                    )))
-                })?,
-        ),
-        None => None,
-    };
-    match (file_roots, use_system_ca) {
-        (Some(file_roots), true) => {
-            let platform = rustls_platform_verifier::Verifier::new(preferred_crypto_provider())
-                .map_err(|e| {
-                    crate::Error::Transport(TransportError::Other(format!(
-                        "platform verifier: {e}"
-                    )))
-                })?;
-            Ok(Arc::new(CompositeVerifier {
-                platform: Arc::new(platform),
-                file_roots,
-            })
-                as Arc<dyn rustls::client::danger::ServerCertVerifier>)
-        }
-        (Some(file_roots), false) => Ok(file_roots),
-        (None, true) => {
-            let platform = rustls_platform_verifier::Verifier::new(preferred_crypto_provider())
-                .map_err(|e| {
-                    crate::Error::Transport(TransportError::Other(format!(
-                        "platform verifier: {e}"
-                    )))
-                })?;
-            Ok(Arc::new(platform) as Arc<dyn rustls::client::danger::ServerCertVerifier>)
-        }
-        // Unreachable: `verify` requires at least one trust source.
-        (None, false) => Err(crate::Error::Transport(TransportError::Other(
-            "internal: no certificate trust source selected".into(),
-        ))),
-    }
-}
-
-/// verifier that tries the host trust store first and the configured CA file
-/// second — Go frp v0.72.0's `caPath && useSystemCa` shape.
-#[derive(Debug)]
-struct CompositeVerifier {
-    platform: Arc<rustls_platform_verifier::Verifier>,
-    file_roots: Arc<rustls::client::WebPkiServerVerifier>,
-}
-
-impl rustls::client::danger::ServerCertVerifier for CompositeVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &rustls::pki_types::CertificateDer<'_>,
-        intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        server_name: &rustls::pki_types::ServerName<'_>,
-        ocsp_response: &[u8],
-        now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        match self.platform.verify_server_cert(
-            end_entity,
-            intermediates,
-            server_name,
-            ocsp_response,
-            now,
-        ) {
-            Ok(verified) => Ok(verified),
-            // The file's roots are the second chance; surface their error when
-            // both fail, because that is the trust source the operator added.
-            Err(_platform_error) => self.file_roots.verify_server_cert(
-                end_entity,
-                intermediates,
-                server_name,
-                ocsp_response,
-                now,
-            ),
-        }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        self.platform.verify_tls12_signature(message, cert, dss)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        self.platform.verify_tls13_signature(message, cert, dss)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.platform.supported_verify_schemes()
-    }
+    crate::tls_verifier::build_server_verifier(root_store, use_system_ca)
+        .map_err(|e| crate::Error::Transport(TransportError::Other(e)))
 }
 
 /// Build a `RootCertStore` from a custom CA file path.
