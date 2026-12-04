@@ -16,6 +16,7 @@ mod stream;
 pub use config::{default_sender_thread, KcpConfig, KcpNoDelayConfig, KCP_DEAD_LINK_DEFAULT};
 pub use listener::{dial_kcp, dial_kcp_with_driver, KcpListener};
 pub use session::KcpSession;
+pub(crate) use socket::{chunk_pool_push, tune_udp_buffers};
 pub use stream::KcpStream;
 
 /// Build a KcpConfig matching Go frp v0.69.1 aggressive defaults.

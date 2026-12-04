@@ -2061,6 +2061,8 @@ async fn user_conn_sem_acquired_at_listener_side() {
         "sem-proxy".to_string(),
         tx,
         0,
+        0,
+        0,
         Some(sem.clone()),
     ));
 

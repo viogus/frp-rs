@@ -396,6 +396,8 @@ pub(super) async fn setup_proxy_listeners(
         let addr = format_socket_addr(&bind_addr, port);
         info!(addr = %addr, proxy_name = %np.proxy_name, "Proxy listener started on {} for '{}'", addr, np.proxy_name);
         let tcp_keepalive = state.tcp_keepalive;
+        let tcp_send_buffer_size = state.tcp_send_buffer_size;
+        let tcp_recv_buffer_size = state.tcp_recv_buffer_size;
         // Capture this proxy's user-conn semaphore for the accept loop
         // (M5 mirror). The registry entry was inserted by
         // register_proxy_entry before this spawn; a listener outliving its
@@ -407,7 +409,17 @@ pub(super) async fn setup_proxy_listeners(
             .await
             .and_then(|p| p.user_conn_sem.clone());
         let handle = tokio::spawn(async move {
-            listen_and_proxy(listener, port, pn, itx, tcp_keepalive, user_conn_sem).await;
+            listen_and_proxy(
+                listener,
+                port,
+                pn,
+                itx,
+                tcp_keepalive,
+                tcp_send_buffer_size,
+                tcp_recv_buffer_size,
+                user_conn_sem,
+            )
+            .await;
         });
         listener_handles.insert(np.proxy_name.clone(), handle);
     } else {
@@ -583,6 +595,7 @@ async fn bind_tcp_proxy_with_retry(
 /// Accept loop for an already-bound proxy listener: forward incoming
 /// connections to the control handler. The bind happens synchronously in
 /// `setup_proxy_listeners` (audit finding 4) — this function only accepts.
+#[allow(clippy::too_many_arguments)]
 #[instrument(skip(listener, internal_tx), fields(proxy_name = %proxy_name, port = %port))]
 pub(crate) async fn listen_and_proxy(
     listener: TcpListener,
@@ -590,6 +603,8 @@ pub(crate) async fn listen_and_proxy(
     proxy_name: String,
     internal_tx: mpsc::Sender<InternalMsg>,
     tcp_keepalive: i64,
+    tcp_send_buffer_size: u32,
+    tcp_recv_buffer_size: u32,
     user_conn_sem: Option<Arc<tokio::sync::Semaphore>>,
 ) {
     loop {
@@ -619,6 +634,11 @@ pub(crate) async fn listen_and_proxy(
                 if tcp_keepalive > 0 {
                     frp_core::transport::set_keepalive(&user_conn, tcp_keepalive as u64);
                 }
+                frp_core::transport::set_send_recv_buffer(
+                    &user_conn,
+                    tcp_send_buffer_size,
+                    tcp_recv_buffer_size,
+                );
                 // send().await: backpressure is correct — the control channel
                 // (cap 1024) can fill under a burst of user connections; Go frp
                 // blocks here and lets the TCP backlog absorb the burst. This

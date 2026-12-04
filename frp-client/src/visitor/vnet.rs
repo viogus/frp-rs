@@ -41,6 +41,15 @@ type VnetTunTxMap = crate::vnet::VnetTunTxMap;
 
 #[cfg(feature = "vnet")]
 type VnetTunSubnetMap = crate::vnet::VnetTunSubnetMap;
+
+/// Resolve the 16-byte cipher key for a `virtual_net` visitor tunnel.
+/// Mirrors `frp-server`'s `visitor_encryption_key`: an empty `secret_key`
+/// keeps the tunnel plaintext even when `use_encryption` is true.
+#[cfg(feature = "vnet")]
+fn virtual_net_tunnel_enc_key(use_encryption: bool, secret_key: &str) -> Option<[u8; 16]> {
+    (use_encryption && !secret_key.is_empty()).then(|| frp_core::encryption::derive_key(secret_key))
+}
+
 /// Configuration for a no-bind `virtual_net` visitor tunnel.
 #[cfg(feature = "vnet")]
 pub(crate) struct VirtualNetVisitorConfig {
@@ -88,6 +97,8 @@ pub(crate) struct VirtualNetVisitorConfig {
     pub dial_timeout_secs: u64,
     pub keepalive_secs: u64,
     pub connect_bind_addr: Option<String>,
+    pub tcp_send_buffer_size: u32,
+    pub tcp_recv_buffer_size: u32,
     pub disable_custom_tls_first_byte: bool,
     pub tls_cert_file: Option<String>,
     pub tls_key_file: Option<String>,
@@ -190,6 +201,7 @@ fn next_reconnect_delay(
 async fn wait_after_virtual_net_round(
     visitor_name: &str,
     shutdown: &Arc<AtomicBool>,
+    cancel: &CancellationToken,
     consecutive_errors: &mut u32,
     end: VirtualNetTunnelEnd,
 ) -> bool {
@@ -217,7 +229,7 @@ async fn wait_after_virtual_net_round(
             previous
         );
     }
-    wait_for_shutdown_or_delay(shutdown, delay).await
+    wait_for_shutdown_or_delay(shutdown, cancel, delay).await
 }
 
 /// Shorthand for the pre-tunnel failure sites, which are always error rounds.
@@ -225,11 +237,13 @@ async fn wait_after_virtual_net_round(
 async fn wait_after_virtual_net_error(
     visitor_name: &str,
     shutdown: &Arc<AtomicBool>,
+    cancel: &CancellationToken,
     consecutive_errors: &mut u32,
 ) -> bool {
     wait_after_virtual_net_round(
         visitor_name,
         shutdown,
+        cancel,
         consecutive_errors,
         VirtualNetTunnelEnd::Error,
     )
@@ -251,9 +265,9 @@ async fn run_virtual_net_tunnel_io(
     vnet_tun_tx: VnetTunTxMap,
     tun_subnets: VnetTunSubnetMap,
     shutdown: Arc<AtomicBool>,
-    use_encryption: bool,
+    cancel: CancellationToken,
+    enc_key: Option<[u8; 16]>,
     use_compression: bool,
-    key: [u8; 16],
 ) -> VirtualNetTunnelEnd {
     let mut packet_rx = packet_rx;
     let (server_r, server_w) = match server_conn.into_split() {
@@ -265,24 +279,24 @@ async fn run_virtual_net_tunnel_io(
     };
     // into_split already returns boxed halves — only the encrypted branch
     // re-boxes (the CipherReader wrapper).
-    let server_r: Box<dyn tokio::io::AsyncRead + Unpin + Send> = if use_encryption {
+    let server_r: Box<dyn tokio::io::AsyncRead + Unpin + Send> = if let Some(key) = enc_key {
         Box::new(frp_core::cipher_stream::CipherReader::new(server_r, key))
     } else {
         server_r
     };
     let mut packet_reader = crate::work_conn::TunnelPacketReader::new(server_r, use_compression);
-    let mut packet_writer = if use_encryption {
+    let mut packet_writer = if let Some(key) = enc_key {
         // Audit B2: OS-RNG failure (IV generation) ends this tunnel setup
         // instead of aborting the process.
         match frp_core::cipher_stream::CipherWriter::new(server_w, key) {
-            Ok(w) => crate::work_conn::TunnelPacketWriter::Encrypted(w),
+            Ok(w) => crate::work_conn::TunnelPacketWriter::encrypted(w),
             Err(e) => {
                 warn!(visitor_name = %name, error = %e, "virtual_net visitor tunnel IV generation failed: {}", e);
                 return VirtualNetTunnelEnd::Error;
             }
         }
     } else {
-        crate::work_conn::TunnelPacketWriter::Plain(server_w)
+        crate::work_conn::TunnelPacketWriter::plain(server_w)
     };
     if let Err(e) = packet_writer.flush().await {
         // Go sends the IV lazily inside `libio.Join` and discards that write
@@ -294,8 +308,12 @@ async fn run_virtual_net_tunnel_io(
     }
 
     loop {
+        if cancel.is_cancelled() || shutdown.load(Ordering::Relaxed) {
+            info!(visitor_name = %name, "virtual_net visitor '{}' shutting down", name);
+            return VirtualNetTunnelEnd::Shutdown;
+        }
         tokio::select! {
-            _ = wait_for_shutdown_signal(&shutdown) => {
+            _ = cancel.cancelled() => {
                 info!(visitor_name = %name, "virtual_net visitor '{}' shutting down", name);
                 return VirtualNetTunnelEnd::Shutdown;
             }
@@ -374,11 +392,36 @@ pub(crate) async fn run_virtual_net_visitor(config: VirtualNetVisitorConfig) {
         dial_timeout_secs,
         keepalive_secs,
         connect_bind_addr,
+        tcp_send_buffer_size,
+        tcp_recv_buffer_size,
         disable_custom_tls_first_byte,
         tls_cert_file,
         tls_key_file,
         v2,
     } = config;
+
+    let cancel = CancellationToken::new();
+    let _cancel_guard = cancel.clone().drop_guard();
+    {
+        let cancel_w = cancel.clone();
+        let shutdown_w = shutdown.clone();
+        tokio::spawn(async move {
+            let mut iv = tokio::time::interval(Duration::from_millis(100));
+            iv.tick().await;
+            loop {
+                tokio::select! {
+                    _ = cancel_w.cancelled() => break,
+                    _ = iv.tick() => {
+                        if shutdown_w.load(Ordering::Relaxed) {
+                            cancel_w.cancel();
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+    let enc_key = virtual_net_tunnel_enc_key(use_encryption, &secret_key);
 
     // Go frp `consecutiveErrors` (v0.71.0, unchanged in v0.71.1): only
     // *failed* reconnect attempts (establishment failures) bump it; a clean
@@ -386,7 +429,7 @@ pub(crate) async fn run_virtual_net_visitor(config: VirtualNetVisitorConfig) {
     // not reset it.
     let mut consecutive_errors: u32 = 0;
     'reconnect: loop {
-        if shutdown.load(Ordering::Relaxed) {
+        if cancel.is_cancelled() || shutdown.load(Ordering::Relaxed) {
             return;
         }
 
@@ -399,6 +442,8 @@ pub(crate) async fn run_virtual_net_visitor(config: VirtualNetVisitorConfig) {
             dial_timeout_secs,
             keepalive_secs,
             connect_bind_addr: connect_bind_addr.clone(),
+            tcp_send_buffer_size,
+            tcp_recv_buffer_size,
             disable_custom_tls_first_byte,
             tls_cert_file: tls_cert_file.clone(),
             tls_key_file: tls_key_file.clone(),
@@ -418,7 +463,9 @@ pub(crate) async fn run_virtual_net_visitor(config: VirtualNetVisitorConfig) {
             Ok(io) => io,
             Err(e) => {
                 warn!(visitor_name = %name, error = %e, "Virtual net visitor '{}': dial server failed: {}", name, e);
-                if wait_after_virtual_net_error(&name, &shutdown, &mut consecutive_errors).await {
+                if wait_after_virtual_net_error(&name, &shutdown, &cancel, &mut consecutive_errors)
+                    .await
+                {
                     return;
                 }
                 continue 'reconnect;
@@ -438,7 +485,13 @@ pub(crate) async fn run_virtual_net_visitor(config: VirtualNetVisitorConfig) {
                 }
                 Err(e) => {
                     warn!(visitor_name = %name, error = %e, "Virtual net visitor '{}': yamux wrap failed: {}", name, e);
-                    if wait_after_virtual_net_error(&name, &shutdown, &mut consecutive_errors).await
+                    if wait_after_virtual_net_error(
+                        &name,
+                        &shutdown,
+                        &cancel,
+                        &mut consecutive_errors,
+                    )
+                    .await
                     {
                         return;
                     }
@@ -460,7 +513,9 @@ pub(crate) async fn run_virtual_net_visitor(config: VirtualNetVisitorConfig) {
         );
         if let Err(e) = server_conn.write_v1_frame(&nvc).await {
             warn!(visitor_name = %name, error = %e, "Virtual net visitor '{}': send NewVisitorConn failed: {}", name, e);
-            if wait_after_virtual_net_error(&name, &shutdown, &mut consecutive_errors).await {
+            if wait_after_virtual_net_error(&name, &shutdown, &cancel, &mut consecutive_errors)
+                .await
+            {
                 return;
             }
             continue 'reconnect;
@@ -475,7 +530,13 @@ pub(crate) async fn run_virtual_net_visitor(config: VirtualNetVisitorConfig) {
             Ok(Ok(FrpMessage::NewVisitorConnResp(resp))) => {
                 if let Some(err) = resp.error {
                     warn!(visitor_name = %name, error = %err, "Virtual net visitor '{}': tunnel setup failed: {}", name, err);
-                    if wait_after_virtual_net_error(&name, &shutdown, &mut consecutive_errors).await
+                    if wait_after_virtual_net_error(
+                        &name,
+                        &shutdown,
+                        &cancel,
+                        &mut consecutive_errors,
+                    )
+                    .await
                     {
                         return;
                     }
@@ -489,21 +550,27 @@ pub(crate) async fn run_virtual_net_visitor(config: VirtualNetVisitorConfig) {
             }
             Ok(Ok(other)) => {
                 warn!(visitor_name = %name, type_byte = %other.v1_type_byte(), "Virtual net visitor received unexpected response type");
-                if wait_after_virtual_net_error(&name, &shutdown, &mut consecutive_errors).await {
+                if wait_after_virtual_net_error(&name, &shutdown, &cancel, &mut consecutive_errors)
+                    .await
+                {
                     return;
                 }
                 continue 'reconnect;
             }
             Ok(Err(e)) => {
                 warn!(visitor_name = %name, error = %e, "Virtual net visitor '{}': read tunnel response failed: {}", name, e);
-                if wait_after_virtual_net_error(&name, &shutdown, &mut consecutive_errors).await {
+                if wait_after_virtual_net_error(&name, &shutdown, &cancel, &mut consecutive_errors)
+                    .await
+                {
                     return;
                 }
                 continue 'reconnect;
             }
             Err(_elapsed) => {
                 warn!(visitor_name = %name, timeout = ?resp_timeout, "Virtual net visitor '{}': timed out waiting for tunnel response", name);
-                if wait_after_virtual_net_error(&name, &shutdown, &mut consecutive_errors).await {
+                if wait_after_virtual_net_error(&name, &shutdown, &cancel, &mut consecutive_errors)
+                    .await
+                {
                     return;
                 }
                 continue 'reconnect;
@@ -522,7 +589,9 @@ pub(crate) async fn run_virtual_net_visitor(config: VirtualNetVisitorConfig) {
             Ok(false) => return,
             Err(e) => {
                 warn!(visitor_name = %name, error = %e, "Virtual net visitor '{}': route registration failed: {}", name, e);
-                if wait_after_virtual_net_error(&name, &shutdown, &mut consecutive_errors).await {
+                if wait_after_virtual_net_error(&name, &shutdown, &cancel, &mut consecutive_errors)
+                    .await
+                {
                     return;
                 }
                 continue 'reconnect;
@@ -536,7 +605,6 @@ pub(crate) async fn run_virtual_net_visitor(config: VirtualNetVisitorConfig) {
             destination_cidr
         );
 
-        let key = frp_core::encryption::derive_key(&secret_key);
         let tunnel_end = run_virtual_net_tunnel_io(
             server_conn,
             name.clone(),
@@ -544,9 +612,9 @@ pub(crate) async fn run_virtual_net_visitor(config: VirtualNetVisitorConfig) {
             vnet_tun_tx.clone(),
             tun_subnets.clone(),
             shutdown.clone(),
-            use_encryption,
+            cancel.clone(),
+            enc_key,
             use_compression,
-            key,
         )
         .await;
 
@@ -560,7 +628,14 @@ pub(crate) async fn run_virtual_net_visitor(config: VirtualNetVisitorConfig) {
         // The one place the Go round rule is applied. `Shutdown` normally
         // already returned at the check above; the wrapper still answers
         // `true` for it, so a reorder cannot make the loop wait at shutdown.
-        if wait_after_virtual_net_round(&name, &shutdown, &mut consecutive_errors, tunnel_end).await
+        if wait_after_virtual_net_round(
+            &name,
+            &shutdown,
+            &cancel,
+            &mut consecutive_errors,
+            tunnel_end,
+        )
+        .await
         {
             return;
         }
@@ -656,31 +731,20 @@ async fn deliver_tunnel_ingress(
     false
 }
 
-/// Wait for `shutdown` or `delay`, whichever comes first. Returns `true` when
+/// Wait for `shutdown`/`cancel` or `delay`, whichever comes first. Returns `true` when
 /// shutdown was requested so the caller can exit.
 #[cfg(feature = "vnet")]
-async fn wait_for_shutdown_or_delay(shutdown: &Arc<AtomicBool>, delay: Duration) -> bool {
-    let deadline = Instant::now() + delay;
-    loop {
-        if shutdown.load(Ordering::Relaxed) {
-            return true;
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            return false;
-        }
-        tokio::time::sleep((deadline - now).min(Duration::from_millis(100))).await;
+async fn wait_for_shutdown_or_delay(
+    shutdown: &Arc<AtomicBool>,
+    cancel: &CancellationToken,
+    delay: Duration,
+) -> bool {
+    if cancel.is_cancelled() || shutdown.load(Ordering::Relaxed) {
+        return true;
     }
-}
-
-/// Resolves when the graceful shutdown signal is set.
-#[cfg(feature = "vnet")]
-async fn wait_for_shutdown_signal(shutdown: &Arc<AtomicBool>) {
-    loop {
-        if shutdown.load(Ordering::Relaxed) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::select! {
+        _ = cancel.cancelled() => true,
+        _ = tokio::time::sleep(delay) => shutdown.load(Ordering::Relaxed),
     }
 }
 #[cfg(all(test, feature = "vnet"))]
@@ -980,7 +1044,7 @@ mod tests {
         tokio::task::JoinHandle<VirtualNetTunnelEnd>,
         mpsc::Sender<Vec<u8>>,
     ) {
-        let key = frp_core::encryption::derive_key("visitor-secret");
+        let enc_key = use_encryption.then(|| frp_core::encryption::derive_key("visitor-secret"));
         let (packet_tx, packet_rx) = mpsc::channel::<Vec<u8>>(16);
         let txs: VnetTunTxMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let subnets: VnetTunSubnetMap = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
@@ -991,9 +1055,9 @@ mod tests {
             txs,
             subnets,
             shutdown,
-            use_encryption,
+            CancellationToken::new(),
+            enc_key,
             false,
-            key,
         ));
         (task, packet_tx)
     }
@@ -1123,6 +1187,16 @@ mod tests {
     /// the counterpart of Go's `wrapVisitorConn` failure, and that cannot be
     /// forced without an RNG seam. The scripted transport rejects the IV write
     /// while its read side stays pending, so the flush arm is the only way out.
+    #[test]
+    fn virtual_net_tunnel_enc_key_ignores_empty_secret_key() {
+        assert_eq!(virtual_net_tunnel_enc_key(true, ""), None);
+        assert_eq!(virtual_net_tunnel_enc_key(false, "visitor-secret"), None);
+        assert_eq!(
+            virtual_net_tunnel_enc_key(true, "visitor-secret"),
+            Some(frp_core::encryption::derive_key("visitor-secret"))
+        );
+    }
+
     #[tokio::test]
     async fn tunnel_io_iv_flush_failure_is_a_clean_end() {
         let (task, _packet_tx) = spawn_tunnel_io(
@@ -1159,9 +1233,9 @@ mod tests {
             txs,
             subnets,
             shutdown,
+            CancellationToken::new(),
+            Some(key),
             true,
-            true,
-            key,
         ));
 
         let inbound = vec![

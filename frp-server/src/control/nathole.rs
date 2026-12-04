@@ -112,13 +112,7 @@ pub(crate) async fn handle_sid_on_work_conn<W: AsyncWriteExt + Unpin>(
         // Replenish the work connection pool: after consuming a pooled
         // work conn, tell the client to send a replacement.
         // Matches Go frp v0.70 GetWorkConn behavior (server/control.go:264).
-        if let Err(e) = write_ctl_msg(
-            writer,
-            &FrpMessage::ReqWorkConn(msg::ReqWorkConn {}),
-            ctx.v2,
-        )
-        .await
-        {
+        if let Err(e) = super::write_req_work_conn(writer, ctx.v2).await {
             warn!(error = %e, "Failed to send ReqWorkConn for NatHoleSid pool replenish: {}", e);
         }
         // Connection consumed — Go frp doesn't reuse after NatHoleSid.
@@ -127,13 +121,7 @@ pub(crate) async fn handle_sid_on_work_conn<W: AsyncWriteExt + Unpin>(
         ctx.state.pool.misses.fetch_add(1, Ordering::Relaxed);
         // No pooled work conn — request one, queue sid.
         debug!(sid = %sid, "No pooled work conn for NatHoleSid {}, requesting via ReqWorkConn", sid);
-        if let Err(e) = write_ctl_msg(
-            writer,
-            &FrpMessage::ReqWorkConn(msg::ReqWorkConn {}),
-            ctx.v2,
-        )
-        .await
-        {
+        if let Err(e) = super::write_req_work_conn(writer, ctx.v2).await {
             warn!(error = %e, "Failed to send ReqWorkConn for NatHoleSid: {}", e);
         }
         ctl.pending_nat_hole_sids
@@ -439,9 +427,8 @@ pub(crate) async fn handle_new_visitor_conn<W: AsyncWriteExt + Unpin>(
         // Go frps v0.69.1 compat: respond with ReqWorkConn.
         // Rust frpc control.rs register_visitor() treats
         // ReqWorkConn as success (just like Go frps does).
-        let rwc = FrpMessage::ReqWorkConn(msg::ReqWorkConn {});
         // Write failure — peer disconnected, non-recoverable at this point
-        let _ = write_ctl_msg(writer, &rwc, ctx.v2).await;
+        let _ = super::write_req_work_conn(writer, ctx.v2).await;
     } else {
         warn!(proxy_name = %nvc.proxy_name, "NewVisitorConn auth failed on control channel for proxy '{}'",
             nvc.proxy_name);

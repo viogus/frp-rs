@@ -824,6 +824,7 @@ pub(super) async fn run_udp_work_conn(
                         debug!(proxy_name = %pn_r, error = %e, local = %local_addr,
                                     "UDP '{}' send to local failed, dropping packet: {}", pn_r, e);
                     }
+                    frp_core::udp_binary::udp_payload_pool_push(final_payload);
                 }
                 Err(e) => {
                     debug!(proxy_name = %pn_r, error = %e,

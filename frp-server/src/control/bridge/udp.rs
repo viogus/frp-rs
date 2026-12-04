@@ -208,6 +208,7 @@ pub(super) async fn run_udp_work_conn(
                         debug!(proxy_name = %reader_name, error = %e,
                             "UDP send_to failed for '{}': {}", reader_name, e);
                     }
+                    frp_core::udp_binary::udp_payload_pool_push(pkt.content);
                 }
                 Ok(UdpBinaryRead::Message(FrpMessage::UDPPacket(up))) => {
                     // Rate-limit only bytes actually forwarded. Counting a
@@ -246,6 +247,7 @@ pub(super) async fn run_udp_work_conn(
                             reader_name
                         );
                     }
+                    frp_core::udp_binary::udp_payload_pool_push(up.content);
                 }
                 Ok(UdpBinaryRead::Message(FrpMessage::Ping(_)))
                 | Ok(UdpBinaryRead::Message(FrpMessage::Pong(_))) => continue,

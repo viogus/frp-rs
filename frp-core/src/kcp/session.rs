@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crossbeam_queue::ArrayQueue;
 use tokio::sync::{mpsc, Notify};
@@ -93,11 +93,32 @@ struct KcpWriter {
 /// Typical number of KCP output packets per tick. Pre-allocating avoids
 /// repeated reallocation of the outer Vec during the `write()` flush loop.
 const PACKET_POOL_CAPACITY: usize = 64;
+const BATCH_POOL_CAP: usize = 256;
+const BATCH_POOL_MAX_VEC_CAP: usize = 512;
+static BATCH_POOL: OnceLock<ArrayQueue<Vec<Vec<u8>>>> = OnceLock::new();
+
+fn batch_pool() -> &'static ArrayQueue<Vec<Vec<u8>>> {
+    BATCH_POOL.get_or_init(|| ArrayQueue::new(BATCH_POOL_CAP))
+}
+
+pub(crate) fn batch_pool_pop() -> Vec<Vec<u8>> {
+    batch_pool()
+        .pop()
+        .unwrap_or_else(|| Vec::with_capacity(PACKET_POOL_CAPACITY))
+}
+
+pub(crate) fn batch_pool_push(mut batch: Vec<Vec<u8>>) {
+    if batch.capacity() == 0 || batch.capacity() > BATCH_POOL_MAX_VEC_CAP {
+        return;
+    }
+    batch.clear();
+    let _ = batch_pool().push(batch);
+}
 
 impl KcpWriter {
     fn new(pool: Arc<ArrayQueue<Vec<u8>>>, fec_prefix: usize) -> Self {
         Self {
-            packets: Vec::with_capacity(PACKET_POOL_CAPACITY),
+            packets: batch_pool_pop(),
             pool,
             fec_prefix,
         }
@@ -109,10 +130,10 @@ impl KcpWriter {
         if self.packets.is_empty() {
             return Vec::new();
         }
-        // Replace current batch with a fresh pre-allocated Vec.
-        // The old batch is returned; the new Vec starts with capacity 64,
+        // Replace current batch with a pooled pre-allocated Vec.
+        // The old batch is returned; the new Vec starts with capacity >= 64,
         // ready for the next KCP tick's output without reallocation.
-        std::mem::replace(&mut self.packets, Vec::with_capacity(PACKET_POOL_CAPACITY))
+        std::mem::replace(&mut self.packets, batch_pool_pop())
     }
 }
 
@@ -126,7 +147,7 @@ impl Write for KcpWriter {
         if self.fec_prefix > 0 {
             // Blank prefix; `fec_encode_output` patches SEQID/TYPE/SIZE in
             // place before the chunk is sent.
-            out.resize(self.fec_prefix, 0);
+            crate::buffer_pool::extend_zeroes(&mut out, self.fec_prefix);
         }
         out.extend_from_slice(buf);
         self.packets.push(out);
@@ -307,8 +328,9 @@ impl KcpSession {
         // are accumulated in acklist and flushed on the next tick rather than
         // sent immediately) — no action needed.
 
+        let has_fec = fec.is_some();
         let alive = Arc::new(AtomicBool::new(true));
-        let pending_shards = if fec.is_some() {
+        let pending_shards = if has_fec {
             (0..config.data_shards)
                 .map(|_| Vec::with_capacity(config.mtu + 2))
                 .collect()
@@ -344,7 +366,11 @@ impl KcpSession {
             alive,
             snd_backlog: Arc::new(AtomicUsize::new(0)),
             snd_notify: Arc::new(Notify::new()),
-            packets: Vec::with_capacity(PACKET_POOL_CAPACITY),
+            packets: if has_fec {
+                batch_pool_pop()
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -464,10 +490,10 @@ impl KcpSession {
     /// Common FEC encode logic for both update() and force_flush().
     /// Processes output packets through FEC encoding (if enabled), or returns
     /// them directly if FEC is disabled.
-    fn fec_encode_output(&mut self, output: Vec<Vec<u8>>) -> io::Result<Vec<Vec<u8>>> {
+    fn fec_encode_output(&mut self, mut output: Vec<Vec<u8>>) -> io::Result<Vec<Vec<u8>>> {
         self.packets.clear();
         if let Some(ref fec) = self.fec {
-            for mut raw in output {
+            for mut raw in output.drain(..) {
                 // `raw` is the pooled chunk KcpWriter filled with the KCP
                 // segment at offset KCP_WIRE_OVERHEAD (bytes 0..8 blank — see
                 // KcpWriter::fec_prefix). Patch the FEC wire prefix in place
@@ -510,14 +536,14 @@ impl KcpSession {
                     // `pending_shards[n - 1]`.
                     let max_size = self.pending_max_size.max(rs_len);
                     for shard in &mut self.pending_shards[..n - 1] {
-                        shard.resize(max_size, 0);
+                        crate::buffer_pool::pad_zeroes_to(shard, max_size);
                     }
                     let last_in_place = rs_len == max_size;
                     if !last_in_place {
                         let slot = &mut self.pending_shards[n - 1];
                         slot.clear();
                         slot.extend_from_slice(&raw[FEC_HEADER_SIZE..]);
-                        slot.resize(max_size, 0);
+                        crate::buffer_pool::pad_zeroes_to(slot, max_size);
                     }
                     let last_data_idx = self.packets.len();
                     self.packets.push(raw);
@@ -531,7 +557,8 @@ impl KcpSession {
                         packet.clear();
                         packet.extend_from_slice(&self.fec_seqid.to_le_bytes());
                         packet.extend_from_slice(&TYPE_PARITY.to_le_bytes());
-                        packet.resize(FEC_HEADER_SIZE + max_size, 0);
+                        debug_assert_eq!(packet.len(), FEC_HEADER_SIZE);
+                        crate::buffer_pool::extend_zeroes(&mut packet, max_size);
                         self.packets.push(packet);
                         self.fec_seqid = self.fec_seqid.wrapping_add(1);
                     }
@@ -570,7 +597,12 @@ impl KcpSession {
                     self.pending_max_size = 0;
                 }
             }
-            Ok(std::mem::take(&mut self.packets))
+            batch_pool_push(output);
+            if self.packets.is_empty() {
+                Ok(Vec::new())
+            } else {
+                Ok(std::mem::replace(&mut self.packets, batch_pool_pop()))
+            }
         } else {
             // Non-FEC path: return output directly without going through
             // self.packets. KcpWriter used fec_prefix = 0 for this session,

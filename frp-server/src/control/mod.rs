@@ -230,6 +230,44 @@ async fn write_ctl_msg<W: AsyncWriteExt + Unpin>(
         Err(_elapsed) => Err(frp_core::Error::Protocol("control write timed out".into())),
     }
 }
+
+/// Pre-encoded V1 `ReqWorkConn {}` frame: `TYPE_REQ_WORK_CONN` (`b'r'`),
+/// 8-byte BE length `2`, JSON payload `"{}"`.
+pub(super) const REQ_WORK_CONN_V1_FRAME: [u8; 11] = [b'r', 0, 0, 0, 0, 0, 0, 0, 2, b'{', b'}'];
+
+/// Pre-encoded V2 `ReqWorkConn {}` frame: frame_type `16`, flags `0`,
+/// payload length `4`, `V2_TYPE_REQ_WORK_CONN` (`7`), JSON payload `"{}"`.
+pub(super) const REQ_WORK_CONN_V2_FRAME: [u8; 12] = [0, 16, 0, 0, 0, 0, 0, 4, 0, 7, b'{', b'}'];
+
+/// Write a pre-encoded `ReqWorkConn {}` frame bounded by `CTL_WRITE_TIMEOUT`.
+///
+/// Mirrors `write_ctl_msg`: the V2 path flushes explicitly (`AeadStream`), while
+/// the V1 path skips flushing so `CipherStream` blocks are never split.
+pub(super) async fn write_req_work_conn<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    v2: bool,
+) -> Result<(), frp_core::Error> {
+    let write = async {
+        if v2 {
+            writer
+                .write_all(&REQ_WORK_CONN_V2_FRAME)
+                .await
+                .map_err(|e| frp_core::Error::Protocol(format!("write V2 frame: {e}").into()))?;
+            writer.flush().await.map_err(|e| {
+                frp_core::Error::Protocol(format!("flush after write_msg_v2: {e}").into())
+            })
+        } else {
+            writer
+                .write_all(&REQ_WORK_CONN_V1_FRAME)
+                .await
+                .map_err(|e| frp_core::Error::Protocol(format!("write V1 frame: {e}").into()))
+        }
+    };
+    match tokio::time::timeout(CTL_WRITE_TIMEOUT, write).await {
+        Ok(result) => result,
+        Err(_elapsed) => Err(frp_core::Error::Protocol("control write timed out".into())),
+    }
+}
 use frp_core::transport::IoStream;
 
 use crate::service::AppState;
@@ -1141,6 +1179,22 @@ mod ctl_write_timeout_tests {
             Ok(Err(frp_core::Error::Protocol(_))) => {}
             other => panic!("expected Protocol error on V2 write, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn preencoded_req_work_conn_frames_match_wire_encoders() {
+        let msg = FrpMessage::ReqWorkConn(msg::ReqWorkConn {});
+        let mut v1_buf = Vec::new();
+        write_msg_v1(&mut v1_buf, &msg)
+            .await
+            .expect("write V1 ReqWorkConn");
+        assert_eq!(v1_buf.as_slice(), REQ_WORK_CONN_V1_FRAME.as_slice());
+
+        let mut v2_buf = Vec::new();
+        write_msg_v2(&mut v2_buf, &msg)
+            .await
+            .expect("write V2 ReqWorkConn");
+        assert_eq!(v2_buf.as_slice(), REQ_WORK_CONN_V2_FRAME.as_slice());
     }
 }
 

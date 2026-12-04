@@ -31,6 +31,7 @@
 //!    `504 Gateway Timeout` on `vhost_http_timeout` (response-header timeout,
 //!    Go `ReverseProxy.ResponseHeaderTimeout` semantics).
 
+use std::borrow::Cow;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -40,7 +41,7 @@ use bytes::{Buf, Bytes, BytesMut};
 use h2::server::SendResponse;
 use h2::{RecvStream, SendStream};
 
-use super::{resolve_vhost_request, VhostResolveError};
+use super::{resolve_vhost_route, VhostResolveError};
 use crate::service::{AppState, InternalMsg};
 
 /// Per-stream HTTP/2 receive window (1 MiB) for the public h2c vhost surface.
@@ -168,11 +169,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PreReadStream<S> {
 ///
 /// The handshake and the first accept are bounded by a single absolute
 /// `vhost_http_timeout` deadline — the exact parallel of the HTTP/1.1 head
-/// read at frp-server/src/vhost.rs:206-216 (same `<= 0 → 60s` Go floor, same
+/// read at frp-server/src/vhost.rs:212-222 (same `<= 0 → 60s` Go floor, same
 /// `Instant::now() + from_secs` idiom). An unauthenticated client that sends
 /// the 24-byte preface and then goes silent must not park a task, an fd, and
 /// — when `max_connections` is configured — a `conn_semaphore` permit (held
-/// by `let _permit = permit;` in the spawned task at frp-server/src/vhost/https.rs:68) forever.
+/// by `let _permit = permit;` in the spawned task at frp-server/src/vhost/https.rs:73) forever.
 /// Only the pre-first-stream phase is bounded: once the first stream is
 /// established, later accepts are deliberately NOT deadlined, since a
 /// legitimately idle keep-alive h2c connection between requests is normal
@@ -185,8 +186,8 @@ pub(crate) async fn serve_h2c_request<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    // Same absolute-deadline idiom as the HTTP/1.1 head read (frp-server/src/vhost.rs:206-
-    // 214): the whole handshake must complete within vhost_http_timeout, not
+    // Same absolute-deadline idiom as the HTTP/1.1 head read (frp-server/src/vhost.rs:212-
+    // 222): the whole handshake must complete within vhost_http_timeout, not
     // a per-read timeout a drip-feeding client could stretch indefinitely.
     // `<= 0` floors at 60s (Go parity, shared clamp in vhost.rs).
     let timeout_secs = super::clamp_vhost_timeout(state.vhost_http_timeout);
@@ -204,7 +205,7 @@ pub(crate) async fn serve_h2c_request<S>(
                 // cap per-connection memory.
                 .max_concurrent_streams(100)
                 // Cap the header block at the same 4096-byte bound the HTTP/1.1
-                // head path enforces (frp-server/src/vhost.rs:355, :370). h2's 16 MiB default
+                // head path enforces (frp-server/src/vhost.rs:361, :376). h2's 16 MiB default
                 // × 100 concurrent streams would otherwise leave an
                 // unauthenticated client a ~1.6 GiB per-connection memory ceiling
                 // to park on.
@@ -281,7 +282,7 @@ async fn handle_stream(
     // full path_and_query).
     let authority = request.uri().authority().map(|a| a.as_str()).unwrap_or("");
     let host = host_from_authority(authority);
-    let path = request.uri().path().to_string();
+    let path = request.uri().path();
 
     // HTTP/2 has no pseudo-header for auth; Go reads the request FORM
     // exactly like HTTP/1.1. Go's h2 server builds req.URL per
@@ -330,29 +331,22 @@ async fn handle_stream(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse().ok());
     let has_content_length = request.headers().contains_key("content-length");
-    let request_head = build_http1_request_head(&request);
 
-    let forward = match resolve_vhost_request(
+    let resolved = match resolve_vhost_route(
         &state,
         host,
-        path.as_str(),
-        // X-Forwarded-Host = the `:authority` pseudo-header verbatim — Go's
-        // h2 server sets `req.Host` from :authority for every request (with
-        // port, as received), and SetXForwarded reads `r.In.Host`.
-        authority,
+        path,
         http_auth.as_ref(),
         route_user.as_deref(),
-        request_head,
         peer,
         "HTTP",
         // Go checkRouteAuthByRequest's `req.URL.Host != ""` gate — decides
         // the 407-vs-401 response shape on auth failure below.
         is_absolute_form,
-        is_connect,
     )
     .await
     {
-        Ok(f) => f,
+        Ok(r) => r,
         Err(VhostResolveError::Unauthorized { proxy_form: true }) => {
             // Absolute-form → Go checkRouteAuthByRequest answers 407 +
             // Proxy-Authenticate (http.go:272-274). The render is Go's
@@ -395,11 +389,11 @@ async fn handle_stream(
         }
     };
 
-    // Locate the control handler for the target run_id (shared with the
-    // HTTP/1.1 path).
+    // Locate the control handler for the target run_id before encoding the
+    // HTTP/1.1 request head (rejected/unreachable requests allocate nothing).
     let internal_tx = state
         .run_id_to_ctl_tx
-        .get(&forward.run_id)
+        .get(&resolved.run_id)
         .map(|v| v.tx.clone());
     let Some(ctl_tx) = internal_tx else {
         tracing::warn!(host = %host, path = %path, "HTTP VHost (h2c) route for '{}' path '{}' found but control handler gone", host, path);
@@ -412,6 +406,20 @@ async fn handle_stream(
         return send_h2_404(&mut respond, &state.custom_404_page).await;
     };
 
+    let request_head = if is_connect {
+        build_http1_request_head(&request)
+    } else {
+        let rewrite_host = (!resolved.route.host_header_rewrite.is_empty())
+            .then_some(resolved.route.host_header_rewrite_sanitized.as_ref());
+        build_h2c_http1_request_head(
+            &request,
+            rewrite_host,
+            peer,
+            authority,
+            &resolved.route.compiled_headers,
+        )
+    };
+
     // Bridge the h2 stream to the byte-level work-conn machinery through an
     // in-memory duplex pair: the h2 request body is written into the client
     // end and the existing bridge forwards it to the provider; the backend
@@ -421,16 +429,16 @@ async fn handle_stream(
     let (client, control) = tokio::io::duplex(H2C_DUPLEX_BUF_SIZE);
     // send().await: backpressure is correct — a full control channel must
     // not silently drop a user connection (the HTTP/1.1 path uses the same
-    // pattern). Bounded (frp-server/src/vhost.rs:723-729 parity): a control handler that
+    // pattern). Bounded (frp-server/src/vhost.rs:729-735 parity): a control handler that
     // stops draining must not pin this task + fd + permit forever; after
     // CTL_SEND_TIMEOUT the send is abandoned and the h2 stream answers the
     // backend-unreachable 404 (FIX 2, see the timeout arm below).
     match tokio::time::timeout(
         crate::state::CTL_SEND_TIMEOUT,
         ctl_tx.send(InternalMsg::ProxyUserConn {
-            proxy_name: forward.proxy_name,
+            proxy_name: resolved.proxy_name,
             user_conn: frp_core::transport::IoStream::SshChannel(Box::new(control)),
-            pre_read: forward.request_head,
+            pre_read: request_head,
             user_conn_permit: None,
             // Local sender — no group selection was done.
             group_selected: false,
@@ -726,6 +734,116 @@ fn build_http1_request_head(request: &http::Request<RecvStream>) -> Vec<u8> {
             }
         }
     }
+    head.extend_from_slice(b"\r\n");
+    head
+}
+
+/// Re-encode a non-CONNECT h2 request directly into the final transformed
+/// HTTP/1.1 request head in a single allocation (`host_header_rewrite`,
+/// hop-by-hop removal, `X-Forwarded-*` injection, and precompiled
+/// `requestHeaders`). Byte-for-byte equivalent to
+/// `transform_non_connect_vhost_head(build_http1_request_head(request), ...)`.
+fn build_h2c_http1_request_head(
+    request: &http::Request<RecvStream>,
+    rewrite_host: Option<&str>,
+    peer: std::net::SocketAddr,
+    x_forwarded_host: &str,
+    compiled: &super::PrecompiledRequestHeaders,
+) -> Vec<u8> {
+    use std::io::Write;
+
+    let mut head = Vec::with_capacity(
+        512 + compiled.wire_block.len() + rewrite_host.map_or(0, str::len) + x_forwarded_host.len(),
+    );
+    head.extend_from_slice(request.method().as_str().as_bytes());
+    head.push(b' ');
+    let target = request
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/");
+    head.extend_from_slice(target.as_bytes());
+    head.extend_from_slice(b" HTTP/1.1\r\n");
+
+    let has_content_length = request.headers().contains_key("content-length");
+    let mut existing_xff: Vec<u8> = Vec::new();
+    for (name, value) in request.headers() {
+        let n = name.as_str();
+        if is_hop_by_hop(n) || n.eq_ignore_ascii_case("host") {
+            continue;
+        }
+        let value = trim_ascii_ws(value.as_bytes());
+        if value.iter().any(|&b| b == b'\r' || b == b'\n') {
+            continue;
+        }
+        if compiled.matches_override_name(n) {
+            continue;
+        }
+        if n.eq_ignore_ascii_case("x-forwarded-for") {
+            existing_xff.extend_from_slice(value);
+            existing_xff.extend_from_slice(b", ");
+            continue;
+        }
+        if n.eq_ignore_ascii_case("x-forwarded-host")
+            || n.eq_ignore_ascii_case("x-forwarded-proto")
+            || n.eq_ignore_ascii_case("forwarded")
+        {
+            continue;
+        }
+        head.extend_from_slice(n.as_bytes());
+        head.extend_from_slice(b": ");
+        head.extend_from_slice(value);
+        head.extend_from_slice(b"\r\n");
+    }
+    if let Some(auth) = request.uri().authority() {
+        if !compiled.matches_override_name("host") {
+            head.extend_from_slice(b"Host: ");
+            head.extend_from_slice(rewrite_host.unwrap_or(auth.as_str()).as_bytes());
+            head.extend_from_slice(b"\r\n");
+        }
+    }
+    if !has_content_length {
+        if request.body().is_end_stream() {
+            let m = request.method();
+            if m != http::Method::GET
+                && m != http::Method::HEAD
+                && !compiled.matches_override_name("content-length")
+            {
+                head.extend_from_slice(b"Content-Length: 0\r\n");
+            }
+        } else {
+            if let Some(keys) = frp_core::textproto::go_trailer_announcement(
+                request
+                    .headers()
+                    .get_all("trailer")
+                    .iter()
+                    .filter_map(|v| v.to_str().ok()),
+            ) {
+                if !compiled.matches_override_name("trailer") {
+                    head.extend_from_slice(b"Trailer: ");
+                    head.extend_from_slice(keys.as_bytes());
+                    head.extend_from_slice(b"\r\n");
+                }
+            }
+            if !compiled.matches_override_name("transfer-encoding") {
+                head.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+            }
+        }
+    }
+    if !compiled.overrides_xff {
+        head.extend_from_slice(b"X-Forwarded-For: ");
+        head.extend_from_slice(&existing_xff);
+        let _ = write!(head, "{}\r\n", peer.ip());
+    }
+    if !compiled.overrides_xfh {
+        head.extend_from_slice(b"X-Forwarded-Host: ");
+        head.extend_from_slice(x_forwarded_host.as_bytes());
+        head.extend_from_slice(b"\r\n");
+    }
+    if !compiled.overrides_xfp {
+        head.extend_from_slice(b"X-Forwarded-Proto: http\r\n");
+    }
+    head.extend_from_slice(&compiled.wire_block);
     head.extend_from_slice(b"\r\n");
     head
 }
@@ -1117,7 +1235,7 @@ fn parse_response_head(head: &[u8]) -> Option<ParsedHead> {
     //     the merged value with leading SP/HTAB stripped (readMIMEHeader
     //     TrimLeft) — trailing spaces survive, so "X: a" + " " folds
     //     store "a ".
-    let mut record: Option<(Vec<u8>, Vec<u8>)> = None; // (name, value)
+    let mut record: Option<(&[u8], Cow<'_, [u8]>)> = None; // (name, value)
     for line in head_bytes[first_nl + 1..head_end].split(|&b| b == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.is_empty() {
@@ -1132,13 +1250,14 @@ fn parse_response_head(head: &[u8]) -> Option<ParsedHead> {
             if value_bytes_have_ctl(piece) {
                 return None; // CTL byte in a folded value line
             }
-            value.push(b' ');
-            value.extend_from_slice(piece);
+            let buf = value.to_mut();
+            buf.push(b' ');
+            buf.extend_from_slice(piece);
             continue;
         }
         // New record: flush the completed one before opening the next.
         if let Some((name, value)) = record.take() {
-            let Some((n, v)) = header_row(name, value) else {
+            let Some((n, v)) = header_row(name, &value) else {
                 return None; // unreachable: the gates below already passed
             };
             headers.push((n, v));
@@ -1158,10 +1277,10 @@ fn parse_response_head(head: &[u8]) -> Option<ParsedHead> {
         if value_bytes_have_ctl(raw_value) {
             return None; // CTL byte in a value: validHeaderValueByte fails
         }
-        record = Some((name.to_vec(), raw_value.to_vec()));
+        record = Some((name, Cow::Borrowed(raw_value)));
     }
     if let Some((name, value)) = record.take() {
-        let Some((n, v)) = header_row(name, value) else {
+        let Some((n, v)) = header_row(name, &value) else {
             return None; // unreachable: the gates above already passed
         };
         headers.push((n, v));
@@ -1220,8 +1339,9 @@ fn parse_response_head(head: &[u8]) -> Option<ParsedHead> {
         // runs. Normalize the row to exactly the bytes this gate validated,
         // at the one place that both trims the value and knows the row is a
         // Content-Length; the parsed count still rides out on `ParsedHead`.
-        let value = trim_ascii_ws(headers[idx].1.as_bytes()).to_vec();
-        let parsed = std::str::from_utf8(&value).ok().and_then(|s| {
+        let raw = headers[idx].1.as_bytes();
+        let trimmed = trim_ascii_ws(raw);
+        let parsed = std::str::from_utf8(trimmed).ok().and_then(|s| {
             if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
                 s.parse::<i64>().ok()
             } else {
@@ -1231,7 +1351,10 @@ fn parse_response_head(head: &[u8]) -> Option<ParsedHead> {
         let Some(n) = parsed else {
             return None; // parseContentLength failure (Go ParseUint bitSize 63)
         };
-        headers[idx].1 = http::HeaderValue::from_bytes(&value).ok()?;
+        if trimmed.len() != raw.len() {
+            let normalized = http::HeaderValue::from_bytes(trimmed).ok()?;
+            headers[idx].1 = normalized;
+        }
         content_length = Some(n as u64);
     }
     Some(ParsedHead {
@@ -1246,10 +1369,10 @@ fn parse_response_head(head: &[u8]) -> Option<ParsedHead> {
 /// [`parse_response_head`] run first, so both conversions are total; a
 /// failure here still fails the whole head (fail-closed, never a silently
 /// dropped row).
-fn header_row(name: Vec<u8>, value: Vec<u8>) -> Option<(http::HeaderName, http::HeaderValue)> {
+fn header_row(name: &[u8], value: &[u8]) -> Option<(http::HeaderName, http::HeaderValue)> {
     Some((
-        http::HeaderName::from_bytes(&name).ok()?,
-        http::HeaderValue::from_bytes(&value).ok()?,
+        http::HeaderName::from_bytes(name).ok()?,
+        http::HeaderValue::from_bytes(value).ok()?,
     ))
 }
 

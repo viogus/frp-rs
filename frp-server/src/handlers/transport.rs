@@ -318,7 +318,7 @@ pub(crate) async fn handle_tls_connection(
 
                         ..Default::default()
                     };
-                    match mux::server_mux(ws, &mux_cfg, accept_deadline).await {
+                    match mux::server_mux_iostream(ws, &mux_cfg, accept_deadline).await {
                         Ok((control_stream, incoming)) => {
                             let mut io = IoStream::Yamux(control_stream);
                             info!(addr = %addr, "Yamux over WS+TLS session established for {}", addr);
@@ -436,7 +436,7 @@ pub(crate) async fn handle_tls_connection(
 
             ..Default::default()
         };
-        match mux::server_mux(io, &mux_cfg, accept_deadline).await {
+        match mux::server_mux_iostream(io, &mux_cfg, accept_deadline).await {
             Ok((control_stream, incoming)) => {
                 let mut io = IoStream::Yamux(control_stream);
                 info!(addr = ?addr, "Yamux over TLS session established for {:?}", addr);
@@ -779,7 +779,7 @@ pub(crate) async fn handle_websocket_connection(
 
                             ..Default::default()
                         };
-                        match mux::server_mux(
+                        match mux::server_mux_iostream(
                             IoStream::Tls(Box::new(tls_stream), addr),
                             &mux_cfg,
                             accept_deadline,
@@ -979,7 +979,7 @@ pub(crate) async fn handle_websocket_connection(
 
                     ..Default::default()
                 };
-                match mux::server_mux(stream, &mux_cfg, accept_deadline).await {
+                match mux::server_mux_iostream(stream, &mux_cfg, accept_deadline).await {
                     Ok((control_stream, incoming)) => {
                         let mut io = IoStream::Yamux(control_stream);
                         info!(addr = ?addr, "Yamux over WebSocket session established for {:?}", addr);
@@ -1184,7 +1184,8 @@ pub(crate) async fn handle_v2_connection(
 
             ..Default::default()
         };
-        match mux::server_mux(IoStream::Tcp(inner_stream), &mux_cfg, accept_deadline).await {
+        match mux::server_mux_iostream(IoStream::Tcp(inner_stream), &mux_cfg, accept_deadline).await
+        {
             Ok((control_stream, incoming)) => {
                 let mut io = IoStream::Yamux(control_stream);
                 info!(addr = ?addr, "Yamux over V2 session established for {:?}", addr);
@@ -1375,7 +1376,7 @@ pub(crate) async fn handle_v1_connection(
 
             ..Default::default()
         };
-        match mux::server_mux(stream_io, &mux_cfg, accept_deadline).await {
+        match mux::server_mux_iostream(stream_io, &mux_cfg, accept_deadline).await {
             Ok((control_stream, incoming)) => {
                 let mut io = IoStream::Yamux(control_stream);
                 info!(addr = ?addr, "Yamux session established for {:?}", addr);
@@ -1569,7 +1570,7 @@ where
 /// (already logged). `addr` is `None` for listeners that don't capture peer addr.
 ///
 /// Round 6 (LOW B4): the gate was websocket-only, but the QUIC accept path
-/// (frp-server/src/handlers/transport.rs:1671) and all 8 KCP accept paths (service.rs) call this —
+/// (frp-server/src/handlers/transport.rs:1672) and all 8 KCP accept paths (service.rs) call this —
 /// `cargo check -p frp-server --no-default-features --features quic` failed
 /// to compile (E0425). Gate covers every calling transport.
 #[cfg(any(feature = "websocket", feature = "kcp", feature = "quic"))]

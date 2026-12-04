@@ -273,6 +273,32 @@ impl Drop for PoolGuard {
     }
 }
 
+/// Append `extra` zero bytes to `buf` without a per-byte `resize` fill loop.
+#[cfg_attr(not(any(feature = "compression", feature = "kcp")), allow(dead_code))]
+pub(crate) fn extend_zeroes(buf: &mut Vec<u8>, extra: usize) {
+    if extra == 0 {
+        return;
+    }
+    static ZERO_PAGE: [u8; 4096] = [0u8; 4096];
+    buf.reserve(extra);
+    let mut left = extra;
+    while left > 0 {
+        let n = left.min(ZERO_PAGE.len());
+        buf.extend_from_slice(&ZERO_PAGE[..n]);
+        left -= n;
+    }
+}
+
+/// Zero-extend or truncate `buf` to `target_len`.
+#[cfg_attr(not(feature = "kcp"), allow(dead_code))]
+pub(crate) fn pad_zeroes_to(buf: &mut Vec<u8>, target_len: usize) {
+    if let Some(extra) = target_len.checked_sub(buf.len()) {
+        extend_zeroes(buf, extra);
+    } else {
+        buf.truncate(target_len);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

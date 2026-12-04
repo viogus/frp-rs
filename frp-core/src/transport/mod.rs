@@ -533,6 +533,65 @@ impl IoStream {
     pub fn into_split(self) -> io::Result<(BoxedReadHalf, BoxedWriteHalf)> {
         self.0.into_split()
     }
+
+    /// Split an `IoStream` into owned read/write halves for yamux, keeping any
+    /// unconsumed `PreRead` / `BufferedRead` prefix on the read half alone so the
+    /// write half stays unlocked and `writev`-capable.
+    pub fn into_mux_split(self) -> io::Result<(BoxedReadHalf, BoxedWriteHalf)> {
+        let mut prefixes: Vec<(Vec<u8>, usize)> = Vec::new();
+        let mut cur = self;
+        loop {
+            if cur.debug_name() == "IoStream::PreRead" {
+                let (pre, inner) = cur
+                    .into_parts()
+                    .expect("IoStream::PreRead implements into_parts");
+                if !pre.is_empty() {
+                    prefixes.push((pre, 0));
+                }
+                cur = Self::from(inner);
+            } else if cur.0.is_buffered_read() {
+                let (buf, pos, inner) = cur
+                    .0
+                    .into_buffered_read_parts()
+                    .expect("BufferedReadTransport implements into_buffered_read_parts");
+                if pos < buf.len() {
+                    prefixes.push((buf, pos));
+                }
+                cur = Self::from(inner);
+            } else {
+                break;
+            }
+        }
+        let (mut read, write) = cur.into_split()?;
+        for (prefix, pos) in prefixes.into_iter().rev() {
+            read = Box::new(ReplayReadHalf {
+                prefix,
+                pos,
+                inner: read,
+            });
+        }
+        Ok((read, write))
+    }
+}
+
+struct ReplayReadHalf {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: BoxedReadHalf,
+}
+
+impl AsyncRead for ReplayReadHalf {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        if poll_pre_read(&mut this.prefix, &mut this.pos, buf) {
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
 }
 
 impl From<Box<dyn Transport>> for IoStream {

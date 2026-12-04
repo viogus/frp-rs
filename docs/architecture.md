@@ -905,14 +905,14 @@ is structural rather than tested.
 
 **Every handoff moves the stream.** There are four of them, one per surface
 (HTTP/1.1 vhost, HTTPS SNI passthrough, tcpmux, h2c) and they all have the same
-shape. `frp-server/src/vhost.rs:725` looks the route's `run_id` up in
-`run_id_to_ctl_tx`, and `:725` sends `InternalMsg::ProxyUserConn { user_conn:
+shape. `frp-server/src/vhost.rs:731` looks the route's `run_id` up in
+`run_id_to_ctl_tx`, and `:731` sends `InternalMsg::ProxyUserConn { user_conn:
 wrap(stream), .. }`. The stream is **moved** into the message: after that call
 the vhost task no longer holds a copy, so there is no "listener still owns it"
 state for a removal to strand. The other three are
-`frp-server/src/vhost/https.rs:157`/`:171` (HTTPS SNI passthrough — the direct
-frp-rs analogue of Go's fixed `Muxer`, see below), `frp-server/src/tcpmux.rs:681`/`:696`
-and `frp-server/src/vhost_h2c.rs:400`/`:430` (the h2c stream is moved as an
+`frp-server/src/vhost/https.rs:162`/`:176` (HTTPS SNI passthrough — the direct
+frp-rs analogue of Go's fixed `Muxer`, see below), `frp-server/src/tcpmux.rs:686`/`:701`
+and `frp-server/src/vhost_h2c.rs:394`/`:438` (the h2c stream is moved as an
 `IoStream::SshChannel`).
 The three ways the send can end all close the connection or transfer it:
 
@@ -929,9 +929,9 @@ The three ways the send can end all close the connection or transfer it:
   close rather than waiting on a read timeout.
 
 A route whose control is already gone never reaches the send at all:
-`frp-server/src/vhost.rs:767` writes Go's `NotFoundResponse` and returns,
+`frp-server/src/vhost.rs:773` writes Go's `NotFoundResponse` and returns,
 dropping the stream; the tcpmux path answers the same way at
-`frp-server/src/tcpmux.rs:730`.
+`frp-server/src/tcpmux.rs:735`.
 
 **Which Go code this mirrors.** Go's `#5592` changed `pkg/util/vhost/vhost.go`'s
 `Muxer`/`Listener`, which serves **HTTPS** (`pkg/util/vhost/https.go`,

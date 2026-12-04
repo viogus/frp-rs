@@ -1011,6 +1011,8 @@ impl Service {
                             cfg_local.tcp_mux_keepalive_timeout;
                         let transport_dial_timeout = cfg_local.dial_server_timeout.max(1) as u64;
                         let transport_keepalive = cfg_local.dial_server_keepalive.max(0) as u64;
+                        let transport_tcp_send_buf = cfg_local.tcp_send_buffer_size;
+                        let transport_tcp_recv_buf = cfg_local.tcp_recv_buffer_size;
                         let transport_nocustomtls = cfg_local.disable_custom_tls_first_byte;
                         let user = cfg_local.user.clone();
                         let rid = ctx.run_id.clone();
@@ -1049,6 +1051,8 @@ impl Service {
                                     dial_timeout_secs: transport_dial_timeout,
                                     keepalive_secs: transport_keepalive,
                                     connect_bind_addr: transport_bind.clone(),
+                                    tcp_send_buffer_size: transport_tcp_send_buf,
+                                    tcp_recv_buffer_size: transport_tcp_recv_buf,
                                     disable_custom_tls_first_byte: transport_nocustomtls,
                                     tls_cert_file: transport_tls_cert.clone(),
                                     tls_key_file: transport_tls_key.clone(),
@@ -1091,6 +1095,8 @@ impl Service {
             let transport_tcp_mux_keepalive_timeout = cfg_local.tcp_mux_keepalive_timeout;
             let transport_dial_timeout = cfg_local.dial_server_timeout.max(1) as u64;
             let transport_keepalive = cfg_local.dial_server_keepalive.max(0) as u64;
+            let transport_tcp_send_buf = cfg_local.tcp_send_buffer_size;
+            let transport_tcp_recv_buf = cfg_local.tcp_recv_buffer_size;
             let transport_nocustomtls = cfg_local.disable_custom_tls_first_byte;
             let visitor_type = v.visitor_type.clone();
             let fallback_timeout_ms = v.fallback_timeout_ms;
@@ -1183,6 +1189,8 @@ impl Service {
                     dial_timeout_secs: transport_dial_timeout,
                     keepalive_secs: transport_keepalive,
                     connect_bind_addr: transport_bind.clone(),
+                    tcp_send_buffer_size: transport_tcp_send_buf,
+                    tcp_recv_buffer_size: transport_tcp_recv_buf,
                     disable_custom_tls_first_byte: transport_nocustomtls,
                     tls_cert_file: transport_tls_cert.clone(),
                     tls_key_file: transport_tls_key.clone(),

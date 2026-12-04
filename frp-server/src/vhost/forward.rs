@@ -16,6 +16,14 @@ pub(crate) struct VhostForward {
     pub request_head: Vec<u8>,
 }
 
+/// Result of resolving a vhost route (auth + HTTPGroup member selection) before
+/// encoding or rewriting the HTTP/1.1 request head.
+pub(crate) struct ResolvedVhostRoute {
+    pub proxy_name: String,
+    pub run_id: String,
+    pub route: super::router::VhostRouteMatch,
+}
+
 /// Rejection reasons that map to a client-visible HTTP error.
 #[derive(Debug)]
 pub(crate) enum VhostResolveError {
@@ -28,33 +36,19 @@ pub(crate) enum VhostResolveError {
     Unauthorized { proxy_form: bool },
 }
 
-/// Shared routing + header rewriting for HTTP/1.1 and h2c vhost requests.
-///
-/// Extracted from `serve_vhost_request`: looks up the route (domain/wildcard/
-/// path + httpUser), enforces Basic Auth, applies per-user routing
-/// (`route_by_http_user`), then rewrites the Host header, strips the Go
-/// ReverseProxy hop-by-hop set (non-CONNECT only, F3), and injects
-/// X-Forwarded-For / X-Forwarded-Host / X-Forwarded-Proto / requestHeaders
-/// into the forwarded head. `raw_host` is the inbound Host exactly as
-/// received (case + port preserved, NOT canonicalized) — Go's
-/// `SetXForwarded` uses `r.In.Host` (pre-rewrite); CanonicalHost feeds
-/// routing only. The caller renders rejection (404/401) or success
-/// (ProxyUserConn dispatch) in its own protocol (HTTP/1.1 text vs HTTP/2
-/// frames).
-#[allow(clippy::too_many_arguments)] // mirrors tcpmux::route (same request-context tuple)
-pub(crate) async fn resolve_vhost_request(
+/// Resolve the target vhost route (domain/wildcard/path + httpUser), check
+/// Basic Auth, and choose an HTTP/HTTPS group endpoint when configured.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn resolve_vhost_route(
     state: &AppState,
     host: &str,
     path: &str,
-    raw_host: &str,
     http_auth: Option<&(String, String)>,
     route_user: Option<&str>,
-    request_head: Vec<u8>,
     peer: std::net::SocketAddr,
     scheme: &str,
     is_absolute_form: bool,
-    is_connect: bool,
-) -> Result<VhostForward, VhostResolveError> {
+) -> Result<ResolvedVhostRoute, VhostResolveError> {
     // Routing username: the caller's routing-only BasicAuth fallback
     // (Go getRequestRouteUser) takes precedence when present; otherwise the
     // authenticated header's username. Auth validation below still checks
@@ -64,17 +58,10 @@ pub(crate) async fn resolve_vhost_request(
         .unwrap_or_default();
 
     // Route-scheme key for the lookup. Routes are registered with lowercase
-    // "http"/"https"; callers of resolve_vhost_request pass the scheme as a
-    // log label ("HTTP"). The lookup must be scheme-partitioned — Go routes
-    // plain-HTTP requests exclusively through httpVhostRouter, so they must
-    // never match an HTTPS proxy's SNI route (which would bypass the HTTP
-    // proxy's http_user/auth gate and land on the HTTPS backend).
+    // "http"/"https"; callers pass the scheme as a log label ("HTTP"/"HTTPS").
     let scheme_key = if scheme.eq_ignore_ascii_case("http") {
         "http"
     } else {
-        // Current callers pass only "HTTP"/"HTTPS" (log labels), so this
-        // fallback covers "https"/"HTTPS" only — a future caller passing a
-        // third scheme would silently key as "https".
         "https"
     };
     let Some(route) = state
@@ -95,9 +82,6 @@ pub(crate) async fn resolve_vhost_request(
             })
             .unwrap_or(false);
         if !auth_ok {
-            // Go checkRouteAuthByRequest: the response shape depends on the
-            // request form — absolute-form → 407 + Proxy-Authenticate,
-            // origin-form → 401 + WWW-Authenticate (the caller renders it).
             return Err(VhostResolveError::Unauthorized {
                 proxy_form: is_absolute_form,
             });
@@ -105,16 +89,9 @@ pub(crate) async fn resolve_vhost_request(
     }
 
     // HTTP/HTTPS group routing (Go frp v0.71.0 HTTPGroup.chooseEndpoint):
-    // when the matched route belongs to a group, pick a member round-robin.
-    // The chosen member becomes the fallback target; route_by_http_user
-    // (below) may override it with a user-specific proxy when configured.
     let (group_proxy_name, group_run_id) = if route.group.is_empty() {
         (route.proxy_name.to_string(), route.run_id.to_string())
     } else {
-        // Kind registry selection: an http group and an https group may
-        // share a name (Go keeps separate controllers per muxer). The
-        // dispatch scheme picks the kind — an HTTPS SNI hit must round-robin
-        // over the https group's members only.
         let group_is_https = scheme_key == "https";
         match state
             .http_group_ctl
@@ -130,8 +107,6 @@ pub(crate) async fn resolve_vhost_request(
                     (member, info.run_id.clone())
                 }
                 None => {
-                    // Member gone between choose and lookup — fall back to
-                    // the route's recorded proxy (first member).
                     warn!(
                         group = %route.group, member = %member,
                         "{} VHost: group member '{}' not registered, falling back to '{}'",
@@ -140,42 +115,57 @@ pub(crate) async fn resolve_vhost_request(
                     (route.proxy_name.to_string(), route.run_id.to_string())
                 }
             },
-            None => {
-                // Group has no members (all unregistered) — route the
-                // request to the first member anyway; the control dispatch
-                // will fail cleanly if it is gone too.
-                (route.proxy_name.to_string(), route.run_id.to_string())
-            }
+            None => (route.proxy_name.to_string(), route.run_id.to_string()),
         }
     };
 
-    // The route's own member (or group-chosen member above) IS the per-user
-    // target: the bucket lookup in lookup_combined already matched on the
-    // request's Basic-Auth username (Go router semantics — route_by_http_user
-    // is a registration-side bucket key, never a proxy-name prefix). The old
-    // synthesized `{route_by_http_user}.{username}` global proxy lookup was a
-    // cross-tenant hijack (any registered proxy could impersonate the
-    // redirect target) and is removed (audit round 3, M12).
+    Ok(ResolvedVhostRoute {
+        proxy_name: group_proxy_name,
+        run_id: group_run_id,
+        route,
+    })
+}
+
+/// Shared routing + header rewriting for HTTP/1.1 and h2c vhost requests.
+#[allow(clippy::too_many_arguments)] // mirrors tcpmux::route (same request-context tuple)
+pub(crate) async fn resolve_vhost_request(
+    state: &AppState,
+    host: &str,
+    path: &str,
+    raw_host: &str,
+    http_auth: Option<&(String, String)>,
+    route_user: Option<&str>,
+    request_head: Vec<u8>,
+    peer: std::net::SocketAddr,
+    scheme: &str,
+    is_absolute_form: bool,
+    is_connect: bool,
+) -> Result<VhostForward, VhostResolveError> {
+    let resolved = resolve_vhost_route(
+        state,
+        host,
+        path,
+        http_auth,
+        route_user,
+        peer,
+        scheme,
+        is_absolute_form,
+    )
+    .await?;
 
     // EOL canonicalization + single-pass header transform:
-    // Go net/http re-serializes every parsed request head with CRLF on write
-    // (reverseproxy.go / connectHandler). CONNECT forwards raw after CRLF
-    // canonicalization; non-CONNECT runs host_header_rewrite, Go
-    // removeHopByHopHeaders (with Upgrade ASCII-printability check and Te/Upgrade
-    // re-adds), X-Forwarded-* injection, and precompiled requestHeaders in a
-    // single output buffer pass (zero intermediate whole-head allocations).
     let request_head = frp_core::textproto::canonicalize_head_crlf(request_head);
     let request_head = if is_connect {
         request_head
     } else {
-        let rewrite_host = (!route.host_header_rewrite.is_empty())
-            .then_some(route.host_header_rewrite_sanitized.as_ref());
+        let rewrite_host = (!resolved.route.host_header_rewrite.is_empty())
+            .then_some(resolved.route.host_header_rewrite_sanitized.as_ref());
         match transform_non_connect_vhost_head(
             request_head,
             rewrite_host,
             peer,
             raw_host,
-            &route.compiled_headers,
+            &resolved.route.compiled_headers,
         ) {
             Ok(head) => head,
             Err(()) => {
@@ -186,8 +176,8 @@ pub(crate) async fn resolve_vhost_request(
     };
 
     Ok(VhostForward {
-        proxy_name: group_proxy_name,
-        run_id: group_run_id,
+        proxy_name: resolved.proxy_name,
+        run_id: resolved.run_id,
         request_head,
     })
 }
@@ -290,7 +280,7 @@ fn collect_conn_tokens(val: &[u8], connection_upgrade: &mut bool, conn_named: &m
 /// `requestHeaders`. Returns `Err(())` when `Connection` names `Upgrade` and
 /// the `Upgrade` value fails Go's `ascii.IsPrint` gate (`0x20..=0x7e`).
 #[cfg_attr(not(test), inline)]
-pub(super) fn transform_non_connect_vhost_head(
+pub(crate) fn transform_non_connect_vhost_head(
     data: Vec<u8>,
     rewrite_host: Option<&str>,
     peer: std::net::SocketAddr,

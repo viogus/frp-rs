@@ -62,6 +62,8 @@ pub(crate) struct VisitorListenerConfig {
     pub dial_timeout_secs: u64,
     pub keepalive_secs: u64,
     pub connect_bind_addr: Option<String>,
+    pub tcp_send_buffer_size: u32,
+    pub tcp_recv_buffer_size: u32,
     pub disable_custom_tls_first_byte: bool,
     pub tls_cert_file: Option<String>,
     pub tls_key_file: Option<String>,
@@ -96,7 +98,7 @@ pub(crate) struct VisitorListenerConfig {
 // bridge helpers with **no** visibility change on any of them; `stcp` itself
 // is private. `run_visitor_listener` is re-exported because
 // `crate::visitor::run_visitor_listener` is the spelled path at its only
-// caller (`frp-client/src/service/session.rs:1150`) and a path previously reachable from
+// caller (`frp-client/src/service/session.rs:1156`) and a path previously reachable from
 // outside this module must stay reachable. Its `pub(crate)` is the function's
 // original token — the re-export preserves it, it does not widen it.
 mod stcp;
@@ -150,6 +152,8 @@ struct VisitorTransportConfig {
     pub dial_timeout_secs: u64,
     pub keepalive_secs: u64,
     pub connect_bind_addr: Option<String>,
+    pub tcp_send_buffer_size: u32,
+    pub tcp_recv_buffer_size: u32,
     pub disable_custom_tls_first_byte: bool,
     pub tls_cert_file: Option<String>,
     pub tls_key_file: Option<String>,
@@ -203,8 +207,8 @@ fn plan_visitor_dial(
         disable_custom_tls_first_byte: transport.disable_custom_tls_first_byte,
         keepalive_secs: transport.keepalive_secs,
         bind_addr: transport.connect_bind_addr.clone(),
-        tcp_send_buffer_size: 0,
-        tcp_recv_buffer_size: 0,
+        tcp_send_buffer_size: transport.tcp_send_buffer_size,
+        tcp_recv_buffer_size: transport.tcp_recv_buffer_size,
         proxy_url: transport.proxy_url.clone(),
         dial_timeout_secs: transport.dial_timeout_secs,
         // Visitor dials take the kcp-go default: the visitor transport section
@@ -834,6 +838,8 @@ mod transport_tests {
             dial_timeout_secs: 15,
             keepalive_secs: 60,
             connect_bind_addr: Some("10.0.0.1".into()),
+            tcp_send_buffer_size: 0,
+            tcp_recv_buffer_size: 0,
             disable_custom_tls_first_byte: true,
             tls_cert_file: Some("/path/cert.pem".into()),
             tls_key_file: Some("/path/key.pem".into()),
@@ -918,6 +924,8 @@ mod transport_tests {
             dial_timeout_secs: 25,
             keepalive_secs: 90,
             connect_bind_addr: Some("192.168.0.1".into()),
+            tcp_send_buffer_size: 0,
+            tcp_recv_buffer_size: 0,
             disable_custom_tls_first_byte: false,
             tls_cert_file: Some("/c.pem".into()),
             tls_key_file: Some("/k.pem".into()),

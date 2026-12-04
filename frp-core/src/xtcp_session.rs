@@ -108,14 +108,15 @@ const TUNNEL_IDLE_CLOSE_MS: u64 = 90_000;
 #[cfg(feature = "tcp-mux")]
 const TUNNEL_IDLE_TICK_MS: u64 = 1000;
 
-/// Wall-clock millis (same clock for writer and reader; a clock jump would
-/// have to exceed [`TUNNEL_IDLE_CLOSE_MS`] to matter).
+#[cfg(feature = "tcp-mux")]
+static PROCESS_EPOCH: std::sync::LazyLock<std::time::Instant> =
+    std::sync::LazyLock::new(std::time::Instant::now);
+
+/// Monotonic millis since process epoch (same clock for writer and reader,
+/// immune to wall-clock jumps and syscalls where Instant is VDSO/mach).
 #[cfg(feature = "tcp-mux")]
 fn now_epoch_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
+    PROCESS_EPOCH.elapsed().as_millis() as u64
 }
 
 /// L24: flips the driver's `bg_alive` flag when dropped, so ANY task exit —
@@ -449,6 +450,7 @@ pub async fn xtcp_p2p_connect_yamux_session(
     yamux_cfg.set_max_stream_receive_window(Some(6 * 1024 * 1024));
     yamux_cfg.set_max_num_streams(MAX_TUNNEL_STREAMS);
     yamux_cfg.set_split_send_size(crate::mux::mux_split_size(*crate::buffer_pool::BUFFER_SIZE));
+    yamux_cfg.set_window_growth_seed_rtt(Some(std::time::Duration::from_millis(250)));
     let mode = if yamux_client {
         Mode::Client
     } else {
@@ -532,6 +534,18 @@ impl tokio::io::AsyncWrite for LiveP2pStream {
         std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
     }
 
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
     fn poll_flush(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -589,6 +603,18 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for ReadActivity<S>
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
     }
 
     fn poll_flush(

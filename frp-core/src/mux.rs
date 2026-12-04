@@ -263,7 +263,7 @@ impl WriteStall {
 
     /// Bytes moved: the transport is not stalled.
     pub(crate) fn progress(&self) {
-        if self.stalled_since_ms.load(Ordering::Acquire) != 0 {
+        if self.stalled_since_ms.load(Ordering::Relaxed) != 0 {
             self.stalled_since_ms.store(0, Ordering::Release);
         }
     }
@@ -282,14 +282,14 @@ impl WriteStall {
 
 /// Wraps the yamux socket so inbound I/O (including internal PING/PONG)
 /// can be observed without inspecting yamux's private RTT state.
-#[cfg(feature = "tcp-mux")]
+#[cfg(all(feature = "tcp-mux", any(feature = "kcp", test)))]
 pub(crate) struct ActivityIo<T> {
     inner: T,
     state: Arc<ActivityState>,
     stall: Arc<WriteStall>,
 }
 
-#[cfg(feature = "tcp-mux")]
+#[cfg(all(feature = "tcp-mux", any(feature = "kcp", test)))]
 impl<T> ActivityIo<T> {
     pub(crate) fn new(inner: T, state: Arc<ActivityState>, stall: Arc<WriteStall>) -> Self {
         Self {
@@ -300,7 +300,7 @@ impl<T> ActivityIo<T> {
     }
 }
 
-#[cfg(feature = "tcp-mux")]
+#[cfg(all(feature = "tcp-mux", any(feature = "kcp", test)))]
 impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for ActivityIo<T> {
     fn poll_read(
         self: std::pin::Pin<&mut Self>,
@@ -316,7 +316,7 @@ impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for ActivityIo<T> {
     }
 }
 
-#[cfg(feature = "tcp-mux")]
+#[cfg(all(feature = "tcp-mux", any(feature = "kcp", test)))]
 impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for ActivityIo<T> {
     fn poll_write(
         self: std::pin::Pin<&mut Self>,
@@ -342,6 +342,94 @@ impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for ActivityIo<T> {
         // Forwarded, not left to tokio's default (which writes only the
         // first non-empty slice): yamux emits a frame's header + body as one
         // vectored write and this must stay a single `writev` on the wire.
+        let result = std::pin::Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+        match &result {
+            std::task::Poll::Pending => this.stall.pending(),
+            std::task::Poll::Ready(Ok(n)) if *n > 0 => this.stall.progress(),
+            _ => {}
+        }
+        result
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), std::io::Error>> {
+        let this = self.get_mut();
+        let result = std::pin::Pin::new(&mut this.inner).poll_flush(cx);
+        match &result {
+            std::task::Poll::Pending => this.stall.pending(),
+            std::task::Poll::Ready(Ok(())) => this.stall.progress(),
+            _ => {}
+        }
+        result
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), std::io::Error>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// Read-half wrapper tracking connection read activity without requiring `BiLock`.
+#[cfg(feature = "tcp-mux")]
+struct ActivityRead<R> {
+    inner: R,
+    state: Arc<ActivityState>,
+}
+
+#[cfg(feature = "tcp-mux")]
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for ActivityRead<R> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let result = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
+        if result.is_ready() {
+            this.state.mark();
+        }
+        result
+    }
+}
+
+/// Write-half wrapper tracking write stalls while preserving `poll_write_vectored`.
+#[cfg(feature = "tcp-mux")]
+struct ActivityWrite<W> {
+    inner: W,
+    stall: Arc<WriteStall>,
+}
+
+#[cfg(feature = "tcp-mux")]
+impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for ActivityWrite<W> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<Result<usize, std::io::Error>> {
+        let this = self.get_mut();
+        let result = std::pin::Pin::new(&mut this.inner).poll_write(cx, buf);
+        match &result {
+            std::task::Poll::Pending => this.stall.pending(),
+            std::task::Poll::Ready(Ok(n)) if *n > 0 => this.stall.progress(),
+            _ => {}
+        }
+        result
+    }
+
+    fn poll_write_vectored(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<Result<usize, std::io::Error>> {
+        let this = self.get_mut();
         let result = std::pin::Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
         match &result {
             std::task::Poll::Pending => this.stall.pending(),
@@ -587,14 +675,10 @@ fn yamux_config(tcp_mux_cfg: &TcpMuxConfig) -> Config {
     // cap matters for the few-stream case, which is the idle-control and
     // low-concurrency work-conn case.
     cfg.set_max_stream_receive_window(Some(tcp_mux_cfg.max_stream_window_size));
-    // Window-growth warm-up (perf audit Phase 2-2, option b) rides in on
-    // `Config::default()` — the vendored fork's default
-    // `window_growth_seed_rtt = Some(100 ms)` (vendor/yamux/README-FRP-RS.md,
-    // patch #5). Without it a stream's receive window cannot double until the
-    // connection has an RTT sample of its own, pinning a fresh stream at
-    // `DEFAULT_CREDIT` (256 KiB) for its first round-trip — at 100 ms RTT
-    // ~20 Mbit/s per stream. Nothing here overrides it (see the
-    // `yamux_config_carries_window_growth_seed_rtt` test).
+    // Window-growth warm-up: raise the seed RTT to 250 ms for WAN paths so a
+    // fresh stream can double its receive window over the first round-trip on
+    // intercontinental links before an RTT ping sample lands.
+    cfg.set_window_growth_seed_rtt(Some(Duration::from_millis(250)));
     // A full bridge chunk travels as one yamux data frame in the steady
     // state: `split_send_size` is the bridge's copy buffer
     // (64 KiB default; knob overrides) - not padded, not split
@@ -841,15 +925,45 @@ pub async fn server_mux<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let (read, write) = tokio::io::split(stream);
+    server_mux_from_halves(read, write, mux_cfg, accept_deadline).await
+}
+
+/// Lock-free split variant of [`server_mux`] for [`crate::transport::IoStream`].
+#[cfg(feature = "tcp-mux")]
+pub async fn server_mux_iostream(
+    stream: crate::transport::IoStream,
+    mux_cfg: &TcpMuxConfig,
+    accept_deadline: tokio::time::Instant,
+) -> Result<(YamuxStream, IncomingStreams), crate::Error> {
+    let (read, write) = stream
+        .into_mux_split()
+        .map_err(|e| crate::Error::Protocol(format!("yamux split: {e}").into()))?;
+    server_mux_from_halves(read, write, mux_cfg, accept_deadline).await
+}
+
+#[cfg(feature = "tcp-mux")]
+async fn server_mux_from_halves<R, W>(
+    read: R,
+    write: W,
+    mux_cfg: &TcpMuxConfig,
+    accept_deadline: tokio::time::Instant,
+) -> Result<(YamuxStream, IncomingStreams), crate::Error>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let activity = Arc::new(ActivityState::default());
     let stall = Arc::new(WriteStall::default());
     let yamux_cfg = yamux_config(mux_cfg);
-    // frp-rs patch: the socket is split here and the halves handed to yamux
-    // separately (the driver owns the write half and writes frames directly).
-    // `ActivityIo` holds its `Arc`s, so both halves keep reporting
-    // activity/write-progress.
-    let io = ActivityIo::new(stream, activity.clone(), stall.clone());
-    let (read, write) = tokio::io::split(io);
+    let read = ActivityRead {
+        inner: read,
+        state: activity.clone(),
+    };
+    let write = ActivityWrite {
+        inner: write,
+        stall: stall.clone(),
+    };
     let mut conn =
         Connection::new_split(read.compat(), VectoredWrite(write), yamux_cfg, Mode::Server);
 
@@ -1029,6 +1143,17 @@ where
     ))
 }
 
+#[cfg(not(feature = "tcp-mux"))]
+pub async fn server_mux_iostream(
+    _stream: crate::transport::IoStream,
+    _mux_cfg: &TcpMuxConfig,
+    _accept_deadline: tokio::time::Instant,
+) -> Result<(YamuxStream, IncomingStreams), crate::Error> {
+    Err(crate::Error::Protocol(
+        "tcp_mux is disabled (compile-time feature 'tcp-mux' not enabled)".into(),
+    ))
+}
+
 /// Create a client-side yamux session from an already-established stream.
 ///
 /// The stream can be a raw TCP connection or a TLS-wrapped connection.
@@ -1047,19 +1172,43 @@ pub async fn client_mux<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let (read, write) = tokio::io::split(stream);
+    client_mux_from_halves(read, write, mux_cfg).await
+}
+
+/// Lock-free split variant of [`client_mux`] for [`crate::transport::IoStream`].
+#[cfg(feature = "tcp-mux")]
+pub async fn client_mux_iostream(
+    stream: crate::transport::IoStream,
+    mux_cfg: &TcpMuxConfig,
+) -> Result<(YamuxStream, YamuxSession), crate::Error> {
+    let (read, write) = stream
+        .into_mux_split()
+        .map_err(|e| crate::Error::Protocol(format!("yamux split: {e}").into()))?;
+    client_mux_from_halves(read, write, mux_cfg).await
+}
+
+#[cfg(feature = "tcp-mux")]
+async fn client_mux_from_halves<R, W>(
+    read: R,
+    write: W,
+    mux_cfg: &TcpMuxConfig,
+) -> Result<(YamuxStream, YamuxSession), crate::Error>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let activity = Arc::new(ActivityState::default());
     let stall = Arc::new(WriteStall::default());
     let yamux_cfg = yamux_config(mux_cfg);
-    // The driver owns the Connection exclusively: it BOTH opens outbound
-    // streams (request-channel from open_stream) and drives connection I/O,
-    // so the opening caller never touches the Connection lock. This keeps the
-    // driver free to keep polling poll_next_inbound (processing ACK frames)
-    // while an open is in flight — a caller holding the lock to poll the
-    // connection would stall those ACK reads and add measurable setup latency.
-    // frp-rs patch: the socket is split into read/write halves for yamux;
-    // see `server_mux`.
-    let io = ActivityIo::new(stream, activity.clone(), stall.clone());
-    let (read, write) = tokio::io::split(io);
+    let read = ActivityRead {
+        inner: read,
+        state: activity.clone(),
+    };
+    let write = ActivityWrite {
+        inner: write,
+        stall: stall.clone(),
+    };
     let mut conn =
         Connection::new_split(read.compat(), VectoredWrite(write), yamux_cfg, Mode::Client);
 
@@ -1332,6 +1481,16 @@ where
     ))
 }
 
+#[cfg(not(feature = "tcp-mux"))]
+pub async fn client_mux_iostream(
+    _stream: crate::transport::IoStream,
+    _mux_cfg: &TcpMuxConfig,
+) -> Result<(YamuxStream, YamuxSession), crate::Error> {
+    Err(crate::Error::Protocol(
+        "tcp_mux is disabled (compile-time feature 'tcp-mux' not enabled)".into(),
+    ))
+}
+
 #[cfg(all(test, feature = "tcp-mux"))]
 mod tests {
     use super::*;
@@ -1428,22 +1587,17 @@ mod tests {
         let _ = yamux_config(&_big);
     }
 
-    /// Perf audit Phase 2-2 / TOP 5 (option b): a fresh yamux stream must not
+    /// Perf audit Phase 2-2 / Batch 5: a fresh yamux stream must not
     /// stay pinned at the 256 KiB initial credit for the connection's first
-    /// round-trip. The frp-rs yamux fork's `Config::default()` carries a
-    /// conservative 100 ms window-growth seed RTT, used to gate the first
-    /// window doubling while the connection has no RTT sample of its own
-    /// (vendor/yamux/README-FRP-RS.md, patch #5); every config this builder
-    /// hands to `Connection::new` must still carry it.
+    /// round-trip. `yamux_config` raises `window_growth_seed_rtt` to 250 ms so
+    /// WAN streams can double during their initial RTT before a ping sample lands.
     #[test]
     fn yamux_config_carries_window_growth_seed_rtt() {
         let cfg = yamux_config(&TcpMuxConfig::default());
         assert_eq!(
             cfg.window_growth_seed_rtt(),
-            Some(Duration::from_millis(100)),
-            "tcp-mux streams must be able to grow their receive window during \
-             the first round-trip (100 ms seed), not only after the first \
-             ping/pong sample lands"
+            Some(Duration::from_millis(250)),
+            "tcp-mux streams must carry the 250 ms WAN window-growth seed RTT"
         );
     }
 

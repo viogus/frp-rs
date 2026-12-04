@@ -63,7 +63,7 @@ pub(crate) async fn wrap_client_mux(
     // gets wrapped (the QUIC connection itself multiplexes streams).
     let transport_name = raw_stream.debug_name();
     if raw_stream.is_yamux_wrappable() {
-        let (control_stream, session) = mux::client_mux(raw_stream.into_boxed(), &mux_cfg).await?;
+        let (control_stream, session) = mux::client_mux_iostream(raw_stream, &mux_cfg).await?;
         info!(transport = %transport_name, "Yamux session established over {}", transport_name);
         Ok((IoStream::Yamux(control_stream), Some(session)))
     } else {

@@ -62,7 +62,7 @@ pub use crate::state::{AppState, ControlTx, InternalMsg, ReloadableState};
 // events carry the same `frp_server::service::listeners` target. This block is
 // un-gated as well: `crate::vhost::run_vhost_https_listener` has a
 // `#[cfg(not(feature = "tls"))]` stub returning an error
-// (`frp-server/src/vhost/https.rs:268`), so no gate is needed and no import changed.
+// (`frp-server/src/vhost/https.rs:273`), so no gate is needed and no import changed.
 // The NAT-hole session cleanup task moved to `service/tasks.rs` the same way;
 // its two `tracing` events carry the same `frp_server::service::tasks` target.
 // Like the TCPMux/vhost seams this block is un-gated (`self.state.xtcp` and
@@ -1255,8 +1255,8 @@ impl Service {
             // the replay table's prune
             // (`frp-server/src/control/login/auth.rs:332-372`), the scoped-message
             // freshness gate (`frp-server/src/handlers/dispatch.rs:68`, `:552`)
-            // and the nathole pre-check (`frp-server/src/control/nathole.rs:380`,
-            // `:575`). Pre-fix the reload never compared them, so a change to
+            // and the nathole pre-check (`frp-server/src/control/nathole.rs:368`,
+            // `:562`). Pre-fix the reload never compared them, so a change to
             // one alone was `no changes detected`, and it moved only by
             // accident — when the token arm happened to replace the whole
             // struct. Refusing them as "restart required" would be false: a

@@ -135,14 +135,20 @@ pub struct Fec {
 static AVX2_SUPPORTED: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| std::arch::is_x86_feature_detected!("avx2"));
 
-/// AVX2: `dst[i] ^= coef * src[i]` for a fixed `coef`, 32 bytes at a time.
+/// AVX2: either `dst[i] = coef * src[i]` (`OVERWRITE = true`) or
+/// `dst[i] ^= coef * src[i]` (`OVERWRITE = false`), 32 bytes at a time.
 ///
 /// # Safety
 /// Caller must have checked AVX2 support (`is_x86_feature_detected!`) and
 /// passed slices that live for the call.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn xor_mul_avx2(dst: &mut [u8], src: &[u8], lo: &[u8; 16], hi: &[u8; 16]) {
+unsafe fn xor_mul_avx2<const OVERWRITE: bool>(
+    dst: &mut [u8],
+    src: &[u8],
+    lo: &[u8; 16],
+    hi: &[u8; 16],
+) {
     use std::arch::x86_64::*;
 
     // SAFETY: AVX2 is enabled for this function by `target_feature`, the caller
@@ -170,29 +176,44 @@ unsafe fn xor_mul_avx2(dst: &mut [u8], src: &[u8], lo: &[u8; 16], hi: &[u8; 16])
                 _mm256_shuffle_epi8(lo_tbl, l),
                 _mm256_shuffle_epi8(hi_tbl, h),
             );
-            let acc = _mm256_loadu_si256(dp.add(i).cast());
-            _mm256_storeu_si256(dp.add(i).cast(), _mm256_xor_si256(acc, prod));
+            if OVERWRITE {
+                _mm256_storeu_si256(dp.add(i).cast(), prod);
+            } else {
+                let acc = _mm256_loadu_si256(dp.add(i).cast());
+                _mm256_storeu_si256(dp.add(i).cast(), _mm256_xor_si256(acc, prod));
+            }
             i += 32;
         }
         // Fewer than 32 bytes left (short shards never enter here, but the
         // tail of a 1376-byte KCP segment does).
         while i < n {
             let b = *sp.add(i);
-            *dp.add(i) ^= lo[(b & 0x0f) as usize] ^ hi[(b >> 4) as usize];
+            let val = lo[(b & 0x0f) as usize] ^ hi[(b >> 4) as usize];
+            if OVERWRITE {
+                *dp.add(i) = val;
+            } else {
+                *dp.add(i) ^= val;
+            }
             i += 1;
         }
     }
 }
 
-/// AArch64 NEON: `dst[i] ^= coef * src[i]` for a fixed `coef`, 16 bytes at a
-/// time using `vqtbl1q_u8` (`tbl.16b`) over the same nibble tables as AVX2.
+/// AArch64 NEON: either `dst[i] = coef * src[i]` (`OVERWRITE = true`) or
+/// `dst[i] ^= coef * src[i]` (`OVERWRITE = false`), 16 bytes at a time using
+/// `vqtbl1q_u8` (`tbl.16b`) over the same nibble tables as AVX2.
 ///
 /// # Safety
 /// Every load/store stays inside `min(src.len(), dst.len())` bytes of live slices.
 /// NEON (`advsimd`) is mandatory on all `aarch64` targets.
 #[cfg(target_arch = "aarch64")]
 #[inline]
-unsafe fn xor_mul_neon(dst: &mut [u8], src: &[u8], lo: &[u8; 16], hi: &[u8; 16]) {
+unsafe fn xor_mul_neon<const OVERWRITE: bool>(
+    dst: &mut [u8],
+    src: &[u8],
+    lo: &[u8; 16],
+    hi: &[u8; 16],
+) {
     use std::arch::aarch64::*;
 
     // SAFETY: `aarch64` unconditionally provides NEON; all pointer arithmetic
@@ -210,21 +231,31 @@ unsafe fn xor_mul_neon(dst: &mut [u8], src: &[u8], lo: &[u8; 16], hi: &[u8; 16])
             let l = vandq_u8(x, mask);
             let h = vshrq_n_u8::<4>(x);
             let prod = veorq_u8(vqtbl1q_u8(lo_tbl, l), vqtbl1q_u8(hi_tbl, h));
-            let acc = vld1q_u8(dp.add(i));
-            vst1q_u8(dp.add(i), veorq_u8(acc, prod));
+            if OVERWRITE {
+                vst1q_u8(dp.add(i), prod);
+            } else {
+                let acc = vld1q_u8(dp.add(i));
+                vst1q_u8(dp.add(i), veorq_u8(acc, prod));
+            }
             i += 16;
         }
         while i < n {
             let b = *sp.add(i);
-            *dp.add(i) ^= lo[(b & 0x0f) as usize] ^ hi[(b >> 4) as usize];
+            let val = lo[(b & 0x0f) as usize] ^ hi[(b >> 4) as usize];
+            if OVERWRITE {
+                *dp.add(i) = val;
+            } else {
+                *dp.add(i) ^= val;
+            }
             i += 1;
         }
     }
 }
 
-/// `dst[i] ^= coef * src[i]`, vectorised when the CPU and length allow it.
+/// `dst[i] = coef * src[i]` (`OVERWRITE = true`) or `dst[i] ^= coef * src[i]`
+/// (`OVERWRITE = false`), vectorised when the CPU and length allow it.
 #[inline]
-fn xor_mul_into(dst: &mut [u8], src: &[u8], table: &[u8], nibbles: &[u8]) {
+fn xor_mul_into<const OVERWRITE: bool>(dst: &mut [u8], src: &[u8], table: &[u8], nibbles: &[u8]) {
     debug_assert_eq!(nibbles.len(), 32, "nibble table is lo[16] ++ hi[16]");
 
     #[cfg(target_arch = "x86_64")]
@@ -236,7 +267,7 @@ fn xor_mul_into(dst: &mut [u8], src: &[u8], table: &[u8], nibbles: &[u8]) {
             // check for the instruction set this function is compiled for, and
             // `xor_mul_avx2` bounds itself with `min(len)`. Both slices are
             // alive for the call and only read/written inside their lengths.
-            unsafe { xor_mul_avx2(dst, src, lo, hi) };
+            unsafe { xor_mul_avx2::<OVERWRITE>(dst, src, lo, hi) };
             return;
         }
     }
@@ -247,7 +278,7 @@ fn xor_mul_into(dst: &mut [u8], src: &[u8], table: &[u8], nibbles: &[u8]) {
         if src.len() >= 16 {
             // SAFETY: NEON is mandatory on aarch64 and `xor_mul_neon` bounds
             // all accesses to `min(dst.len(), src.len())`.
-            unsafe { xor_mul_neon(dst, src, lo, hi) };
+            unsafe { xor_mul_neon::<OVERWRITE>(dst, src, lo, hi) };
             return;
         }
     }
@@ -256,8 +287,14 @@ fn xor_mul_into(dst: &mut [u8], src: &[u8], table: &[u8], nibbles: &[u8]) {
     let _ = nibbles;
 
     let n = dst.len().min(src.len());
-    for (d, &b) in dst.iter_mut().zip(src.iter()).take(n) {
-        *d ^= table[b as usize];
+    if OVERWRITE {
+        for (d, &b) in dst.iter_mut().zip(src.iter()).take(n) {
+            *d = table[b as usize];
+        }
+    } else {
+        for (d, &b) in dst.iter_mut().zip(src.iter()).take(n) {
+            *d ^= table[b as usize];
+        }
     }
 }
 
@@ -381,12 +418,21 @@ impl Fec {
                 // Rows are equal-length by contract; `zip` would treat a short
                 // row as zero-extended, so fail loudly on a caller bug instead.
                 debug_assert_eq!(inp.len(), block_size, "FEC shards must be equal length");
-                xor_mul_into(
-                    &mut parity,
-                    inp,
-                    self.mul_table(i, data_idx),
-                    self.nibble_table(i, data_idx),
-                );
+                if data_idx == 0 {
+                    xor_mul_into::<true>(
+                        &mut parity,
+                        inp,
+                        self.mul_table(i, data_idx),
+                        self.nibble_table(i, data_idx),
+                    );
+                } else {
+                    xor_mul_into::<false>(
+                        &mut parity,
+                        inp,
+                        self.mul_table(i, data_idx),
+                        self.nibble_table(i, data_idx),
+                    );
+                }
             }
             output.push(parity);
         }
@@ -394,8 +440,9 @@ impl Fec {
     }
 
     /// Compute only the parity shards for `input` directly into caller-provided
-    /// `parity_out` slices (each must be zero-initialized and `block_size` bytes
-    /// long). Avoids per-group heap allocations on the KCP send hot path.
+    /// `parity_out` slices (each must be `block_size` bytes long; overwritten on
+    /// the first data shard). Avoids per-group heap allocations on the KCP send
+    /// hot path.
     pub fn encode_parity_into(&self, input: &[&[u8]], parity_out: &mut [&mut [u8]]) {
         assert_eq!(
             input.len(),
@@ -416,12 +463,21 @@ impl Fec {
             );
             for (data_idx, inp) in input.iter().enumerate() {
                 debug_assert_eq!(inp.len(), block_size, "FEC shards must be equal length");
-                xor_mul_into(
-                    parity,
-                    inp,
-                    self.mul_table(i, data_idx),
-                    self.nibble_table(i, data_idx),
-                );
+                if data_idx == 0 {
+                    xor_mul_into::<true>(
+                        parity,
+                        inp,
+                        self.mul_table(i, data_idx),
+                        self.nibble_table(i, data_idx),
+                    );
+                } else {
+                    xor_mul_into::<false>(
+                        parity,
+                        inp,
+                        self.mul_table(i, data_idx),
+                        self.nibble_table(i, data_idx),
+                    );
+                }
             }
         }
     }
@@ -923,9 +979,9 @@ mod tests {
                 let nib = fec.nibble_table(pi, di);
                 let lo: &[u8; 16] = nib[..16].try_into().expect("lo half is 16 bytes");
                 let hi: &[u8; 16] = nib[16..].try_into().expect("hi half is 16 bytes");
-                let mut got = vec![0u8; len];
+                let mut got = vec![0x55u8; len];
                 // SAFETY: AVX2 verified immediately above; lengths equal.
-                unsafe { xor_mul_avx2(&mut got, &src, lo, hi) };
+                unsafe { xor_mul_avx2::<true>(&mut got, &src, lo, hi) };
                 let mut want = vec![0u8; len];
                 for (w, &b) in want.iter_mut().zip(src.iter()) {
                     *w = table[b as usize];
@@ -937,7 +993,7 @@ mod tests {
                 let mut long = vec![0u8; len];
                 long.extend_from_slice(&[0xAAu8; 5]);
                 // SAFETY: as above; `xor_mul_avx2` bounds itself with min().
-                unsafe { xor_mul_avx2(&mut long, &src, lo, hi) };
+                unsafe { xor_mul_avx2::<false>(&mut long, &src, lo, hi) };
                 assert_eq!(&long[..len], &want[..], "prefix len {len}");
                 assert!(
                     long[len..].iter().all(|&b| b == 0xAA),
@@ -1034,6 +1090,26 @@ mod tests {
             assert!(fec.decode(&mut shards), "block={block} decode failed");
             assert_eq!(shards[1].as_ref(), Some(&data[1]), "block={block} shard 1");
             assert_eq!(shards[3].as_ref(), Some(&data[3]), "block={block} shard 3");
+        }
+    }
+
+    #[test]
+    fn encode_parity_into_overwrites_dirty_output_buffers() {
+        for (data, parity) in [(1, 1), (4, 2), (10, 3)] {
+            let fec = Fec::new(data, parity);
+            for len in [1usize, 7, 15, 16, 31, 32, 33, 63, 64, 1400, 1405] {
+                let shards: Vec<Vec<u8>> = (0..data)
+                    .map(|i| (0..len).map(|b| (b * 17 + i * 23 + 3) as u8).collect())
+                    .collect();
+                let refs: Vec<&[u8]> = shards.iter().map(Vec::as_slice).collect();
+                let expected = fec.encode_parity(&refs);
+
+                let mut out: Vec<Vec<u8>> = (0..parity).map(|_| vec![0xAAu8; len]).collect();
+                let mut out_refs: Vec<&mut [u8]> = out.iter_mut().map(Vec::as_mut_slice).collect();
+                fec.encode_parity_into(&refs, &mut out_refs);
+
+                assert_eq!(out, expected, "data={data} parity={parity} len={len}");
+            }
         }
     }
 }
