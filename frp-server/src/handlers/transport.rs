@@ -17,7 +17,7 @@ use frp_core::transport::IoStream;
 use frp_core::transport::PreReadStream;
 // Round 6 (feature-matrix cleanup): split cfg — `accept_websocket` is used
 // only from `handle_websocket_connection` (cfg websocket), while
-// `accept_websocket_from_peeked` (TLS+WS upgrade, frp-server/src/handlers/transport.rs:229) and
+// `accept_websocket_from_peeked` (TLS+WS upgrade, frp-server/src/handlers/transport.rs:243) and
 // `RwLockExt` (read_ok in `handle_tls_connection`, cfg tls) live inside the
 // TLS handler. The old `any(tls, websocket)` gates warned unused on a
 // websocket-only build (no tls → whole TLS handler configured out); the
@@ -38,6 +38,20 @@ use crate::state::AppState;
 // dispatch so each transport path gets its own state machine
 // instead of one ~100 KiB combined closure in Service::run)
 // ---------------------------------------------------------------
+
+/// Build the server-side [`mux::TcpMuxConfig`] with the pre-login stream
+/// count/timeout gate enabled (`#5653`).
+pub(crate) fn server_mux_config(state: &AppState) -> mux::TcpMuxConfig {
+    mux::TcpMuxConfig {
+        keepalive_interval: std::time::Duration::from_secs(state.tcp_mux_keepalive.max(1) as u64),
+        idle_dead_timeout: state.tcp_mux_keepalive_timeout,
+        pre_login_gate: Some((
+            mux::DEFAULT_PRE_LOGIN_MAX_STREAMS,
+            mux::DEFAULT_PRE_LOGIN_TIMEOUT,
+        )),
+        ..Default::default()
+    }
+}
 
 #[cfg(feature = "tls")]
 #[inline(never)]
@@ -310,14 +324,7 @@ pub(crate) async fn handle_tls_connection(
                     // First byte 0x00 = yamux version; the 7-byte peek
                     // contains the start of a yamux WindowUpdate+SYN frame.
                     let ws = IoStream::BufferedRead(magic.to_vec(), 0, Box::new(ws));
-                    let mux_cfg = mux::TcpMuxConfig {
-                        keepalive_interval: std::time::Duration::from_secs(
-                            state.tcp_mux_keepalive.max(1) as u64,
-                        ),
-                        idle_dead_timeout: state.tcp_mux_keepalive_timeout,
-
-                        ..Default::default()
-                    };
+                    let mux_cfg = server_mux_config(&state);
                     match mux::server_mux_iostream(ws, &mux_cfg, accept_deadline).await {
                         Ok((control_stream, incoming)) => {
                             let mut io = IoStream::Yamux(control_stream);
@@ -428,14 +435,7 @@ pub(crate) async fn handle_tls_connection(
     // When tcp_mux is enabled, wrap TLS stream in yamux
     // before reading the first message (matches Go frp).
     if state.tcp_mux {
-        let mux_cfg = mux::TcpMuxConfig {
-            keepalive_interval: std::time::Duration::from_secs(
-                state.tcp_mux_keepalive.max(1) as u64
-            ),
-            idle_dead_timeout: state.tcp_mux_keepalive_timeout,
-
-            ..Default::default()
-        };
+        let mux_cfg = server_mux_config(&state);
         match mux::server_mux_iostream(io, &mux_cfg, accept_deadline).await {
             Ok((control_stream, incoming)) => {
                 let mut io = IoStream::Yamux(control_stream);
@@ -771,14 +771,7 @@ pub(crate) async fn handle_websocket_connection(
                     // tcp_mux by default over all transports, including
                     // WebSocket-tunneled TLS).
                     if state.tcp_mux {
-                        let mux_cfg = mux::TcpMuxConfig {
-                            keepalive_interval: std::time::Duration::from_secs(
-                                state.tcp_mux_keepalive.max(1) as u64,
-                            ),
-                            idle_dead_timeout: state.tcp_mux_keepalive_timeout,
-
-                            ..Default::default()
-                        };
+                        let mux_cfg = server_mux_config(&state);
                         match mux::server_mux_iostream(
                             IoStream::Tls(Box::new(tls_stream), addr),
                             &mux_cfg,
@@ -971,14 +964,7 @@ pub(crate) async fn handle_websocket_connection(
                 // upgraded stream in yamux before any FRP bytes, so
                 // wrap here and run V2/V1 detection on the yamux stream.
                 let stream = IoStream::BufferedRead(magic.to_vec(), 0, Box::new(ws));
-                let mux_cfg = mux::TcpMuxConfig {
-                    keepalive_interval: std::time::Duration::from_secs(
-                        state.tcp_mux_keepalive.max(1) as u64,
-                    ),
-                    idle_dead_timeout: state.tcp_mux_keepalive_timeout,
-
-                    ..Default::default()
-                };
+                let mux_cfg = server_mux_config(&state);
                 match mux::server_mux_iostream(stream, &mux_cfg, accept_deadline).await {
                     Ok((control_stream, incoming)) => {
                         let mut io = IoStream::Yamux(control_stream);
@@ -1176,14 +1162,7 @@ pub(crate) async fn handle_v2_connection(
 
     if state.tcp_mux {
         // Wrap in yamux BEFORE handshake (matches Go frp flow).
-        let mux_cfg = mux::TcpMuxConfig {
-            keepalive_interval: std::time::Duration::from_secs(
-                state.tcp_mux_keepalive.max(1) as u64
-            ),
-            idle_dead_timeout: state.tcp_mux_keepalive_timeout,
-
-            ..Default::default()
-        };
+        let mux_cfg = server_mux_config(&state);
         match mux::server_mux_iostream(IoStream::Tcp(inner_stream), &mux_cfg, accept_deadline).await
         {
             Ok((control_stream, incoming)) => {
@@ -1368,14 +1347,7 @@ pub(crate) async fn handle_v1_connection(
             return;
         }
 
-        let mux_cfg = mux::TcpMuxConfig {
-            keepalive_interval: std::time::Duration::from_secs(
-                state.tcp_mux_keepalive.max(1) as u64
-            ),
-            idle_dead_timeout: state.tcp_mux_keepalive_timeout,
-
-            ..Default::default()
-        };
+        let mux_cfg = server_mux_config(&state);
         match mux::server_mux_iostream(stream_io, &mux_cfg, accept_deadline).await {
             Ok((control_stream, incoming)) => {
                 let mut io = IoStream::Yamux(control_stream);
@@ -1570,7 +1542,7 @@ where
 /// (already logged). `addr` is `None` for listeners that don't capture peer addr.
 ///
 /// Round 6 (LOW B4): the gate was websocket-only, but the QUIC accept path
-/// (frp-server/src/handlers/transport.rs:1672) and all 8 KCP accept paths (service.rs) call this —
+/// (frp-server/src/handlers/transport.rs:1644) and all 8 KCP accept paths (service.rs) call this —
 /// `cargo check -p frp-server --no-default-features --features quic` failed
 /// to compile (E0425). Gate covers every calling transport.
 #[cfg(any(feature = "websocket", feature = "kcp", feature = "quic"))]
@@ -1696,6 +1668,8 @@ pub(crate) async fn handle_quic_stream(
             _ = &mut control => {}
             auth = auth_rx => {
                 if auth.is_err() {
+                    control.await;
+                    conn.close(b"login failed");
                     return;
                 }
                 conn.set_max_concurrent_bi_streams(
@@ -1747,6 +1721,8 @@ pub(crate) async fn handle_quic_stream(
                         _ = &mut control => {}
                         auth = auth_rx => {
                             if auth.is_err() {
+                                control.await;
+                                conn.close(b"login failed");
                                 return;
                             }
                             conn.set_max_concurrent_bi_streams(
@@ -1766,7 +1742,7 @@ pub(crate) async fn handle_quic_stream(
                     }
                 }
                 Ok(frp_core::msg::FrpMessage::NewWorkConn(nwc)) => {
-                    crate::handlers::handle_work_conn_inner(ctl, nwc, state, false).await;
+                    crate::handlers::handle_work_conn_inner(ctl, nwc, state, false, None).await;
                 }
                 Ok(other) => {
                     tracing::warn!(other = ?other.v1_type_byte(), "Unexpected QUIC message: {:?}", other.v1_type_byte());
@@ -1862,7 +1838,7 @@ fn spawn_quic_drain(
                                         else {
                                             return;
                                         };
-                                        crate::handlers::handle_work_conn_inner(wc, nwc, s, wv2).await
+                                        crate::handlers::handle_work_conn_inner(wc, nwc, s, wv2, None).await
                                     },
                                     Ok(Err(e)) => tracing::warn!(error = %e, "QUIC drain: invalid first frame"),
                                     Err(_) => tracing::warn!(timeout_secs = QUIC_FIRST_FRAME_TIMEOUT.as_secs(), "QUIC work stream first-frame timeout"),

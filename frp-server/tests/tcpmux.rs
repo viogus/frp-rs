@@ -888,3 +888,223 @@ async fn test_tcpmux_passthrough() {
     drop(client);
     drop(provider);
 }
+
+/// Regression for Go frp v0.72.1 #5654: a tcpmux httpconnect proxy with ONLY
+/// `http_pwd` (and empty `http_user`) or ONLY `http_user` (and empty `http_pwd`)
+/// must enforce Proxy-Authorization rather than allowing unauthenticated access.
+#[tokio::test]
+async fn test_tcpmux_password_only_and_user_only_auth() {
+    let bind_port = allocate_port();
+    let tcpmux_port = allocate_port();
+
+    let cfg = ServerConfig {
+        bind_addr: "127.0.0.1".into(),
+        bind_port,
+        tcpmux_httpconnect_port: tcpmux_port,
+        auth: test_auth_cfg(),
+        ..Default::default()
+    };
+    let (_handle, _) = start_test_server(cfg).await;
+    let addr: SocketAddr = format!("127.0.0.1:{bind_port}").parse().unwrap();
+    let tcpmux_addr: SocketAddr = format!("127.0.0.1:{tcpmux_port}").parse().unwrap();
+
+    let (mut provider, resp) = login_with_test_token(addr).await.expect("provider login");
+    let run_id = resp.run_id.expect("provider should get run_id");
+
+    // 1) Password-only proxy (http_user unset, http_pwd = "secret").
+    let mut pwd_only = tcpmux_proxy(
+        "pwd-only",
+        vec!["pwdonly.example.com".into()],
+        "127.0.0.1:8080",
+    );
+    pwd_only.http_pwd = Some("secret".into());
+    write_msg_v1(&mut provider, &FrpMessage::NewProxy(Box::new(pwd_only)))
+        .await
+        .expect("send pwd-only NewProxy");
+    match read_msg_v1(&mut provider).await.expect("read NewProxyResp") {
+        FrpMessage::NewProxyResp(r) => assert!(r.error.is_none(), "{:?}", r.error),
+        other => panic!("expected NewProxyResp, got {:?}", other.v1_type_byte()),
+    }
+
+    // 2) Username-only proxy (http_user = "alice", http_pwd unset).
+    let mut user_only = tcpmux_proxy(
+        "user-only",
+        vec!["useronly.example.com".into()],
+        "127.0.0.1:8081",
+    );
+    user_only.http_user = Some("alice".into());
+    write_msg_v1(&mut provider, &FrpMessage::NewProxy(Box::new(user_only)))
+        .await
+        .expect("send user-only NewProxy");
+    match read_msg_v1(&mut provider).await.expect("read NewProxyResp") {
+        FrpMessage::NewProxyResp(r) => assert!(r.error.is_none(), "{:?}", r.error),
+        other => panic!("expected NewProxyResp, got {:?}", other.v1_type_byte()),
+    }
+
+    async fn send_connect_and_read(
+        tcpmux_addr: SocketAddr,
+        host: &str,
+        creds: Option<(&str, &str)>,
+    ) -> String {
+        let mut client = tokio::net::TcpStream::connect(tcpmux_addr)
+            .await
+            .expect("connect tcpmux");
+        let auth_hdr = match creds {
+            Some((u, p)) => {
+                let encoded = frp_core::base64::encode(format!("{u}:{p}").as_bytes());
+                format!("Proxy-Authorization: Basic {encoded}\r\n")
+            }
+            None => String::new(),
+        };
+        let req = format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n{auth_hdr}\r\n");
+        client.write_all(req.as_bytes()).await.expect("write");
+        let bytes = read_until_eof(&mut client).await;
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    // Password-only rejects missing and wrong credentials with 407.
+    let no_auth = send_connect_and_read(tcpmux_addr, "pwdonly.example.com", None).await;
+    assert!(
+        no_auth.contains("407 Proxy Authentication Required"),
+        "password-only must reject missing auth, got: {no_auth:?}"
+    );
+    let wrong_pwd =
+        send_connect_and_read(tcpmux_addr, "pwdonly.example.com", Some(("", "wrong"))).await;
+    assert!(
+        wrong_pwd.contains("407 Proxy Authentication Required"),
+        "password-only must reject wrong password, got: {wrong_pwd:?}"
+    );
+    let wrong_user =
+        send_connect_and_read(tcpmux_addr, "pwdonly.example.com", Some(("bob", "secret"))).await;
+    assert!(
+        wrong_user.contains("407 Proxy Authentication Required"),
+        "password-only must reject non-empty username, got: {wrong_user:?}"
+    );
+
+    // User-only rejects missing and non-empty-password credentials with 407.
+    let no_auth_u = send_connect_and_read(tcpmux_addr, "useronly.example.com", None).await;
+    assert!(
+        no_auth_u.contains("407 Proxy Authentication Required"),
+        "user-only must reject missing auth, got: {no_auth_u:?}"
+    );
+    let non_empty_pwd =
+        send_connect_and_read(tcpmux_addr, "useronly.example.com", Some(("alice", "nope"))).await;
+    assert!(
+        non_empty_pwd.contains("407 Proxy Authentication Required"),
+        "user-only must reject non-empty password, got: {non_empty_pwd:?}"
+    );
+
+    // Valid empty-username / configured-password ("": "secret") forwards data cleanly.
+    let mut work_conn = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("work conn");
+    write_msg_v1(
+        &mut work_conn,
+        &FrpMessage::NewWorkConn(frp_core::msg::NewWorkConn {
+            run_id: Some(run_id.clone()),
+            timestamp: None,
+            privilege_key: None,
+        }),
+    )
+    .await
+    .expect("send NewWorkConn");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let mut client = tokio::net::TcpStream::connect(tcpmux_addr)
+        .await
+        .expect("connect tcpmux valid pwd-only");
+    let encoded = frp_core::base64::encode(b":secret");
+    let req = format!(
+        "CONNECT pwdonly.example.com:443 HTTP/1.1\r\n\
+         Host: pwdonly.example.com:443\r\n\
+         Proxy-Authorization: Basic {encoded}\r\n\
+         \r\n\
+         PAYLOAD"
+    );
+    client.write_all(req.as_bytes()).await.expect("write");
+
+    let mut head = [0u8; 256];
+    let n = tokio::time::timeout(std::time::Duration::from_secs(2), client.read(&mut head))
+        .await
+        .expect("read 200 timeout")
+        .expect("read 200");
+    let head_str = String::from_utf8_lossy(&head[..n]);
+    assert!(head_str.starts_with("HTTP/1.1 200 OK\r\n"), "{head_str:?}");
+    assert!(
+        !head_str.contains("407"),
+        "valid password-only creds must not trigger 407: {head_str:?}"
+    );
+
+    match read_msg_v1(&mut work_conn).await.expect("StartWorkConn") {
+        FrpMessage::StartWorkConn(swc) => {
+            assert_eq!(swc.proxy_name, "pwd-only");
+            assert!(swc.error.is_none(), "{:?}", swc.error);
+        }
+        other => panic!("expected StartWorkConn, got {:?}", other.v1_type_byte()),
+    }
+    let mut forwarded = [0u8; 32];
+    let fn_len = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        work_conn.read(&mut forwarded),
+    )
+    .await
+    .expect("forwarded timeout")
+    .expect("read forwarded");
+    assert_eq!(&forwarded[..fn_len], b"PAYLOAD");
+
+    // Valid user-only ("alice": "") also succeeds.
+    let mut work_conn2 = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("work conn 2");
+    write_msg_v1(
+        &mut work_conn2,
+        &FrpMessage::NewWorkConn(frp_core::msg::NewWorkConn {
+            run_id: Some(run_id),
+            timestamp: None,
+            privilege_key: None,
+        }),
+    )
+    .await
+    .expect("send NewWorkConn 2");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let mut client2 = tokio::net::TcpStream::connect(tcpmux_addr)
+        .await
+        .expect("connect tcpmux valid user-only");
+    let encoded_u = frp_core::base64::encode(b"alice:");
+    let req2 = format!(
+        "CONNECT useronly.example.com:443 HTTP/1.1\r\n\
+         Host: useronly.example.com:443\r\n\
+         Proxy-Authorization: Basic {encoded_u}\r\n\
+         \r\n\
+         USERONLY"
+    );
+    client2.write_all(req2.as_bytes()).await.expect("write 2");
+    let n2 = tokio::time::timeout(std::time::Duration::from_secs(2), client2.read(&mut head))
+        .await
+        .expect("read 200 timeout 2")
+        .expect("read 200 2");
+    let head_str2 = String::from_utf8_lossy(&head[..n2]);
+    assert!(
+        head_str2.starts_with("HTTP/1.1 200 OK\r\n"),
+        "{head_str2:?}"
+    );
+    assert!(!head_str2.contains("407"), "{head_str2:?}");
+
+    match read_msg_v1(&mut work_conn2).await.expect("StartWorkConn 2") {
+        FrpMessage::StartWorkConn(swc) => assert_eq!(swc.proxy_name, "user-only"),
+        other => panic!("expected StartWorkConn, got {:?}", other.v1_type_byte()),
+    }
+    let fn_len2 = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        work_conn2.read(&mut forwarded),
+    )
+    .await
+    .expect("forwarded timeout 2")
+    .expect("read forwarded 2");
+    assert_eq!(&forwarded[..fn_len2], b"USERONLY");
+
+    drop(client);
+    drop(client2);
+    drop(provider);
+}

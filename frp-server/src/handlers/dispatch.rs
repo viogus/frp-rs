@@ -14,6 +14,21 @@ use crate::nathole::controller as nathole_ctrl;
 use crate::nathole::{classify, NAT_HOLE_TIMEOUT};
 use crate::state::{AppState, InternalMsg};
 
+const PRE_LOGIN_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn write_msg_bounded<W: tokio::io::AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    msg: &FrpMessage,
+    v2: bool,
+) -> Result<(), frp_core::Error> {
+    match tokio::time::timeout(PRE_LOGIN_WRITE_TIMEOUT, write_msg(writer, msg, v2)).await {
+        Ok(res) => res,
+        Err(_) => Err(frp_core::Error::Protocol(
+            "pre-login response write timed out".into(),
+        )),
+    }
+}
+
 /// Go frp visitor authorization: empty `allow_users` is owner-only, `*` is a
 /// wildcard, otherwise the list is a specific allow-list.
 pub(crate) fn visitor_user_allowed(
@@ -46,6 +61,7 @@ pub(crate) async fn handle_visitor_conn_inner(
     state: Arc<AppState>,
     v2: bool,
     visitor_peer: Option<std::net::SocketAddr>,
+    incoming: Option<&frp_core::mux::IncomingStreams>,
 ) {
     let sign_key = msg.sign_key.unwrap_or_default();
     let timestamp = msg.timestamp.unwrap_or(0);
@@ -72,9 +88,16 @@ pub(crate) async fn handle_visitor_conn_inner(
         frp_core::auth::validate_timestamp_freshness(timestamp, auth_timeout)
     };
 
-    // --- Mode 1: Go-compatible — lookup by proxy_name, validate MD5(sk + timestamp) ---
-    let proxy_name = if let Some(proxy_info) = state.proxy_manager.get(&msg.proxy_name).await {
-        match proxy_info.sk.as_deref().filter(|s| !s.is_empty()) {
+    // --- Mode 1: Go-compatible — lookup by proxy_name (visitor types only),
+    // validate MD5(sk + timestamp) ---
+    let proxy_info = state
+        .proxy_manager
+        .get(&msg.proxy_name)
+        .await
+        .filter(|p| matches!(p.proxy_type.as_str(), "stcp" | "xtcp" | "sudp"));
+
+    let authed_proxy = if let Some(proxy_info) = proxy_info {
+        let mode1_ok = match proxy_info.sk.as_deref().filter(|s| !s.is_empty()) {
             Some(sk) => {
                 // Verify the token first, freshness second: an unauthenticated
                 // caller must not learn whether the timestamp window was
@@ -82,22 +105,22 @@ pub(crate) async fn handle_visitor_conn_inner(
                 // input.
                 if sign_key.is_empty() {
                     warn!(proxy_name = %msg.proxy_name, "STCP visitor: missing sign_key for protected proxy '{}'", msg.proxy_name);
-                    None
+                    false
                 } else if !frp_core::auth::verify_token(sk, timestamp, &sign_key) {
                     warn!(proxy_name = %msg.proxy_name, "STCP visitor MD5 auth mismatch for proxy '{}'", msg.proxy_name);
-                    None
+                    false
                 } else if let Err(e) = &ts_valid {
                     warn!(proxy_name = %msg.proxy_name, error = %e, "STCP visitor: timestamp rejected for proxy '{}'", msg.proxy_name);
-                    None
+                    false
                 } else {
                     debug!(proxy_name = %msg.proxy_name, "STCP visitor auth OK (Go-compat MD5, constant-time) for proxy '{}'", msg.proxy_name);
-                    Some(msg.proxy_name.clone())
+                    true
                 }
             }
             None => {
                 // No sk configured — no cryptographic proof of access.
                 // Go frp parity: admit the visitor (the owner/allow_users
-                // check above still applies; empty allow_users is owner-only).
+                // check below still applies; empty allow_users is owner-only).
                 // A no-sk proxy with no allow_users and an empty owner user
                 // is open to any anonymous frps client — surface that loudly
                 // per connection so operators configure an sk or allow_users.
@@ -106,64 +129,54 @@ pub(crate) async fn handle_visitor_conn_inner(
                 } else {
                     debug!(proxy_name = %msg.proxy_name, "STCP visitor: proxy '{}' has no sk, relying on visitor authorization", msg.proxy_name);
                 }
-                Some(msg.proxy_name.clone())
+                true
+            }
+        };
+        if mode1_ok {
+            Some(proxy_info)
+        } else {
+            // --- Mode 2: Legacy Rust — raw sk_index lookup (backward compat, constant-time) ---
+            match state.xtcp.sk_index.get(&msg.proxy_name) {
+                Some(stored_sk)
+                    if !stored_sk.is_empty()
+                        && frp_core::auth::constant_time_eq_str(stored_sk.value(), &sign_key) =>
+                {
+                    debug!(proxy_name = %msg.proxy_name, "STCP visitor auth OK (raw sk_index lookup) for proxy '{}'", msg.proxy_name);
+                    Some(proxy_info)
+                }
+                _ => None,
             }
         }
     } else {
         None
     };
 
-    // --- Mode 2: Legacy Rust — raw sk_index lookup (backward compat) ---
-    let proxy_name = match proxy_name {
-        Some(pn) => pn,
-        None => {
-            // Fall back to raw sk lookup for old Rust clients that send raw sk as sign_key.
-            // Look up by msg.proxy_name directly — do NOT iterate the whole map:
-            // multiple proxies sharing the same sk would route to the wrong one.
-            // DashMap: lock-free per-key lookup — a visitor read never queues
-            // behind an STCP registration/unregister write (the old
-            // tokio RwLock was writer-fair, so NewVisitorConn readers could
-            // serialize behind registration writes).
-            let pn = match state.xtcp.sk_index.get(&msg.proxy_name) {
-                Some(stored_sk) if *stored_sk == sign_key => {
-                    debug!(proxy_name = %msg.proxy_name, "STCP visitor auth OK (raw sk_index lookup) for proxy '{}'", msg.proxy_name);
-                    Some(msg.proxy_name.clone())
-                }
-                _ => None,
-            };
-            match pn {
-                Some(pn) => pn,
-                None => {
-                    // The sign_key is attacker-supplied (and may itself be a
-                    // secret-guessing probe) — never log any part of it.
-                    // proxy_name is already in the message and stays logged.
-                    warn!(proxy_name = %msg.proxy_name, "NewVisitorConn: no STCP proxy found for proxy_name='{}'", msg.proxy_name);
-                    // Send error response to visitor (Go frp expects NewVisitorConnResp)
-                    let resp = FrpMessage::NewVisitorConnResp(msg::NewVisitorConnResp {
-                        proxy_name: msg.proxy_name.clone(),
-                        error: Some("proxy not found".into()),
-                    });
-                    let _ = write_msg(&mut stream, &resp, v2).await;
-                    return;
-                }
-            }
-        }
+    let Some(proxy_info) = authed_proxy else {
+        // The sign_key is attacker-supplied (and may itself be a
+        // secret-guessing probe) — never log any part of it.
+        // proxy_name is already in the message and stays logged.
+        warn!(proxy_name = %msg.proxy_name, "NewVisitorConn: no visitor proxy found or auth failed for proxy_name='{}'", msg.proxy_name);
+        // Send error response to visitor (Go frp expects NewVisitorConnResp)
+        let resp = FrpMessage::NewVisitorConnResp(msg::NewVisitorConnResp {
+            proxy_name: msg.proxy_name.clone(),
+            error: Some("proxy not found".into()),
+        });
+        let _ = write_msg_bounded(&mut stream, &resp, v2).await;
+        return;
     };
 
-    // Look up the provider's run_id from proxy_manager
-    let run_id = state.proxy_manager.get_run_id(&proxy_name).await;
-    let run_id = match run_id {
-        Some(id) => id,
-        None => {
-            warn!(proxy_name = %proxy_name, "NewVisitorConn: no run_id found for proxy '{}'", proxy_name);
-            // Send error response to visitor
-            let resp = FrpMessage::NewVisitorConnResp(msg::NewVisitorConnResp {
-                proxy_name: proxy_name.clone(),
-                error: Some("provider not found".into()),
-            });
-            let _ = write_msg(&mut stream, &resp, v2).await;
-            return;
-        }
+    let proxy_name = msg.proxy_name.clone();
+    let run_id = if proxy_info.run_id.is_empty() {
+        warn!(proxy_name = %proxy_name, "NewVisitorConn: no run_id found for proxy '{}'", proxy_name);
+        // Send error response to visitor
+        let resp = FrpMessage::NewVisitorConnResp(msg::NewVisitorConnResp {
+            proxy_name: proxy_name.clone(),
+            error: Some("provider not found".into()),
+        });
+        let _ = write_msg_bounded(&mut stream, &resp, v2).await;
+        return;
+    } else {
+        proxy_info.run_id.clone()
     };
 
     // Bind fresh visitor authorization to an existing authenticated control.
@@ -184,7 +197,7 @@ pub(crate) async fn handle_visitor_conn_inner(
     // authentication the wire protocol does not provide. Unverifiable
     // claims fall back to identity "" (Go parity → owner-only/allow-list
     // check against "").
-    if let Some(proxy_info) = state.proxy_manager.get(&proxy_name).await {
+    {
         let visitor_identity = match msg.run_id.as_deref() {
             Some(visitor_run_id) if !visitor_run_id.is_empty() => state
                 .run_id_to_ctl_tx
@@ -211,7 +224,7 @@ pub(crate) async fn handle_visitor_conn_inner(
                 proxy_name: proxy_name.clone(),
                 error: Some("visitor not allowed".into()),
             });
-            let _ = write_msg(&mut stream, &resp, v2).await;
+            let _ = write_msg_bounded(&mut stream, &resp, v2).await;
             return;
         }
     }
@@ -240,7 +253,7 @@ pub(crate) async fn handle_visitor_conn_inner(
                         proxy_name: proxy_name.clone(),
                         error: Some("visitor connection wire protocol mismatch".into()),
                     });
-                    let _ = write_msg(&mut stream, &resp, v2).await;
+                    let _ = write_msg_bounded(&mut stream, &resp, v2).await;
                     return;
                 }
             }
@@ -285,7 +298,7 @@ pub(crate) async fn handle_visitor_conn_inner(
             proxy_name: proxy_name.clone(),
             error: Some("server shutting down".into()),
         });
-        let _ = write_msg(&mut stream, &resp, v2).await;
+        let _ = write_msg_bounded(&mut stream, &resp, v2).await;
         return;
     }
 
@@ -296,6 +309,9 @@ pub(crate) async fn handle_visitor_conn_inner(
 
     match ctl_tx {
         Some(ctl) => {
+            if let Some(inc) = incoming {
+                inc.disarm_pre_login_timeout();
+            }
             info!(proxy_name = %proxy_name, run_id = %run_id, "STCP visitor for proxy '{}' routed to provider {}", proxy_name, run_id);
             // Send success response to visitor BEFORE forwarding the stream
             // (Go frp visitor expects NewVisitorConnResp on the same connection)
@@ -303,7 +319,7 @@ pub(crate) async fn handle_visitor_conn_inner(
                 proxy_name: proxy_name.clone(),
                 error: None,
             });
-            if let Err(e) = write_msg(&mut stream, &resp, v2).await {
+            if let Err(e) = write_msg_bounded(&mut stream, &resp, v2).await {
                 warn!(proxy_name = %proxy_name, error = %e, "Failed to send NewVisitorConnResp for proxy '{}': {}", proxy_name, e);
                 return;
             }
@@ -348,7 +364,7 @@ pub(crate) async fn handle_visitor_conn_inner(
                 proxy_name: proxy_name.clone(),
                 error: Some("provider disconnected".into()),
             });
-            let _ = write_msg(&mut stream, &resp, v2).await;
+            let _ = write_msg_bounded(&mut stream, &resp, v2).await;
         }
     }
 }
@@ -364,13 +380,14 @@ pub(crate) async fn handle_visitor_conn_inner(
 /// forwards NatHoleClient to the provider via InternalMsg,
 /// writes NatHoleResp (OK or error) to the visitor via the accept-loop writer,
 /// and waits for the provider's report signal.
-#[instrument(skip(stream, state), fields(proxy_name = %msg.proxy_name, transaction_id = %msg.transaction_id))]
+#[instrument(skip(stream, state, incoming), fields(proxy_name = %msg.proxy_name, transaction_id = %msg.transaction_id))]
 pub(crate) async fn handle_nat_hole_visitor(
     stream: IoStream,
     msg: msg::NatHoleVisitor,
     state: Arc<AppState>,
     _visitor_addr: Option<String>, // not used in Go compat path; kept for callers
     v2: bool,
+    incoming: Option<&frp_core::mux::IncomingStreams>,
 ) {
     let transaction_id = msg.transaction_id.clone();
     let proxy_name = msg.proxy_name.clone();
@@ -380,8 +397,13 @@ pub(crate) async fn handle_nat_hole_visitor(
         return;
     }
 
-    // Validate proxy exists and capture its info for auth.
-    let proxy_info = match state.proxy_manager.get(&proxy_name).await {
+    // Validate XTCP proxy exists and capture its snapshot for auth.
+    let proxy_info = match state
+        .proxy_manager
+        .get(&proxy_name)
+        .await
+        .filter(|p| p.proxy_type == "xtcp")
+    {
         Some(info) => info,
         None => {
             warn!(proxy_name = %proxy_name, "NatHoleVisitor: proxy '{}' not found", proxy_name);
@@ -396,31 +418,29 @@ pub(crate) async fn handle_nat_hole_visitor(
                 error: Some(format!("xtcp server for [{proxy_name}] doesn't exist")),
                 ..Default::default()
             }));
-            let _ = write_msg(&mut writer, &resp, v2).await;
+            let _ = write_msg_bounded(&mut writer, &resp, v2).await;
             return;
         }
     };
 
-    // Look up the provider's run_id from proxy_manager
-    let run_id = state.proxy_manager.get_run_id(&proxy_name).await;
-    let run_id = match run_id {
-        Some(id) => id,
-        None => {
-            warn!(proxy_name = %proxy_name, "NatHoleVisitor: no run_id found for proxy '{}'", proxy_name);
-            let Ok((_, mut writer)) = split_work_conn_halves(stream) else {
-                warn!(proxy_name = %proxy_name, "NatHoleVisitor: cannot split visitor stream, dropping");
-                return;
-            };
-            // Rust-only arm — Go sends no response here (session timeout at
-            // controller.go:215-220).
-            let resp = FrpMessage::NatHoleResp(Box::new(msg::NatHoleResp {
-                transaction_id: transaction_id.clone(),
-                error: Some("provider offline".into()),
-                ..Default::default()
-            }));
-            let _ = write_msg(&mut writer, &resp, v2).await;
+    // Reuse the provider's run_id from the single ProxyInfo snapshot.
+    let run_id = if proxy_info.run_id.is_empty() {
+        warn!(proxy_name = %proxy_name, "NatHoleVisitor: no run_id found for proxy '{}'", proxy_name);
+        let Ok((_, mut writer)) = split_work_conn_halves(stream) else {
+            warn!(proxy_name = %proxy_name, "NatHoleVisitor: cannot split visitor stream, dropping");
             return;
-        }
+        };
+        // Rust-only arm — Go sends no response here (session timeout at
+        // controller.go:215-220).
+        let resp = FrpMessage::NatHoleResp(Box::new(msg::NatHoleResp {
+            transaction_id: transaction_id.clone(),
+            error: Some("provider offline".into()),
+            ..Default::default()
+        }));
+        let _ = write_msg_bounded(&mut writer, &resp, v2).await;
+        return;
+    } else {
+        proxy_info.run_id.clone()
     };
 
     // Only the mpsc::Sender is consumed here — the full-ControlTx clone per
@@ -443,7 +463,7 @@ pub(crate) async fn handle_nat_hole_visitor(
                 error: Some("provider disconnected".into()),
                 ..Default::default()
             }));
-            let _ = write_msg(&mut writer, &resp, v2).await;
+            let _ = write_msg_bounded(&mut writer, &resp, v2).await;
             return;
         }
     };
@@ -473,7 +493,7 @@ pub(crate) async fn handle_nat_hole_visitor(
                 error: Some("access denied: restricted to authenticated users".into()),
                 ..Default::default()
             }));
-            let _ = write_msg(&mut writer, &resp, v2).await;
+            let _ = write_msg_bounded(&mut writer, &resp, v2).await;
             return;
         }
         debug!(
@@ -490,7 +510,7 @@ pub(crate) async fn handle_nat_hole_visitor(
             error: None,
             ..Default::default()
         }));
-        let _ = write_msg(&mut writer, &resp, v2).await;
+        let _ = write_msg_bounded(&mut writer, &resp, v2).await;
         return;
     }
 
@@ -520,7 +540,7 @@ pub(crate) async fn handle_nat_hole_visitor(
                 error: Some(format!("xtcp connection of [{proxy_name}] auth failed")),
                 ..Default::default()
             }));
-            let _ = write_msg(&mut writer, &resp, v2).await;
+            let _ = write_msg_bounded(&mut writer, &resp, v2).await;
             return;
         }
 
@@ -540,7 +560,24 @@ pub(crate) async fn handle_nat_hole_visitor(
                 error: Some("proxy has no shared secret".into()),
                 ..Default::default()
             }));
-            let _ = write_msg(&mut writer, &resp, v2).await;
+            let _ = write_msg_bounded(&mut writer, &resp, v2).await;
+            return;
+        }
+
+        // Verify the token first, timestamp freshness second: an unauthenticated
+        // caller must not learn whether the timestamp window was exceeded.
+        if !frp_core::auth::verify_token(proxy_sk, timestamp, sign_key) {
+            warn!(proxy_name = %proxy_name, "NatHoleVisitor auth failed for proxy '{}'", proxy_name);
+            let Ok((_, mut writer)) = split_work_conn_halves(stream) else {
+                warn!(proxy_name = %proxy_name, "NatHoleVisitor: cannot split visitor stream, dropping");
+                return;
+            };
+            let resp = FrpMessage::NatHoleResp(Box::new(msg::NatHoleResp {
+                transaction_id: transaction_id.clone(),
+                error: Some(format!("xtcp connection of [{proxy_name}] auth failed")),
+                ..Default::default()
+            }));
+            let _ = write_msg_bounded(&mut writer, &resp, v2).await;
             return;
         }
 
@@ -563,22 +600,7 @@ pub(crate) async fn handle_nat_hole_visitor(
                 error: Some(freshness_err),
                 ..Default::default()
             }));
-            let _ = write_msg(&mut writer, &resp, v2).await;
-            return;
-        }
-
-        if !frp_core::auth::verify_token(proxy_sk, timestamp, sign_key) {
-            warn!(proxy_name = %proxy_name, "NatHoleVisitor auth failed for proxy '{}'", proxy_name);
-            let Ok((_, mut writer)) = split_work_conn_halves(stream) else {
-                warn!(proxy_name = %proxy_name, "NatHoleVisitor: cannot split visitor stream, dropping");
-                return;
-            };
-            let resp = FrpMessage::NatHoleResp(Box::new(msg::NatHoleResp {
-                transaction_id: transaction_id.clone(),
-                error: Some(format!("xtcp connection of [{proxy_name}] auth failed")),
-                ..Default::default()
-            }));
-            let _ = write_msg(&mut writer, &resp, v2).await;
+            let _ = write_msg_bounded(&mut writer, &resp, v2).await;
             return;
         }
         debug!(proxy_name = %proxy_name, "NatHoleVisitor auth OK (constant-time) for proxy '{}'", proxy_name);
@@ -599,9 +621,13 @@ pub(crate) async fn handle_nat_hole_visitor(
                 error: Some("access denied: use control channel for user-based auth".into()),
                 ..Default::default()
             }));
-            let _ = write_msg(&mut writer, &resp, v2).await;
+            let _ = write_msg_bounded(&mut writer, &resp, v2).await;
             return;
         }
+    }
+
+    if let Some(inc) = incoming {
+        inc.disarm_pre_login_timeout();
     }
 
     let Ok((reader, writer)) = split_work_conn_halves(stream) else {
@@ -708,7 +734,7 @@ pub(crate) async fn handle_nat_hole_visitor(
                 assisted_addrs: None,
                 detect_behavior: None,
             }));
-            let _ = write_msg(w, &resp, v2).await;
+            let _ = write_msg_bounded(w, &resp, v2).await;
             // Return the writer to the session
             *session.visitor_writer.lock().await = taken_writer;
         }
@@ -869,7 +895,7 @@ pub(crate) async fn handle_nat_hole_visitor(
     // multiplied with the nathole controller's own lock nesting).
     let mut taken_writer = session.visitor_writer.lock().await.take();
     if let Some(ref mut w) = taken_writer {
-        if let Err(e) = write_msg(w, &FrpMessage::NatHoleResp(Box::new(v_resp)), v2).await {
+        if let Err(e) = write_msg_bounded(w, &FrpMessage::NatHoleResp(Box::new(v_resp)), v2).await {
             warn!(error = %e, "failed to write NatHoleResp to visitor");
         }
         // Return the writer to the session
@@ -1067,13 +1093,13 @@ pub(crate) async fn dispatch_v2_message_inner(
             .await;
         }
         FrpMessage::NewWorkConn(nwc) => {
-            handle_work_conn_inner(io, nwc, state, true).await;
+            handle_work_conn_inner(io, nwc, state, true, incoming.as_ref()).await;
         }
         FrpMessage::NewVisitorConn(vc) => {
-            handle_visitor_conn_inner(io, vc, state, true, Some(addr)).await;
+            handle_visitor_conn_inner(io, vc, state, true, Some(addr), incoming.as_ref()).await;
         }
         FrpMessage::NatHoleVisitor(nhv) => {
-            handle_nat_hole_visitor(io, nhv, state, visitor_addr, true).await;
+            handle_nat_hole_visitor(io, nhv, state, visitor_addr, true, incoming.as_ref()).await;
         }
         other => {
             warn!(addr = %addr, type_id = ?other.v2_type_id(), "Unexpected V2 first message from {}: {:?}", addr, other.v2_type_id());
@@ -1102,13 +1128,13 @@ pub(crate) async fn dispatch_v1_message(
             control::handle_control(io, *login, state, addr, incoming, false, None, false).await;
         }
         Ok(Ok(FrpMessage::NewWorkConn(nwc))) => {
-            handle_work_conn_inner(io, nwc, state, false).await;
+            handle_work_conn_inner(io, nwc, state, false, incoming.as_ref()).await;
         }
         Ok(Ok(FrpMessage::NewVisitorConn(nvc))) => {
-            handle_visitor_conn_inner(io, nvc, state, false, addr).await;
+            handle_visitor_conn_inner(io, nvc, state, false, addr, incoming.as_ref()).await;
         }
         Ok(Ok(FrpMessage::NatHoleVisitor(nhv))) => {
-            handle_nat_hole_visitor(io, nhv, state, visitor_addr, false).await;
+            handle_nat_hole_visitor(io, nhv, state, visitor_addr, false, incoming.as_ref()).await;
         }
         Ok(Ok(other)) => {
             warn!(other = ?other.v1_type_byte(), "Unexpected V1 first message: {:?}", other.v1_type_byte());
@@ -1232,12 +1258,13 @@ pub(crate) async fn run_new_work_conn_plugin_with_msg(
 /// match → NewWorkConn plugin hook (may REPLACE the message) → auth on the
 /// mutated message → route the IoStream to the control handler via
 /// InternalMsg.
-#[instrument(skip(stream, state), fields(run_id = %msg.run_id.clone().unwrap_or_default()))]
+#[instrument(skip(stream, state, incoming), fields(run_id = %msg.run_id.clone().unwrap_or_default()))]
 pub(crate) async fn handle_work_conn_inner(
     mut stream: IoStream,
     mut msg: msg::NewWorkConn,
     state: Arc<AppState>,
     v2: bool,
+    incoming: Option<&frp_core::mux::IncomingStreams>,
 ) {
     let run_id = match &msg.run_id {
         Some(id) => id.clone(),
@@ -1346,6 +1373,10 @@ pub(crate) async fn handle_work_conn_inner(
         )
         .await;
         return;
+    }
+
+    if let Some(inc) = incoming {
+        inc.disarm_pre_login_timeout();
     }
 
     // Use send().await: a dropped NewWorkConn leaves the proxy
@@ -1502,7 +1533,15 @@ mod nat_hole_visitor_bounded_send_tests {
 
         let state2 = state.clone();
         let flow = tokio::spawn(async move {
-            handle_nat_hole_visitor(IoStream::Tcp(server), visitor_msg, state2, None, false).await;
+            handle_nat_hole_visitor(
+                IoStream::Tcp(server),
+                visitor_msg,
+                state2,
+                None,
+                false,
+                None,
+            )
+            .await;
         });
 
         // Wait for step-2's NatHoleSidOnWorkConn to be consumed, then fill the
@@ -1565,5 +1604,108 @@ mod nat_hole_visitor_bounded_send_tests {
         let _ = drain.await;
         let _ = flow.await;
         drop(_visitor_peer);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_peer_reply_work_conn_rejection_is_bounded() {
+        let (_client_io, server_io) = tokio::io::duplex(8);
+        let mut io = IoStream::SshChannel(Box::new(server_io));
+        let task = tokio::spawn(async move {
+            control::reply_work_conn_rejection(
+                &mut io,
+                false,
+                true,
+                "invalid NewWorkConn".to_string(),
+            )
+            .await;
+        });
+
+        tokio::task::yield_now().await;
+        assert!(
+            !task.is_finished(),
+            "write must block while peer stops reading"
+        );
+
+        tokio::time::advance(Duration::from_secs(6)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            task.is_finished(),
+            "reply_work_conn_rejection must abort after the 5s write bound"
+        );
+        drop(_client_io);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_peer_visitor_rejection_write_is_bounded() {
+        let state = test_state();
+        let (_client_io, server_io) = tokio::io::duplex(8);
+        let io = IoStream::SshChannel(Box::new(server_io));
+        let msg = msg::NewVisitorConn {
+            proxy_name: "missing-stcp".into(),
+            sign_key: Some("bad".into()),
+            timestamp: Some(0),
+            use_encryption: None,
+            use_compression: None,
+            run_id: None,
+        };
+
+        let task = tokio::spawn(async move {
+            handle_visitor_conn_inner(io, msg, state, false, None, None).await;
+        });
+
+        tokio::task::yield_now().await;
+        assert!(
+            !task.is_finished(),
+            "visitor rejection write must block while peer stops reading"
+        );
+
+        tokio::time::advance(PRE_LOGIN_WRITE_TIMEOUT + Duration::from_secs(1)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            task.is_finished(),
+            "handle_visitor_conn_inner must bound rejection writes at PRE_LOGIN_WRITE_TIMEOUT"
+        );
+        drop(_client_io);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_peer_nat_hole_rejection_write_is_bounded() {
+        let state = test_state();
+        let (_client_io, server_io) = tokio::io::duplex(8);
+        let io = IoStream::SshChannel(Box::new(server_io));
+        let nhv = msg::NatHoleVisitor {
+            transaction_id: "tx-stalled".into(),
+            proxy_name: "missing-xtcp".into(),
+            pre_check: false,
+            protocol: None,
+            sign_key: None,
+            timestamp: None,
+            mapped_addrs: None,
+            assisted_addrs: None,
+        };
+
+        let task = tokio::spawn(async move {
+            handle_nat_hole_visitor(io, nhv, state, None, false, None).await;
+        });
+
+        tokio::task::yield_now().await;
+        assert!(
+            !task.is_finished(),
+            "NatHoleVisitor rejection write must block while peer stops reading"
+        );
+
+        tokio::time::advance(PRE_LOGIN_WRITE_TIMEOUT + Duration::from_secs(1)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            task.is_finished(),
+            "handle_nat_hole_visitor must bound rejection writes at PRE_LOGIN_WRITE_TIMEOUT"
+        );
+        drop(_client_io);
     }
 }

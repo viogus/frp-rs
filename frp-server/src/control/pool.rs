@@ -429,13 +429,22 @@ pub(crate) async fn reply_work_conn_rejection(
         nat_hole_visitor_addr: None,
         sk: None,
     }));
-    let result = if v2 {
-        stream.write_v2_frame(&swc).await
-    } else {
-        stream.write_v1_frame(&swc).await
-    };
-    if let Err(e) = result {
-        debug!(error = %e, "Failed to write work-conn rejection frame: {}", e);
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        if v2 {
+            stream.write_v2_frame(&swc).await
+        } else {
+            stream.write_v1_frame(&swc).await
+        }
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            debug!(error = %e, "Failed to write work-conn rejection frame: {}", e);
+        }
+        Err(_) => {
+            debug!("Timed out writing work-conn rejection frame");
+        }
     }
 }
 
@@ -666,6 +675,18 @@ pub(crate) async fn handle_visitor_conn<W: AsyncWriteExt + Unpin>(
     // Fetch proxy metadata once and carry it in the request — the bridge
     // reads it from here instead of re-locking the proxy map.
     let proxy_info = ctx.state.proxy_manager.get(&proxy_name).await;
+    if !proxy_info
+        .as_ref()
+        .is_some_and(|p| matches!(p.proxy_type.as_str(), "stcp" | "xtcp" | "sudp"))
+    {
+        warn!(
+            proxy_name = %proxy_name,
+            run_id = %ctx.run_id,
+            "Ignoring VisitorConn for missing or non-visitor proxy '{}'",
+            proxy_name
+        );
+        return Ok(());
+    }
     let (enc, comp) = proxy_info
         .as_ref()
         .map(|p| (p.use_encryption, p.use_compression))

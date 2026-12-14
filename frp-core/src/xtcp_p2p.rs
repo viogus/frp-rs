@@ -1088,7 +1088,7 @@ pub async fn xtcp_p2p_connect_yamux(
 ) -> Result<XtcpP2pYamuxStream, String> {
     use futures_util::future::poll_fn;
     use std::time::Duration;
-    use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
+    use tokio_util::compat::TokioAsyncReadCompatExt;
     use yamux::{Config, Connection, Mode};
 
     // 1. Punch hole + create KCP stream.
@@ -1294,7 +1294,7 @@ pub async fn xtcp_p2p_connect_yamux(
             .map_err(|e| format!("yamux accept: {e}"))?
     };
 
-    let tokio_stream = stream.compat();
+    let tokio_stream = crate::mux::YamuxStream::new(stream);
 
     tracing::info!(
         conv,
@@ -1466,9 +1466,15 @@ pub async fn xtcp_p2p_connect_quic(
         // on error.
         let tls_config = crate::transport::generate_self_signed_tls_config()
             .map_err(|e| format!("generate self-signed TLS config: {e}"))?;
-        let conn = crate::quic::quic_accept_on_socket(std_socket, tls_config, params)
-            .await
-            .map_err(|e| format!("QUIC accept: {e}"))?;
+        let conn = crate::quic::quic_accept_on_socket(
+            std_socket,
+            tls_config,
+            params,
+            peer_addr,
+            std::time::Duration::from_millis(timeout_ms.max(1)),
+        )
+        .await
+        .map_err(|e| format!("QUIC accept: {e}"))?;
         let stream = tokio::time::timeout(
             std::time::Duration::from_millis(timeout_ms.max(1)),
             conn.accept_bi_owned(),

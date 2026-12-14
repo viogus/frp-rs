@@ -26,7 +26,7 @@
 #           and exporting the two paths is faster than rebuilding here. The
 #           harness path below is fixed: build it in the repo.)
 #           (cd scripts/frp-stress && cargo build --release)
-#           Go frp binaries in GO_FRP_DIR (default: /tmp/frp_0.72.0_darwin_arm64)
+#           Go frp binaries in GO_FRP_DIR (default: /tmp/frp_0.72.1_darwin_arm64)
 set -uo pipefail
 cd "$(git rev-parse --show-toplevel)" || exit 1
 
@@ -35,7 +35,7 @@ RUST_FRPS=${FRPS_BIN:-./target/release/frps}
 RUST_FRPC=${FRPC_BIN:-./target/release/frpc}
 # Go frp binaries: `bash scripts/download-go-frp.sh` puts them under /tmp on
 # macOS arm64; point GO_FRP_DIR elsewhere for another platform or download.
-GO_DIR=${GO_FRP_DIR:-/tmp/frp_0.72.0_darwin_arm64}
+GO_DIR=${GO_FRP_DIR:-/tmp/frp_0.72.1_darwin_arm64}
 GO_FRPS=$GO_DIR/frps
 GO_FRPC=$GO_DIR/frpc
 for b in "$STRESS" "$RUST_FRPS" "$RUST_FRPC" "$GO_FRPS" "$GO_FRPC"; do

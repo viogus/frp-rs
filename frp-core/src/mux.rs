@@ -24,7 +24,7 @@ use tokio::sync::oneshot;
 use futures_util::future::poll_fn;
 #[cfg(feature = "tcp-mux")]
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
     Arc,
 };
 #[cfg(feature = "tcp-mux")]
@@ -81,7 +81,80 @@ const MUX_OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30)
 
 /// Wrapper type for a yamux stream compatible with tokio's AsyncRead/AsyncWrite.
 #[cfg(feature = "tcp-mux")]
-pub type YamuxStream = Compat<Stream>;
+#[derive(Debug)]
+pub struct YamuxStream {
+    inner: Compat<Stream>,
+    /// Set ONLY on stream #1 returned by `server_mux_from_halves`.
+    /// Declared AFTER `inner` so Rust drops `inner` (queuing its yamux
+    /// `Fin` / pending frames into `stream_receivers`) BEFORE signaling
+    /// the driver via `_first_stream_drop_tx`.
+    _first_stream_drop_tx: Option<oneshot::Sender<()>>,
+}
+
+#[cfg(feature = "tcp-mux")]
+impl YamuxStream {
+    pub(crate) fn new(stream: Stream) -> Self {
+        Self {
+            inner: stream.compat(),
+            _first_stream_drop_tx: None,
+        }
+    }
+
+    fn with_drop_signal(stream: Stream, tx: oneshot::Sender<()>) -> Self {
+        Self {
+            inner: stream.compat(),
+            _first_stream_drop_tx: Some(tx),
+        }
+    }
+}
+
+#[cfg(feature = "tcp-mux")]
+impl tokio::io::AsyncRead for YamuxStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+#[cfg(feature = "tcp-mux")]
+impl tokio::io::AsyncWrite for YamuxStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<Result<usize, std::io::Error>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<Result<usize, std::io::Error>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), std::io::Error>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), std::io::Error>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
 
 /// Stub type when tcp-mux is disabled. Never constructed at runtime;
 /// only exists as a type-level stub when the tcp-mux feature is disabled.
@@ -162,6 +235,13 @@ pub struct TcpMuxConfig {
     /// it the session parks until the idle-dead reaper (30-90 s) even though
     /// the peer is gone.
     pub write_deadline: Duration,
+    /// Optional pre-login gate `(max_streams, timeout)` enforcing Go frp
+    /// v0.72.1 `#5653`: before `Login` succeeds, cap total accepted inbound
+    /// yamux streams (including stream #1) and close sessions that neither
+    /// log in nor authenticate a single-stream request before `timeout`.
+    /// `None` leaves the raw mux session ungated (default for low-level
+    /// callers/tests).
+    pub pre_login_gate: Option<(usize, Duration)>,
 }
 
 impl Default for TcpMuxConfig {
@@ -171,12 +251,20 @@ impl Default for TcpMuxConfig {
             max_stream_window_size: 6 * 1024 * 1024,
             idle_dead_timeout: None,
             write_deadline: DEFAULT_WRITE_DEADLINE,
+            pre_login_gate: None,
         }
     }
 }
 
 /// Default bound on a stalled yamux write (Go's `ConnectionWriteTimeout`).
 pub const DEFAULT_WRITE_DEADLINE: Duration = Duration::from_secs(10);
+
+/// Default maximum total inbound yamux streams allowed before authentication
+/// succeeds (stream #1 control + stream #2; stream #3+ closes the session).
+pub const DEFAULT_PRE_LOGIN_MAX_STREAMS: usize = 2;
+
+/// Default maximum time a server yamux session may remain unauthenticated.
+pub const DEFAULT_PRE_LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How often the write-stall watchdog looks at the transport.
 #[cfg(feature = "tcp-mux")]
@@ -708,6 +796,13 @@ fn yamux_config(tcp_mux_cfg: &TcpMuxConfig) -> Config {
     cfg
 }
 
+#[cfg(feature = "tcp-mux")]
+const PRE_LOGIN_PENDING: u8 = 0;
+#[cfg(feature = "tcp-mux")]
+const PRE_LOGIN_SINGLE_STREAM_AUTH: u8 = 1;
+#[cfg(feature = "tcp-mux")]
+const PRE_LOGIN_LOGGED_IN: u8 = 2;
+
 /// Receiver for incoming yamux streams (work connections) accepted by the server.
 pub struct IncomingStreams {
     rx: mpsc::Receiver<YamuxStream>,
@@ -721,12 +816,42 @@ pub struct IncomingStreams {
     /// directly, without waiting for the old handler to drop this receiver.
     #[cfg(feature = "tcp-mux")]
     force_close_tx: tokio::sync::watch::Sender<bool>,
+    /// Pre-login gate state (`PRE_LOGIN_PENDING`,
+    /// `PRE_LOGIN_SINGLE_STREAM_AUTH`, or `PRE_LOGIN_LOGGED_IN`).
+    #[cfg(feature = "tcp-mux")]
+    pre_login_state: Arc<AtomicU8>,
 }
 
 impl IncomingStreams {
     /// Receive the next accepted stream. Returns `None` if the yamux session closed.
     pub async fn recv(&mut self) -> Option<YamuxStream> {
         self.rx.recv().await
+    }
+
+    /// Mark this session authenticated as a control session (`Login` succeeded),
+    /// lifting both the pre-login stream count cap and the pre-login timeout.
+    pub fn mark_logged_in(&self) {
+        #[cfg(feature = "tcp-mux")]
+        self.pre_login_state
+            .store(PRE_LOGIN_LOGGED_IN, Ordering::Release);
+    }
+
+    /// Disarm only the pre-login timeout after a single-stream non-control
+    /// request (`NewWorkConn`, `NewVisitorConn`, `NatHoleVisitor`) has
+    /// authenticated.
+    ///
+    /// Transitions the session into `PRE_LOGIN_SINGLE_STREAM_AUTH`: the
+    /// pre-login timer stops, any extra inbound stream (#2+) closes the
+    /// session immediately, and dropping stream #1 drains queued frames and
+    /// closes the outer yamux session so neither tasks nor FDs can leak.
+    pub fn disarm_pre_login_timeout(&self) {
+        #[cfg(feature = "tcp-mux")]
+        let _ = self.pre_login_state.compare_exchange(
+            PRE_LOGIN_PENDING,
+            PRE_LOGIN_SINGLE_STREAM_AUTH,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
     /// A cloneable handle that closes the session **now**.
@@ -884,7 +1009,19 @@ impl YamuxSession {
         // The stream's queued frames (SYN flag / initial window update) are
         // flushed by the driver's I/O pass that served this open, within the
         // same poll. No further wakeup needed.
-        Some(stream.compat())
+        Some(YamuxStream::new(stream))
+    }
+
+    /// Return true once the background yamux driver has exited (passive check;
+    /// does not send frames or open a stream).
+    pub fn is_closed(&self) -> bool {
+        !self.alive.load(Ordering::Acquire) || self.open_tx.is_closed()
+    }
+
+    /// Wait until the background yamux driver exits (passive wait; does not
+    /// send frames or open a stream).
+    pub async fn closed(&self) {
+        self.open_tx.closed().await;
     }
 }
 
@@ -901,6 +1038,12 @@ impl YamuxSession {
     pub async fn open_stream(&self) -> Option<YamuxStream> {
         None
     }
+
+    pub fn is_closed(&self) -> bool {
+        true
+    }
+
+    pub async fn closed(&self) {}
 }
 
 /// Create a server-side yamux session from an already-established TcpStream.
@@ -953,6 +1096,12 @@ where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    if matches!(mux_cfg.pre_login_gate, Some((0, _))) {
+        return Err(crate::Error::Protocol(
+            "yamux: pre-login stream limit is 0".into(),
+        ));
+    }
+
     let activity = Arc::new(ActivityState::default());
     let stall = Arc::new(WriteStall::default());
     let yamux_cfg = yamux_config(mux_cfg);
@@ -987,7 +1136,8 @@ where
         }
         .map_err(|e| crate::Error::Protocol(format!("yamux: {e}").into()))?;
 
-    let control_compat = control.compat();
+    let (first_stream_drop_tx, mut first_stream_drop_rx) = oneshot::channel::<()>();
+    let control_compat = YamuxStream::with_drop_signal(control, first_stream_drop_tx);
 
     // Channel for forwarding accepted work connection streams.
     let (tx, rx) = mpsc::channel(256);
@@ -1010,6 +1160,17 @@ where
     let _stall_watchdog =
         write_stall_watchdog(stall, mux_cfg.write_deadline, force_close_tx.clone());
 
+    let (pre_login_max_streams, pre_login_timeout) = match mux_cfg.pre_login_gate {
+        Some((max_streams, timeout)) => (Some(max_streams), Some(timeout)),
+        None => (None, None),
+    };
+    let pre_login_state = Arc::new(AtomicU8::new(if mux_cfg.pre_login_gate.is_some() {
+        PRE_LOGIN_PENDING
+    } else {
+        PRE_LOGIN_LOGGED_IN
+    }));
+    let pre_login_state_bg = pre_login_state.clone();
+
     // Spawn background task: accept yamux streams and drive connection I/O.
     let keepalive = normalized_keepalive_interval(mux_cfg.keepalive_interval);
     // Dead-session bound in wall-clock time. The configured interval only
@@ -1027,14 +1188,62 @@ where
     keepalive_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tokio::task::spawn(async move {
         let _force_close_keeper = _force_close_keeper;
+        let mut accepted_streams: usize = 1;
+        let mut shutdown_closed = false;
+        let mut first_stream_dropped = false;
+        let mut drain_close_on_exit = false;
+        let mut pre_login_sleep = pre_login_timeout.map(|d| Box::pin(tokio::time::sleep(d)));
+        let mut pre_login_timer_active = pre_login_sleep.is_some();
         loop {
-            // Wake on the explicit supersession close, inbound connection I/O,
-            // or the persistent keepalive timer (zero per-stream timeout churn).
+            if pre_login_timer_active
+                && pre_login_state_bg.load(Ordering::Acquire) != PRE_LOGIN_PENDING
+            {
+                pre_login_timer_active = false;
+                pre_login_sleep = None;
+            }
+            // Wake on the explicit supersession close, pre-login handler drop,
+            // single-stream lifetime completion, pre-login timeout, inbound
+            // connection I/O, or the persistent keepalive timer (zero per-stream
+            // timeout churn).
             let stream = tokio::select! {
                 biased;
                 _ = wait_force_close(&mut force_close_rx) => {
                     debug!("yamux server: supersession close, dropping the session");
                     break;
+                }
+                _ = &mut shutdown_rx, if !shutdown_closed && pre_login_state_bg.load(Ordering::Acquire) == PRE_LOGIN_PENDING => {
+                    shutdown_closed = true;
+                    if pre_login_state_bg.load(Ordering::Acquire) == PRE_LOGIN_PENDING {
+                        debug!("yamux server: pre-login handler dropped before auth, closing session immediately");
+                        drain_close_on_exit = true;
+                        break;
+                    }
+                    continue;
+                }
+                _ = &mut first_stream_drop_rx, if !first_stream_dropped => {
+                    first_stream_dropped = true;
+                    if pre_login_state_bg.load(Ordering::Acquire) == PRE_LOGIN_SINGLE_STREAM_AUTH {
+                        debug!("yamux server: single-stream session stream #1 dropped; draining and closing session");
+                        drain_close_on_exit = true;
+                        break;
+                    }
+                    continue;
+                }
+                _ = async {
+                    if let Some(sleep) = pre_login_sleep.as_mut() {
+                        sleep.as_mut().await;
+                    }
+                }, if pre_login_timer_active => {
+                    pre_login_timer_active = false;
+                    pre_login_sleep = None;
+                    if pre_login_state_bg.load(Ordering::Acquire) == PRE_LOGIN_PENDING {
+                        warn!(
+                            timeout_secs = pre_login_timeout.map_or(0, |d| d.as_secs()),
+                            "yamux server: pre-login session timed out before authentication; closing session"
+                        );
+                        break;
+                    }
+                    continue;
                 }
                 r = poll_fn(|cx| conn.poll_next_inbound(cx)) => r,
                 _ = keepalive_timer.tick(), if !keepalive_overflowed => {
@@ -1057,10 +1266,17 @@ where
                     }
                     // Check if the control handler was replaced/dropped
                     // (Go frp compat: interruptReadAndClose on old control).
-                    if matches!(
-                        shutdown_rx.try_recv(),
-                        Err(oneshot::error::TryRecvError::Closed)
-                    ) {
+                    // Single-stream auth sessions (`NewVisitorConn` / `NewWorkConn`)
+                    // intentionally drop `IncomingStreams` immediately after handing
+                    // stream #1 off, so do not tear them down on the keepalive tick
+                    // (they stay open until stream #1 / connection EOF or idle-dead).
+                    if pre_login_state_bg.load(Ordering::Acquire) != PRE_LOGIN_SINGLE_STREAM_AUTH
+                        && (shutdown_closed
+                            || matches!(
+                                shutdown_rx.try_recv(),
+                                Err(oneshot::error::TryRecvError::Closed)
+                            ))
+                    {
                         debug!("yamux server: shutdown signal, stopping acceptor");
                         break;
                     }
@@ -1070,7 +1286,27 @@ where
 
             match stream {
                 Some(Ok(stream)) => {
-                    let compat = stream.compat();
+                    if let Some(max_streams) = pre_login_max_streams {
+                        let state = pre_login_state_bg.load(Ordering::Acquire);
+                        if state == PRE_LOGIN_SINGLE_STREAM_AUTH {
+                            warn!("yamux server: extra stream rejected on single-stream session; closing session");
+                            drop(stream);
+                            break;
+                        }
+                        if state != PRE_LOGIN_LOGGED_IN {
+                            accepted_streams = accepted_streams.saturating_add(1);
+                            if accepted_streams > max_streams {
+                                warn!(
+                                    accepted = accepted_streams,
+                                    max_streams,
+                                    "yamux server: pre-login stream limit exceeded; closing session"
+                                );
+                                drop(stream);
+                                break;
+                            }
+                        }
+                    }
+                    let compat = YamuxStream::new(stream);
                     // Prefer try_send: the common case (channel has room)
                     // must not add a syscall/await. On a full channel, fall
                     // back to a bounded send so a freshly accepted stream is
@@ -1117,6 +1353,13 @@ where
                 }
             }
         }
+        // Flush any already-queued pre-login error frame (e.g., LoginResp
+        // error, NewVisitorConnResp, or StartWorkConn rejection) + yamux
+        // GoAway before dropping `conn` on immediate pre-login teardown.
+        if drain_close_on_exit {
+            let _ = tokio::time::timeout(Duration::from_secs(5), poll_fn(|cx| conn.poll_close(cx)))
+                .await;
+        }
     });
 
     Ok((
@@ -1125,6 +1368,7 @@ where
             rx,
             _shutdown_tx: Some(shutdown_tx),
             force_close_tx,
+            pre_login_state,
         },
     ))
 }
@@ -1217,7 +1461,7 @@ where
         .await
         .map_err(|e| crate::Error::Protocol(format!("yamux: {e}").into()))?;
 
-    let control_compat = control.compat();
+    let control_compat = YamuxStream::new(control);
 
     // Shutdown signal: when the last YamuxSession is dropped (shutdown_tx
     // closed), the driver exits — mirrors server_mux's IncomingStreams.
@@ -2019,7 +2263,7 @@ mod tests {
         let control = poll_fn(|cx| conn.poll_new_outbound(cx))
             .await
             .map_err(|e| crate::Error::Protocol(format!("yamux: {e}").into()))?;
-        let control_compat = control.compat();
+        let control_compat = YamuxStream::new(control);
 
         // Session-drop shutdown signal (mirrors client_mux).
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();

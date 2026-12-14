@@ -1254,9 +1254,9 @@ impl Service {
             // are applied rather than reported: the login timestamp window and
             // the replay table's prune
             // (`frp-server/src/control/login/auth.rs:332-372`), the scoped-message
-            // freshness gate (`frp-server/src/handlers/dispatch.rs:68`, `:552`)
+            // freshness gate (`frp-server/src/handlers/dispatch.rs:84`, `:589`)
             // and the nathole pre-check (`frp-server/src/control/nathole.rs:368`,
-            // `:562`). Pre-fix the reload never compared them, so a change to
+            // `:569`). Pre-fix the reload never compared them, so a change to
             // one alone was `no changes detected`, and it moved only by
             // accident — when the token arm happened to replace the whole
             // struct. Refusing them as "restart required" would be false: a
@@ -1315,7 +1315,7 @@ impl Service {
         // because this comment and any later comment that merely mentions the
         // identifier change the number. The earlier "seven hits" was already
         // wrong for that reason, missed
-        // `frp-server/src/control/login.rs:949`, and was raised by the lines
+        // `frp-server/src/control/login.rs:1012`, and was raised by the lines
         // asserting it. So neither a reload nor a restart can make a change to
         // it take effect and a "restart required" line would be false. The same
         // disposition `auth.useEncryption` has in

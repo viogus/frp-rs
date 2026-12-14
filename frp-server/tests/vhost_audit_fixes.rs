@@ -2160,3 +2160,206 @@ async fn test_vhost_connect_forwards_early_data_in_order() {
     drop(client);
     drop(work_conn);
 }
+
+/// Regression for Go frp v0.72.1 #5654: HTTP vhost route configured with
+/// `http_pwd` only (`http_user` empty) must enforce Basic Auth (`401` on
+/// missing/wrong creds, `200` / forwarded on `:secret`).
+#[tokio::test]
+async fn test_vhost_basic_auth_password_only_enforced() {
+    let (addr, vhost_addr, cfg) = vhost_pair();
+    let (_handle, _) = start_test_server(cfg).await;
+
+    let (_provider, run_id) = register_proxy(
+        addr,
+        FrpMessage::NewProxy(Box::new(http_proxy(
+            "auth-pwd-only",
+            vec!["pwdonly.example.com".into()],
+            None,
+            Some("secret"),
+        ))),
+    )
+    .await;
+    let mut work_conn = pool_work_conn(addr, &run_id).await;
+
+    // 1) Missing Authorization → 401
+    let mut client_noauth = tokio::net::TcpStream::connect(vhost_addr)
+        .await
+        .expect("vhost connect");
+    client_noauth
+        .write_all(b"GET / HTTP/1.1\r\nHost: pwdonly.example.com\r\n\r\n")
+        .await
+        .expect("send unauthenticated");
+    assert_exact_rejection_and_not_forwarded(
+        &mut client_noauth,
+        &mut work_conn,
+        GO_VHOST_401_RESPONSE,
+    )
+    .await;
+
+    // 2) Wrong password (`:wrong`) → 401
+    let mut client_bad = tokio::net::TcpStream::connect(vhost_addr)
+        .await
+        .expect("vhost connect bad");
+    let bad_creds = frp_core::base64::encode(b":wrong");
+    client_bad
+        .write_all(
+            format!(
+                "GET / HTTP/1.1\r\nHost: pwdonly.example.com\r\nAuthorization: Basic {bad_creds}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("send bad creds");
+    assert_exact_rejection_and_not_forwarded(
+        &mut client_bad,
+        &mut work_conn,
+        GO_VHOST_401_RESPONSE,
+    )
+    .await;
+
+    // 2b) Wrong non-empty username (`bob:secret`) must also 401 on password-only proxy.
+    let mut client_bad_user = tokio::net::TcpStream::connect(vhost_addr)
+        .await
+        .expect("vhost connect bad user");
+    let bad_user_creds = frp_core::base64::encode(b"bob:secret");
+    client_bad_user
+        .write_all(
+            format!(
+                "GET / HTTP/1.1\r\nHost: pwdonly.example.com\r\nAuthorization: Basic {bad_user_creds}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("send bad user creds");
+    assert_exact_rejection_and_not_forwarded(
+        &mut client_bad_user,
+        &mut work_conn,
+        GO_VHOST_401_RESPONSE,
+    )
+    .await;
+
+    // 3) Valid empty-username + configured password (`:secret`) → forwarded
+    let mut client_ok = tokio::net::TcpStream::connect(vhost_addr)
+        .await
+        .expect("vhost connect ok");
+    let ok_creds = frp_core::base64::encode(b":secret");
+    client_ok
+        .write_all(
+            format!(
+                "GET / HTTP/1.1\r\nHost: pwdonly.example.com\r\nAuthorization: Basic {ok_creds}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("send valid creds");
+
+    let (mut work_conn, swc) = take_start_work_conn(addr, &run_id, work_conn).await;
+    assert_eq!(swc.proxy_name, "auth-pwd-only");
+    let head = read_forwarded_head(&mut work_conn).await;
+    let text = String::from_utf8_lossy(&head);
+    assert!(text.starts_with("GET / HTTP/1.1\r\n"), "head: {text}");
+
+    work_conn
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        .await
+        .expect("backend response");
+    let resp_bytes = read_until_seen(&mut client_ok, b"\r\n\r\nok").await;
+    assert!(
+        String::from_utf8_lossy(&resp_bytes).starts_with("HTTP/1.1 200 OK"),
+        "{resp_bytes:?}"
+    );
+
+    drop(client_ok);
+    drop(work_conn);
+}
+
+/// Companion regression for Go frp v0.72.1 #5654: HTTP vhost route
+/// configured with `http_user` only (`http_pwd` empty) must enforce Basic
+/// Auth (`401` on missing/wrong creds, `200` / forwarded on `alice:`).
+#[tokio::test]
+async fn test_vhost_basic_auth_user_only_enforced() {
+    let (addr, vhost_addr, cfg) = vhost_pair();
+    let (_handle, _) = start_test_server(cfg).await;
+
+    let (_provider, run_id) = register_proxy(
+        addr,
+        FrpMessage::NewProxy(Box::new(http_proxy(
+            "auth-user-only",
+            vec!["useronly.example.com".into()],
+            Some("alice"),
+            None,
+        ))),
+    )
+    .await;
+    let mut work_conn = pool_work_conn(addr, &run_id).await;
+
+    // Missing creds → 401
+    let mut client_noauth = tokio::net::TcpStream::connect(vhost_addr)
+        .await
+        .expect("vhost connect");
+    client_noauth
+        .write_all(b"GET / HTTP/1.1\r\nHost: useronly.example.com\r\n\r\n")
+        .await
+        .expect("send unauthenticated");
+    assert_exact_rejection_and_not_forwarded(
+        &mut client_noauth,
+        &mut work_conn,
+        GO_VHOST_401_RESPONSE,
+    )
+    .await;
+
+    // Non-empty password (`alice:extra`) → 401
+    let mut client_bad = tokio::net::TcpStream::connect(vhost_addr)
+        .await
+        .expect("vhost connect bad");
+    let bad_creds = frp_core::base64::encode(b"alice:extra");
+    client_bad
+        .write_all(
+            format!(
+                "GET / HTTP/1.1\r\nHost: useronly.example.com\r\nAuthorization: Basic {bad_creds}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("send bad creds");
+    assert_exact_rejection_and_not_forwarded(
+        &mut client_bad,
+        &mut work_conn,
+        GO_VHOST_401_RESPONSE,
+    )
+    .await;
+
+    // Valid user-only (`alice:`) → forwarded
+    let mut client_ok = tokio::net::TcpStream::connect(vhost_addr)
+        .await
+        .expect("vhost connect ok");
+    let ok_creds = frp_core::base64::encode(b"alice:");
+    client_ok
+        .write_all(
+            format!(
+                "GET / HTTP/1.1\r\nHost: useronly.example.com\r\nAuthorization: Basic {ok_creds}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("send valid creds");
+
+    let (mut work_conn, swc) = take_start_work_conn(addr, &run_id, work_conn).await;
+    assert_eq!(swc.proxy_name, "auth-user-only");
+    let head = read_forwarded_head(&mut work_conn).await;
+    let text = String::from_utf8_lossy(&head);
+    assert!(text.starts_with("GET / HTTP/1.1\r\n"), "head: {text}");
+
+    work_conn
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        .await
+        .expect("backend response");
+    let resp_bytes = read_until_seen(&mut client_ok, b"\r\n\r\nok").await;
+    assert!(
+        String::from_utf8_lossy(&resp_bytes).starts_with("HTTP/1.1 200 OK"),
+        "{resp_bytes:?}"
+    );
+
+    drop(client_ok);
+    drop(work_conn);
+}

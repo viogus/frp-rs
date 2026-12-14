@@ -154,13 +154,13 @@ pub(crate) async fn remove_oidc_subject_generation(
 
 async fn flush_login_response_and_signal<W>(
     stream: &mut W,
-    auth_success: Option<oneshot::Sender<()>>,
+    auth_success: &mut Option<oneshot::Sender<()>>,
 ) -> std::io::Result<()>
 where
     W: AsyncWrite + Unpin + ?Sized,
 {
     stream.flush().await?;
-    if let Some(auth_success) = auth_success {
+    if let Some(auth_success) = auth_success.take() {
         let _ = auth_success.send(());
     }
     Ok(())
@@ -260,7 +260,7 @@ pub(crate) async fn authenticate(
     v2: bool,
     crypto_ctx: Option<frp_core::v2_handshake::CryptoContext>,
     internal: bool,
-    auth_success: Option<oneshot::Sender<()>>,
+    mut auth_success: Option<oneshot::Sender<()>>,
     throttle_keyed: bool,
 ) -> Result<
     (
@@ -584,15 +584,6 @@ pub(crate) async fn authenticate(
     // control generation from any previous one with the same run_id.
     let control_id = state.control_id_counter.fetch_add(1, Ordering::SeqCst);
 
-    if let Some(ref subject) = oidc_subject {
-        state
-            .oidc
-            .subjects
-            .write()
-            .await
-            .insert(run_id.clone(), (subject.clone(), control_id));
-    }
-
     // Acquire per-runID mutex to serialize lifecycle transitions.
     // This prevents two concurrent logins for the same run_id from racing.
     let (run_mu, run_mu_guard) = state.get_run_mu(&run_id);
@@ -603,6 +594,31 @@ pub(crate) async fn authenticate(
     // before proceeding (Go frp dev control.go lifecycle).
     let handoff_barrier: Option<oneshot::Receiver<()>> = {
         if let Some(old_ctl) = state.run_id_to_ctl_tx.get(&run_id).map(|c| c.clone()) {
+            // Do not let an OIDC client authenticated under one subject hijack
+            // or supersede an active control owned by a different OIDC subject.
+            let subject_mismatch = {
+                let subjects = state.oidc.subjects.read().await;
+                subjects.get(&run_id).is_some_and(|(existing_sub, _)| {
+                    Some(existing_sub.as_str()) != oidc_subject.as_deref()
+                })
+            };
+            if subject_mismatch {
+                warn!(
+                    run_id = %run_id,
+                    peer = ?peer,
+                    "Rejecting duplicate run_id {}: owned by a different OIDC subject",
+                    run_id
+                );
+                drop(run_guard);
+                drop(run_mu_guard);
+                send_login_error(
+                    stream,
+                    "run_id already in use by another subject".into(),
+                    v2,
+                )
+                .await;
+                return Err(());
+            }
             warn!(run_id = %run_id, "Duplicate run_id {}: shutting down old control handler for replacement", run_id);
             // Go frp v0.72.0 `#5596`: close the replaced control's multiplexed
             // session from the *new* session, so its streams and work
@@ -669,6 +685,17 @@ pub(crate) async fn authenticate(
         }
     };
 
+    // Record the verified OIDC subject for this run_id after supersession
+    // authorization succeeds.
+    if let Some(ref subject) = oidc_subject {
+        state
+            .oidc
+            .subjects
+            .write()
+            .await
+            .insert(run_id.clone(), (subject.clone(), control_id));
+    }
+
     // Insert new ControlTx while holding run_mu.
     // Negotiated UDPPacket codec flows into the session registry so SUDP
     // visitor routing can inherit it (Go frp v0.71.0 admitVisitorByRunID).
@@ -691,9 +718,8 @@ pub(crate) async fn authenticate(
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0),
             pool_stats: pool_stats.clone(),
-            // Proxy ownership/access control must use the verified OIDC
-            // subject. Proxy names and registry keys above intentionally
-            // retain the claimed user for Go wire compatibility.
+            // Matches Go `LoginMsg.User`: see `authenticated_user()` above.
+            // Verified OIDC subject is tracked separately in `state.oidc.subjects`.
             user: authenticated_user.clone(),
             control_id,
             // Negotiated UDPPacket codec (Go frp v0.71.0 sessionCtx).
@@ -847,11 +873,16 @@ pub(crate) async fn authenticate(
             String::from_utf8_lossy(&payload),
         );
     }
-    // Go frp compat: write LoginResp with 5-second deadline
-    let resp_send = tokio::time::timeout(
-        Duration::from_secs(5),
-        write_ctl_msg(&mut stream, &resp, v2),
-    );
+    // Lift pre-login yamux limits BEFORE writing LoginResp so the client
+    // cannot race ahead with work/visitor streams once it reads LoginResp.
+    if let Some(ref streams) = incoming {
+        streams.mark_logged_in();
+    }
+    // Go frp compat: write and flush LoginResp within one shared 5-second
+    // deadline so a stalled peer cannot wedge `run_mu`.
+    let login_resp_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let resp_send =
+        tokio::time::timeout_at(login_resp_deadline, write_ctl_msg(&mut stream, &resp, v2));
     if let Err(e) = match resp_send.await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => Err(e),
@@ -863,6 +894,9 @@ pub(crate) async fn authenticate(
         }
     } {
         warn!(peer = ?peer, error = %e, "Failed to send login response to {:?}: {}", peer, e);
+        if let Some(ref streams) = incoming {
+            streams.shutdown_handle().close();
+        }
         unregister_control(&state, &run_id, control_id, false, false).await;
         // Clean up registry entry
         state
@@ -875,8 +909,22 @@ pub(crate) async fn authenticate(
         return Err(());
     }
     // Flush TLS stream to ensure LoginResp reaches KCP before we wrap in CipherStream
-    if let Err(e) = flush_login_response_and_signal(&mut *stream, auth_success).await {
+    let resp_flush = tokio::time::timeout_at(
+        login_resp_deadline,
+        flush_login_response_and_signal(&mut *stream, &mut auth_success),
+    );
+    if let Err(e) = match resp_flush.await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(e),
+        Err(_elapsed) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "LoginResp flush timed out",
+        )),
+    } {
         warn!(peer = ?peer, error = %e, "Failed to flush after LoginResp: {}", e);
+        if let Some(ref streams) = incoming {
+            streams.shutdown_handle().close();
+        }
         unregister_control(&state, &run_id, control_id, false, false).await;
         state
             .client_registry
@@ -935,6 +983,9 @@ pub(crate) async fn authenticate(
                     }
                     Err(e) => {
                         warn!(peer = ?peer, error = %e, "Failed to create AEAD stream for {:?}: {}", peer, e);
+                        if let Some(ref streams) = incoming {
+                            streams.shutdown_handle().close();
+                        }
                         unregister_control(&state, &run_id, control_id, false, false).await;
                         return Err(());
                     }
@@ -942,6 +993,9 @@ pub(crate) async fn authenticate(
             }
             Err(e) => {
                 warn!(peer = ?peer, error = %e, "Failed to derive AEAD keys for {:?}: {}", peer, e);
+                if let Some(ref streams) = incoming {
+                    streams.shutdown_handle().close();
+                }
                 unregister_control(&state, &run_id, control_id, false, false).await;
                 return Err(());
             }
@@ -974,6 +1028,9 @@ pub(crate) async fn authenticate(
             Ok(c) => c,
             Err(e) => {
                 warn!(peer = ?peer, error = %e, "Failed to create CipherStream for {:?}: {}", peer, e);
+                if let Some(ref streams) = incoming {
+                    streams.shutdown_handle().close();
+                }
                 unregister_control(&state, &run_id, control_id, false, false).await;
                 return Err(());
             }
@@ -998,6 +1055,9 @@ pub(crate) async fn authenticate(
             // A failed or timed-out batch write can leave CipherStream/AeadStream
             // framing mid-chunk; tear down instead of reusing a tainted writer.
             warn!(peer = ?peer, error = %e, pool_count = pool_count, "Failed to send ReqWorkConn batch x{}: {}", pool_count, e);
+            if let Some(ref streams) = incoming {
+                streams.shutdown_handle().close();
+            }
             unregister_control(&state, &run_id, control_id, false, false).await;
             return Err(());
         }
@@ -1197,9 +1257,11 @@ mod auth_signal_tests {
         let mut writer = FlushWriter { fail_flush: false };
 
         let task = tokio::spawn(async move {
-            flush_login_response_and_signal(&mut writer, Some(tx))
+            let mut auth_tx = Some(tx);
+            flush_login_response_and_signal(&mut writer, &mut auth_tx)
                 .await
                 .unwrap();
+            assert!(auth_tx.is_none(), "successful flush must consume auth_tx");
             std::future::pending::<()>().await;
         });
 
@@ -1212,15 +1274,28 @@ mod auth_signal_tests {
 
     #[tokio::test]
     async fn flush_failure_returns_error_without_auth_signal() {
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
         let mut writer = FlushWriter { fail_flush: true };
+        let mut auth_tx = Some(tx);
 
-        assert!(flush_login_response_and_signal(&mut writer, Some(tx))
+        assert!(flush_login_response_and_signal(&mut writer, &mut auth_tx)
             .await
             .is_err());
         assert!(
+            auth_tx.is_some(),
+            "flush failure must leave auth_tx unconsumed so caller cleanup completes before signaling closure"
+        );
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ),
+            "auth_rx must not fire Err before caller finishes cleanup and drops auth_tx"
+        );
+        drop(auth_tx);
+        assert!(
             rx.await.is_err(),
-            "flush failure must drop the unsent signal"
+            "dropping auth_tx after cleanup must close auth_rx without signaling success"
         );
     }
 
@@ -3089,6 +3164,137 @@ mod oidc_throttle_tests {
         )
         .await;
         assert!(result.is_ok(), "valid run_id + valid JWT must authenticate");
+    }
+
+    #[tokio::test]
+    async fn oidc_rejects_cross_subject_run_id_supersession() {
+        let (issuer, _stop) = oidc_mock_server();
+        let issuer_url = issuer.clone();
+        let verifier = frp_core::auth::OidcVerifier::new(
+            issuer,
+            "test-audience".into(),
+            false,
+            false,
+            false,
+            false,
+            Vec::new(),
+            None,
+            None,
+        )
+        .await
+        .expect("OidcVerifier against mock");
+        let state = state_with_oidc(verifier);
+
+        let jwt_for = |sub: &str| {
+            sign_hs256(
+                "k1",
+                b"mock-jwks-secret",
+                &serde_json::json!({
+                    "sub": sub,
+                    "exp": 4_102_444_800_u64,
+                    "iss": issuer_url,
+                    "aud": "test-audience",
+                }),
+            )
+        };
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let peer_alice: std::net::SocketAddr = "127.0.0.1:20001".parse().unwrap();
+        let peer_bob: std::net::SocketAddr = "127.0.0.1:20002".parse().unwrap();
+
+        let alice_login = frp_core::msg::Login {
+            version: None,
+            hostname: None,
+            os: None,
+            arch: None,
+            user: Some("alice".into()),
+            run_id: Some("shared-oidc-run".into()),
+            client_id: None,
+            pool_count: Some(0),
+            timestamp: Some(ts),
+            privilege_key: Some(jwt_for("alice-sub")),
+            metas: None,
+            client_spec: None,
+            multiplexer: None,
+        };
+        let (alice_srv, mut alice_cli) = tokio::io::duplex(4096);
+        let state_alice = state.clone();
+        let alice_task = tokio::spawn(async move {
+            crate::control::handle_control_inner(
+                frp_core::transport::IoStream::SshChannel(Box::new(alice_srv)),
+                alice_login,
+                state_alice,
+                Some(peer_alice),
+                None,
+                false,
+                None,
+                false,
+                None,
+                true,
+            )
+            .await;
+        });
+
+        let alice_err = read_login_resp_error(&mut alice_cli).await;
+        assert!(
+            alice_err.is_empty(),
+            "alice login must succeed, got: {alice_err}"
+        );
+
+        let bob_login = frp_core::msg::Login {
+            version: None,
+            hostname: None,
+            os: None,
+            arch: None,
+            user: Some("bob".into()),
+            run_id: Some("shared-oidc-run".into()),
+            client_id: None,
+            pool_count: Some(0),
+            timestamp: Some(ts),
+            privilege_key: Some(jwt_for("bob-sub")),
+            metas: None,
+            client_spec: None,
+            multiplexer: None,
+        };
+        let (bob_srv, mut bob_cli) = tokio::io::duplex(4096);
+        crate::control::handle_control_inner(
+            frp_core::transport::IoStream::SshChannel(Box::new(bob_srv)),
+            bob_login,
+            state.clone(),
+            Some(peer_bob),
+            None,
+            false,
+            None,
+            false,
+            None,
+            true,
+        )
+        .await;
+
+        let bob_err = read_login_resp_error(&mut bob_cli).await;
+        assert!(
+            bob_err.contains("different OIDC subject") || bob_err.contains("another subject"),
+            "cross-subject run_id supersession must fail, got: {bob_err}"
+        );
+
+        // Original owner remains registered under alice-sub and alive.
+        {
+            let subjects = state.oidc.subjects.read().await;
+            assert_eq!(
+                subjects.get("shared-oidc-run").map(|(s, _)| s.as_str()),
+                Some("alice-sub")
+            );
+        }
+        assert!(
+            !alice_task.is_finished(),
+            "alice's live control must NOT be superseded by bob"
+        );
+
+        alice_task.abort();
+        let _ = alice_task.await;
     }
 }
 

@@ -1205,9 +1205,15 @@ pub async fn xtcp_p2p_connect_quic_session_with_params(
         // Provider = QUIC server: self-signed TLS, accept one connection.
         let tls_config = crate::transport::generate_self_signed_tls_config()
             .map_err(|e| format!("generate self-signed TLS config: {e}"))?;
-        crate::quic::quic_accept_on_socket(std_socket, tls_config, params)
-            .await
-            .map_err(|e| format!("QUIC accept: {e}"))?
+        crate::quic::quic_accept_on_socket(
+            std_socket,
+            tls_config,
+            params,
+            peer_addr,
+            std::time::Duration::from_millis(timeout_ms.max(1)),
+        )
+        .await
+        .map_err(|e| format!("QUIC accept: {e}"))?
     } else {
         // Visitor = QUIC client: dial (InsecureSkipVerify) without opening a
         // phantom stream (Go `QUICTunnelSession.Init` dials only).

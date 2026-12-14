@@ -20,7 +20,7 @@
 #   checked — an out-of-tree token names a file this tree does not
 #   contain, so pinning it would forbid citing Go frp by
 #   `file:line`, which this repo's own convention requires.
-#   pins: checked=613 weak=122 ambiguous=2 excluded=101 foreign_reported=1128 spaced_reported=0 skipped_large=0 skipped_binary=0 weak_set=eca991375441c9e8 ambiguous_set=e08cdb48566e6b79 excluded_set=f27a4478973baf34
+#   pins: checked=611 weak=117 ambiguous=1 excluded=101 foreign_reported=1124 spaced_reported=0 skipped_large=0 skipped_binary=0 weak_set=0743e379e3e1463a ambiguous_set=1a668834c8d8f144 excluded_set=f27a4478973baf34
 .github/workflows/ab-matrix.yml	15	17	d3ca8d7588c88a54	c35eb273098ddf0f	absolute	scripts/ab-matrix.sh	.github/workflows/ab-matrix.yml:15-17	32
 .github/workflows/ab-matrix.yml	15	17	d3ca8d7588c88a54	c35eb273098ddf0f	absolute	scripts/ab-measurable-delta.sh	.github/workflows/ab-matrix.yml:15-17	20
 .github/workflows/ci.yml	2485	-	e9765b5fb64124d3	-	absolute	frp-server/src/service.rs	.github/workflows/ci.yml:2485	1542
@@ -335,13 +335,13 @@ frp-core/src/logging.rs	443	-	b586228d2c96d87a	-	absolute	frps/tests/log_complet
 frp-core/src/logging.rs	443	-	b586228d2c96d87a	-	absolute	frps/tests/log_completion.rs	frp-core/src/logging.rs:443	832
 frp-core/src/logging.rs	467	-	e46b9fc201aa016b	-	absolute	frps/tests/log_completion.rs	frp-core/src/logging.rs:467	833
 frp-core/src/msg.rs	694	699	2d3748ed9d43c0a1	981b6bd3b6da21de	absolute	frp-core/tests/protocol_round14.rs	frp-core/src/msg.rs:694-699	198
-frp-core/src/mux.rs	1033	-	e251d04442c20c8a	-	absolute	vendor/yamux/README-FRP-RS.md	frp-core/src/mux.rs:1033	389
-frp-core/src/mux.rs	1110	-	e6e173e9879e8709	-	shorthand	vendor/yamux/README-FRP-RS.md	:1110	390
-frp-core/src/mux.rs	1115	-	1b6cd0adf8673a4a	-	shorthand	vendor/yamux/README-FRP-RS.md	:1115	390
-frp-core/src/mux.rs	1381	-	89690e809ab41daf	-	absolute	vendor/yamux/README-FRP-RS.md	frp-core/src/mux.rs:1381	392
-frp-core/src/mux.rs	1386	-	a04a221663bbe6e2	-	shorthand	vendor/yamux/README-FRP-RS.md	:1386	392
+frp-core/src/mux.rs	1208	-	e251d04442c20c8a	-	absolute	vendor/yamux/README-FRP-RS.md	frp-core/src/mux.rs:1208	389
+frp-core/src/mux.rs	1347	-	d82146cbcbcf67ad	-	shorthand	vendor/yamux/README-FRP-RS.md	:1347	390
+frp-core/src/mux.rs	1351	-	1b6cd0adf8673a4a	-	shorthand	vendor/yamux/README-FRP-RS.md	:1351	390
+frp-core/src/mux.rs	1625	-	89690e809ab41daf	-	absolute	vendor/yamux/README-FRP-RS.md	frp-core/src/mux.rs:1625	392
+frp-core/src/mux.rs	1630	-	a04a221663bbe6e2	-	shorthand	vendor/yamux/README-FRP-RS.md	:1630	392
 frp-core/src/transport/mod.rs	2518	-	ece8f0b0300abc24	-	absolute	frp-core/src/transport/tests.rs	frp-core/src/transport/mod.rs:2518	804
-frp-core/src/transport/websocket.rs	25	-	f9e4dee11859dcee	-	absolute	frp-core/src/mux.rs	frp-core/src/transport/websocket.rs:25	616
+frp-core/src/transport/websocket.rs	25	-	f9e4dee11859dcee	-	absolute	frp-core/src/mux.rs	frp-core/src/transport/websocket.rs:25	704
 frp-core/src/unsafe_features.rs	10	-	3b685bc8a77dc810	-	absolute	docs/developing.md	frp-core/src/unsafe_features.rs:10	2478
 frp-core/src/unsafe_features.rs	10	-	3b685bc8a77dc810	-	absolute	frp-core/src/config/tests.rs	frp-core/src/unsafe_features.rs:10	13401
 frp-core/src/xtcp_p2p.rs	1205	-	0cd02529945984d1	-	absolute	vendor/yamux/README-FRP-RS.md	frp-core/src/xtcp_p2p.rs:1205	394
@@ -358,12 +358,11 @@ frp-server/Cargo.toml	66	-	7beb050a2fe3096c	-	absolute	.github/workflows/ci.yml	
 frp-server/Cargo.toml	66	-	7beb050a2fe3096c	-	absolute	docs/developing.md	frp-server/Cargo.toml:66	1082
 frp-server/src/control/bridge.rs	373	-	574cd08384c40fbb	-	absolute	docs/developing.md	frp-server/src/control/bridge.rs:373	470
 frp-server/src/control/bridge/assign.rs	147	-	81789487472f29e5	-	absolute	docs/developing.md	frp-server/src/control/bridge/assign.rs:147	469
+frp-server/src/control/login.rs	1012	-	8aa5c0bc253b0a26	-	absolute	frp-server/src/service.rs	frp-server/src/control/login.rs:1012	1318
 frp-server/src/control/login.rs	302	-	ad991b5380f15db1	-	absolute	frp-server/tests/http_plugin.rs	frp-server/src/control/login.rs:302	297
 frp-server/src/control/login.rs	386	-	b6948e8a2ed7a833	-	shorthand	frp-server/tests/http_plugin.rs	:386	300
 frp-server/src/control/login.rs	440	-	c2d161844e415cc6	-	shorthand	frp-server/tests/http_plugin.rs	:440	299
-frp-server/src/control/login.rs	648	671	ba5ec51d07a4ac0e	e3b0c44298fc1c14	absolute	frp-core/tests/v2_handshake_round14.rs	frp-server/src/control/login.rs:648-671	74
-frp-server/src/control/login.rs	680	-	f9d789946eb28276	-	absolute	frp-server/src/ssh_gateway/tests.rs	frp-server/src/control/login.rs:680	162
-frp-server/src/control/login.rs	949	-	985045f1c0578a8d	-	absolute	frp-server/src/service.rs	frp-server/src/control/login.rs:949	1318
+frp-server/src/control/login.rs	965	981	73668ab261053792	d711da9357ff65c6	absolute	frp-core/tests/v2_handshake_round14.rs	frp-server/src/control/login.rs:965-981	74
 frp-server/src/control/login/auth.rs	121	126	afac263eee718a25	e9a525627fb6ff55	absolute	frp-server/src/control/login/login_order_tests.rs	frp-server/src/control/login/auth.rs:121-126	143
 frp-server/src/control/login/auth.rs	332	372	0cd8898007aed5a2	f9e25484e39b9021	absolute	frp-server/src/service.rs	frp-server/src/control/login/auth.rs:332-372	1256
 frp-server/src/control/login/auth.rs	414	-	22e93c8f1f75df32	-	absolute	frp-server/src/control/login/login_order_tests.rs	frp-server/src/control/login/auth.rs:414	277
@@ -371,20 +370,18 @@ frp-server/src/control/login/auth.rs	415	428	31c95f9f6f5d5651	533289851aa2b052	a
 frp-server/src/control/login/throttle.rs	58	-	2ebe67a34c35c783	-	absolute	frp-server/src/control/login/login_order_tests.rs	frp-server/src/control/login/throttle.rs:58	200
 frp-server/src/control/login/throttle.rs	58	-	2ebe67a34c35c783	-	absolute	frp-server/src/control/login/login_order_tests.rs	frp-server/src/control/login/throttle.rs:58	208
 frp-server/src/control/login/throttle.rs	91	-	ee5acfa7bf9f2b89	-	absolute	frp-server/src/ssh_gateway/session.rs	frp-server/src/control/login/throttle.rs:91	432
+frp-server/src/control/login/throttle.rs	91	-	ee5acfa7bf9f2b89	-	absolute	frp-server/src/ssh_gateway/tests.rs	frp-server/src/control/login/throttle.rs:91	162
 frp-server/src/control/nathole.rs	368	-	2160c39f8cd87698	-	absolute	frp-server/src/service.rs	frp-server/src/control/nathole.rs:368	1258
-frp-server/src/control/nathole.rs	437	-	5b2f2283b730192f	-	absolute	frp-server/tests/visitor_allow_users_e2e.rs	frp-server/src/control/nathole.rs:437	8
-frp-server/src/control/nathole.rs	467	-	d16499b7d8ca47d6	-	absolute	frp-server/tests/visitor_allow_users_e2e.rs	frp-server/src/control/nathole.rs:467	11
-frp-server/src/control/nathole.rs	467	-	d16499b7d8ca47d6	-	absolute	frp-server/tests/visitor_allow_users_e2e.rs	frp-server/src/control/nathole.rs:467	61
-frp-server/src/control/nathole.rs	467	-	d16499b7d8ca47d6	-	absolute	frp-server/tests/visitor_allow_users_e2e.rs	frp-server/src/control/nathole.rs:467	685
-frp-server/src/control/nathole.rs	530	-	ff8121770d1fd6b3	-	absolute	frp-server/tests/visitor_allow_users_e2e.rs	frp-server/src/control/nathole.rs:530	12
-frp-server/src/control/nathole.rs	530	-	ff8121770d1fd6b3	-	absolute	frp-server/tests/visitor_allow_users_e2e.rs	frp-server/src/control/nathole.rs:530	669
-frp-server/src/control/nathole.rs	530	-	ff8121770d1fd6b3	-	absolute	frp-server/tests/visitor_allow_users_e2e.rs	frp-server/src/control/nathole.rs:530	68
-frp-server/src/control/nathole.rs	541	-	ff8121770d1fd6b3	-	continuation	frp-server/tests/visitor_allow_users_e2e.rs	541	12
-frp-server/src/control/nathole.rs	541	-	ff8121770d1fd6b3	-	continuation	frp-server/tests/visitor_allow_users_e2e.rs	541	669
-frp-server/src/control/nathole.rs	541	-	ff8121770d1fd6b3	-	continuation	frp-server/tests/visitor_allow_users_e2e.rs	541	68
-frp-server/src/control/nathole.rs	562	-	2160c39f8cd87698	-	shorthand	frp-server/src/service.rs	:562	1259
-frp-server/src/control/pool.rs	803	-	db95f7e5de8e4946	-	absolute	docs/developing.md	frp-server/src/control/pool.rs:803	361
-frp-server/src/control/pool.rs	885	-	7b6b44c8a16a0cd4	-	absolute	frp-server/tests/vhost_http_group.rs	frp-server/src/control/pool.rs:885	426
+frp-server/src/control/nathole.rs	443	-	5b2f2283b730192f	-	absolute	frp-server/tests/visitor_allow_users_e2e.rs	frp-server/src/control/nathole.rs:443	8
+frp-server/src/control/nathole.rs	479	-	d16499b7d8ca47d6	-	absolute	frp-server/tests/visitor_allow_users_e2e.rs	frp-server/src/control/nathole.rs:479	11
+frp-server/src/control/nathole.rs	479	-	d16499b7d8ca47d6	-	absolute	frp-server/tests/visitor_allow_users_e2e.rs	frp-server/src/control/nathole.rs:479	61
+frp-server/src/control/nathole.rs	537	-	ff8121770d1fd6b3	-	absolute	frp-server/tests/visitor_allow_users_e2e.rs	frp-server/src/control/nathole.rs:537	12
+frp-server/src/control/nathole.rs	537	-	ff8121770d1fd6b3	-	absolute	frp-server/tests/visitor_allow_users_e2e.rs	frp-server/src/control/nathole.rs:537	68
+frp-server/src/control/nathole.rs	548	-	ff8121770d1fd6b3	-	continuation	frp-server/tests/visitor_allow_users_e2e.rs	548	12
+frp-server/src/control/nathole.rs	548	-	ff8121770d1fd6b3	-	continuation	frp-server/tests/visitor_allow_users_e2e.rs	548	68
+frp-server/src/control/nathole.rs	569	-	2160c39f8cd87698	-	shorthand	frp-server/src/service.rs	:569	1259
+frp-server/src/control/pool.rs	824	-	db95f7e5de8e4946	-	absolute	docs/developing.md	frp-server/src/control/pool.rs:824	361
+frp-server/src/control/pool.rs	906	-	7b6b44c8a16a0cd4	-	absolute	frp-server/tests/vhost_http_group.rs	frp-server/src/control/pool.rs:906	426
 frp-server/src/control/proxy.rs	108	109	df1dd06ed8ec4e74	04f60c143501e1d9	absolute	docs/developing.md	frp-server/src/control/proxy.rs:108-109	357
 frp-server/src/control/proxy.rs	156	-	8f6bd15bb329814e	-	absolute	docs/developing.md	frp-server/src/control/proxy.rs:156	365
 frp-server/src/control/proxy.rs	408	415	72c211a8d117af42	b32551e9b7f4fc6f	absolute	frp-core/src/config/tests.rs	frp-server/src/control/proxy.rs:408-415	11426
@@ -434,15 +431,16 @@ frp-server/src/dashboard.rs	3171	-	9c65b9b57fb64ebf	-	shorthand	frp-server/tests
 frp-server/src/dashboard.rs	3184	-	5c821f00d98f4219	-	absolute	frp-server/tests/common/mod.rs	frp-server/src/dashboard.rs:3184	869
 frp-server/src/dashboard.rs	752	-	a89c5c6a8dc0eba2	-	absolute	docs/developing.md	frp-server/src/dashboard.rs:752	239
 frp-server/src/dashboard.rs	755	-	cb1dc9fc515c6aa1	-	shorthand	docs/developing.md	:755	239
-frp-server/src/handlers/dispatch.rs	212	-	de3368202d2c5024	-	absolute	frp-server/tests/visitor_allow_users_e2e.rs	frp-server/src/handlers/dispatch.rs:212	7
-frp-server/src/handlers/dispatch.rs	455	473	a92673d0a15d6c0b	4449ec607fc54c71	absolute	frp-server/tests/visitor_allow_users_e2e.rs	frp-server/src/handlers/dispatch.rs:455-473	13
-frp-server/src/handlers/dispatch.rs	455	473	a92673d0a15d6c0b	4449ec607fc54c71	absolute	frp-server/tests/visitor_allow_users_e2e.rs	frp-server/src/handlers/dispatch.rs:455-473	743
-frp-server/src/handlers/dispatch.rs	552	-	b153c83bb0f57256	-	shorthand	frp-server/src/service.rs	:552	1257
-frp-server/src/handlers/dispatch.rs	586	599	e96c94fda5540b6e	e43efacf0b8e09cd	absolute	frp-server/tests/visitor_allow_users_e2e.rs	frp-server/src/handlers/dispatch.rs:586-599	14
-frp-server/src/handlers/dispatch.rs	586	599	e96c94fda5540b6e	e43efacf0b8e09cd	shorthand	frp-server/tests/visitor_allow_users_e2e.rs	:586-599	743
-frp-server/src/handlers/dispatch.rs	68	-	b153c83bb0f57256	-	absolute	frp-server/src/service.rs	frp-server/src/handlers/dispatch.rs:68	1257
-frp-server/src/handlers/transport.rs	1672	-	c6a8bd377e839231	-	absolute	frp-server/src/handlers/transport.rs	frp-server/src/handlers/transport.rs:1672	1573
-frp-server/src/handlers/transport.rs	229	-	21a5b9cde656d99c	-	absolute	frp-server/src/handlers/transport.rs	frp-server/src/handlers/transport.rs:229	20
+frp-server/src/handlers/dispatch.rs	225	-	de3368202d2c5024	-	absolute	frp-server/tests/visitor_allow_users_e2e.rs	frp-server/src/handlers/dispatch.rs:225	306
+frp-server/src/handlers/dispatch.rs	225	-	de3368202d2c5024	-	absolute	frp-server/tests/visitor_allow_users_e2e.rs	frp-server/src/handlers/dispatch.rs:225	7
+frp-server/src/handlers/dispatch.rs	475	493	a92673d0a15d6c0b	4449ec607fc54c71	absolute	frp-server/tests/visitor_allow_users_e2e.rs	frp-server/src/handlers/dispatch.rs:475-493	13
+frp-server/src/handlers/dispatch.rs	475	493	a92673d0a15d6c0b	4449ec607fc54c71	absolute	frp-server/tests/visitor_allow_users_e2e.rs	frp-server/src/handlers/dispatch.rs:475-493	757
+frp-server/src/handlers/dispatch.rs	589	-	b153c83bb0f57256	-	shorthand	frp-server/src/service.rs	:589	1257
+frp-server/src/handlers/dispatch.rs	613	621	a1e946a7493c9b10	e43efacf0b8e09cd	absolute	frp-server/tests/visitor_allow_users_e2e.rs	frp-server/src/handlers/dispatch.rs:613-621	14
+frp-server/src/handlers/dispatch.rs	613	621	a1e946a7493c9b10	e43efacf0b8e09cd	shorthand	frp-server/tests/visitor_allow_users_e2e.rs	:613-621	757
+frp-server/src/handlers/dispatch.rs	84	-	b153c83bb0f57256	-	absolute	frp-server/src/service.rs	frp-server/src/handlers/dispatch.rs:84	1257
+frp-server/src/handlers/transport.rs	1644	-	c6a8bd377e839231	-	absolute	frp-server/src/handlers/transport.rs	frp-server/src/handlers/transport.rs:1644	1545
+frp-server/src/handlers/transport.rs	243	-	21a5b9cde656d99c	-	absolute	frp-server/src/handlers/transport.rs	frp-server/src/handlers/transport.rs:243	20
 frp-server/src/handlers/transport.rs	671	-	a5e8fea2069641bb	-	absolute	frp-server/tests/server_protocol.rs	frp-server/src/handlers/transport.rs:671	753
 frp-server/src/handlers/transport.rs	671	-	a5e8fea2069641bb	-	absolute	frp-server/tests/slowloris.rs	frp-server/src/handlers/transport.rs:671	302
 frp-server/src/plugin/http.rs	110	114	83ec21160630267f	06d167faa256f147	absolute	frp-server/src/service/tasks.rs	frp-server/src/plugin/http.rs:110-114	275
@@ -472,8 +470,8 @@ frp-server/src/service.rs	843	846	11314c6e379da4e8	b6b6dd57808b71c7	absolute	frp
 frp-server/src/service.rs	843	846	11314c6e379da4e8	b6b6dd57808b71c7	absolute	frps/tests/cli_exit_codes.rs	frp-server/src/service.rs:843-846	1154
 frp-server/src/service.rs	843	846	11314c6e379da4e8	b6b6dd57808b71c7	absolute	frps/tests/cli_exit_codes.rs	frp-server/src/service.rs:843-846	565
 frp-server/src/service.rs	982	-	53c310b95373c046	-	shorthand	frp-server/tests/server_protocol.rs	:982	679
-frp-server/src/service/listeners.rs	1152	-	f1559ea3e3e6d9ba	-	absolute	frp-server/tests/vhost_https_sni.rs	frp-server/src/service/listeners.rs:1152	18
-frp-server/src/service/listeners.rs	333	842	d40f8949da981d8a	d10b36aa74a59bcf	absolute	CLAUDE.md	frp-server/src/service/listeners.rs:333-842	190
+frp-server/src/service/listeners.rs	1159	-	7bcb2bb332bc5f74	-	absolute	frp-server/tests/vhost_https_sni.rs	frp-server/src/service/listeners.rs:1159	18
+frp-server/src/service/listeners.rs	319	821	d40f8949da981d8a	d10b36aa74a59bcf	absolute	CLAUDE.md	frp-server/src/service/listeners.rs:319-821	190
 frp-server/src/ssh_gateway/args.rs	163	-	6259e6f69cdc367a	-	absolute	docs/developing.md	frp-server/src/ssh_gateway/args.rs:163	250
 frp-server/src/ssh_gateway/args.rs	296	-	3fe2fc211efa85e3	-	absolute	docs/developing.md	frp-server/src/ssh_gateway/args.rs:296	244
 frp-server/src/ssh_gateway/args.rs	335	469	47052f2fbf3be8c7	358ba3f2223784d8	absolute	docs/developing.md	frp-server/src/ssh_gateway/args.rs:335-469	245
@@ -484,9 +482,9 @@ frp-server/src/state.rs	312	-	3d951b591cc4db05	-	absolute	docs/architecture.md	f
 frp-server/src/state.rs	344	-	e92677c5aa9585e3	-	absolute	docs/developing.md	frp-server/src/state.rs:344	408
 frp-server/src/tcpmux.rs	46	-	ddf64e37a6476ed7	-	absolute	docs/developing.md	frp-server/src/tcpmux.rs:46	340
 frp-server/src/tcpmux.rs	46	-	ddf64e37a6476ed7	-	absolute	docs/developing.md	frp-server/src/tcpmux.rs:46	425
-frp-server/src/tcpmux.rs	686	-	16ce323110aea37d	-	absolute	docs/architecture.md	frp-server/src/tcpmux.rs:686	914
-frp-server/src/tcpmux.rs	701	-	64f52e3c0e73ce7a	-	shorthand	docs/architecture.md	:701	914
-frp-server/src/tcpmux.rs	735	-	eeda7a21f4350fd6	-	absolute	docs/architecture.md	frp-server/src/tcpmux.rs:735	934
+frp-server/src/tcpmux.rs	689	-	16ce323110aea37d	-	absolute	docs/architecture.md	frp-server/src/tcpmux.rs:689	914
+frp-server/src/tcpmux.rs	704	-	64f52e3c0e73ce7a	-	shorthand	docs/architecture.md	:704	914
+frp-server/src/tcpmux.rs	738	-	eeda7a21f4350fd6	-	absolute	docs/architecture.md	frp-server/src/tcpmux.rs:738	934
 frp-server/src/vhost.rs	136	-	752b2da5acdbe137	-	absolute	docs/config.md	frp-server/src/vhost.rs:136	37
 frp-server/src/vhost.rs	136	-	752b2da5acdbe137	-	absolute	frp-core/src/cli/flag_tables.rs	frp-server/src/vhost.rs:136	140
 frp-server/src/vhost.rs	192	-	0002a5e2948a13c7	-	shorthand	docs/config.md	:192	37
@@ -631,6 +629,6 @@ vendor/yamux/src/connection.rs	183	-	01846589e610cd4d	-	shorthand	vendor/yamux/R
 vendor/yamux/src/connection.rs	240	-	fe141fed83051941	-	absolute	vendor/yamux/README-FRP-RS.md	vendor/yamux/src/connection.rs:240	384
 vendor/yamux/src/connection.rs	606	-	1d0557bbcd66a8dd	-	absolute	vendor/yamux/README-FRP-RS.md	vendor/yamux/src/connection.rs:606	406
 vendor/yamux/src/connection.rs	612	-	03f56bb2a892c08d	-	absolute	vendor/yamux/README-FRP-RS.md	vendor/yamux/src/connection.rs:612	403
-vendor/yamux/src/connection/stream.rs	416	417	8847dffa3adf3289	7bc51246578e3270	absolute	frp-core/src/mux.rs	vendor/yamux/src/connection/stream.rs:416-417	686
+vendor/yamux/src/connection/stream.rs	416	417	8847dffa3adf3289	7bc51246578e3270	absolute	frp-core/src/mux.rs	vendor/yamux/src/connection/stream.rs:416-417	774
 vendor/yamux/src/frame/io.rs	125	141	408c1be44b6ee5b2	bde8bbf097f3f220	absolute	vendor/yamux/README-FRP-RS.md	vendor/yamux/src/frame/io.rs:125-141	404
 vendor/yamux/src/lib.rs	100	116	a6121a1bfd7e24d6	d10b36aa74a59bcf	absolute	vendor/yamux/README-FRP-RS.md	vendor/yamux/src/lib.rs:100-116	408
