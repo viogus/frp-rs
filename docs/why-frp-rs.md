@@ -90,7 +90,7 @@ Saying this plainly is part of the pitch:
   container for it. If you want the well-trodden path, use Go frp.
 - **A single maintainer.** No second person currently reviews a protocol change.
 - **No third-party security audit.** The audits under `docs/` are self-run.
-- **`rustls`, `yamux` and `russh` are vendored**, so `cargo update` does not bring
+- **`rustls` and `yamux` are vendored**, so `cargo update` does not bring
   their security releases; that check is manual and lives in the
   [pre-release checklist](developing.md#pre-release-checklist).
 - **`panic = "abort"`** means a panic takes down that frps process and every proxy
@@ -165,7 +165,7 @@ cargo build --release -p frps -p frpc --no-default-features --features micro
 - **生态、文档、社区、交叉编译：Go frp 全胜。** Rust 交叉编译确实痛苦——本仓库为此提供了 `zigbuild` 容器。想走最好走的路，就用 Go frp。
 - **只有一位维护者。** 目前没有第二个人 review 协议改动。
 - **没有第三方安全审计。** `docs/` 下的审计均为自审。
-- **`rustls`、`yamux`、`russh` 是 vendored**，`cargo update` 不会带来它们的安全更新；该检查是人工的，列在[发布前检查清单](developing.md#pre-release-checklist)。
+- **`rustls`、`yamux` 是 vendored**，`cargo update` 不会带来它们的安全更新；该检查是人工的，列在[发布前检查清单](developing.md#pre-release-checklist)。
 - **`panic = "abort"`**：一次 panic 会带走该 frps 进程及其上所有代理。这是测量后有意选择的（unwind 会让 frpc 体积 +17%），但确实是对"按连接隔离故障"的取舍。
 - **"内存安全"不是与 Go 的差异**——Go 同样内存安全。Rust 独有的论据是**无 GC**、**无运行时**、**编译期数据竞争自由**。本节早期版本把内存安全列为差异化卖点，那是不成立的。
 

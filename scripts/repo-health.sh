@@ -2157,7 +2157,6 @@ MEASUREMENT_INPUTS = (
     ('frp-server/benches/nathole.rs', 'f'),      # n_group
     ('vendor/rustls/Cargo.toml', 'f'),           # vendor_version
     ('vendor/yamux/Cargo.toml', 'f'),
-    ('vendor/russh/Cargo.toml', 'f'),
     ('frp-core/src', 'd'),                       # unsafe_counts('frp-core')
     ('frp-vnet/src', 'd'),                       # unsafe_counts('frp-vnet')
 )
@@ -2396,7 +2395,6 @@ def vendor_version(name):
 try:
     v_rustls = vendor_version('rustls')
     v_yamux = vendor_version('yamux')
-    v_russh = vendor_version('russh')
     canon_version = re.search(r'^version\s*=\s*"([^"]+)"',
                               read_required('frp-core/Cargo.toml'), re.M).group(1)
     g_crypto = n_group('frp-core/benches/crypto_bridge.rs')
@@ -2456,10 +2454,7 @@ CLAIMS = [
     # reads from each vendor/<crate>/Cargo.toml.
     ('README.md',              r'\[`rustls`\]\(vendor/rustls/README-FRP-RS\.md\) \| ([0-9.]+)', v_rustls, 'vendor/rustls/Cargo.toml'),
     ('README.md',              r'\[`yamux`\]\(vendor/yamux/README-FRP-RS\.md\) \| ([0-9.]+)', v_yamux, 'vendor/yamux/Cargo.toml'),
-    ('README.md',              r'\[`russh`\]\(vendor/russh/README-FRP-RS\.md\) \| ([0-9.]+)', v_russh, 'vendor/russh/Cargo.toml'),
     ('CLAUDE.md',              r'\*\*Vendored\*\* at `vendor/rustls` ([0-9.]+)', v_rustls, 'vendor/rustls/Cargo.toml'),
-    ('CLAUDE.md',              r'\*\*Vendored\*\* at `vendor/russh` ([0-9.]+)', v_russh, 'vendor/russh/Cargo.toml'),
-    ('CLAUDE.md',              r'SSH feature chain \(russh ([0-9.]+)',     v_russh,    'vendor/russh/Cargo.toml'),
     ('docs/architecture.md',   r'vendors rustls \(([0-9.]+) at',           v_rustls,   'vendor/rustls/Cargo.toml'),
     ('docs/developing.md',     r'\(`([0-9.]+)`, the RUSTSEC-2026-0346',  v_rustls,   'vendor/rustls/Cargo.toml'),
     # The frp-rs-authored vendored notes restate their version several times;
@@ -2478,9 +2473,7 @@ CLAIMS = [
     #   docs/developing.md:3932             — the same crates.io fact
     ('vendor/rustls/README-FRP-RS.md', r'(?:Vendored|vendors|crates\.io)\s+`?rustls`?\s*([0-9]+\.[0-9]+\.[0-9]+)', v_rustls, 'vendor/rustls/Cargo.toml'),
     ('vendor/yamux/README-FRP-RS.md',  r'(?:Vendored|vendors|crates\.io)\s+`?yamux`?\s*([0-9]+\.[0-9]+\.[0-9]+)',  v_yamux,  'vendor/yamux/Cargo.toml'),
-    ('vendor/russh/README-FRP-RS.md',  r'(?:Vendored|vendors|crates\.io)\s+`?russh`?\s*([0-9]+\.[0-9]+\.[0-9]+)',  v_russh,  'vendor/russh/Cargo.toml'),
     ('vendor/yamux/README-FRP-RS.md',  r'^([0-9]+\.[0-9]+\.[0-9]+); the full delta', v_yamux, 'vendor/yamux/Cargo.toml'),
-    ('vendor/russh/README-FRP-RS.md',  r'^([0-9]+\.[0-9]+\.[0-9]+) \(the normalized', v_russh, 'vendor/russh/Cargo.toml'),
     # frp-rs's own version, as restated in prose (the version gate covers the
     # sources + README). These patterns tolerate losing the surrounding markup
     # (backticks/bold) but still pin the sentence: entries pin exact wording by

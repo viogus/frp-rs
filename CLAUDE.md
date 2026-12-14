@@ -176,7 +176,7 @@ not be cited for them.
 | `scripts/compat-test.sh` vs Go frp v0.72.0 | 86 passed, 0 failed |
 | `scripts/protocol-matrix.sh` | 11/11 transport rows move data |
 | Security audit | `cargo audit -D warnings` + `cargo deny --all-features check` before release |
-| Vendored crates | `rustls`, `yamux`, `russh` under `[patch.crates-io]` — **each has an exit condition, see [Vendored crates](README.md#vendored-crates)** |
+| Vendored crates | `rustls`, `yamux` under `[patch.crates-io]` — **each has an exit condition, see [Vendored crates](README.md#vendored-crates)** |
 
 **To update this file's history**: append the round to
 `docs/history/development-log.md`, not here. This file is loaded into every agent
@@ -204,7 +204,7 @@ context and has a 64 KB instruction budget; keep it under ~25 KB.
 - **Cross-compat tests**: `scripts/compat-test.sh` — 86 run_test scenarios + 17 XTCP pairwise scenarios against Go frp v0.72.0 (V2 + KCP+TLS/tcpMux included; `compat.yml` on push, `xtcp-compat.yml` daily on VPS). Subset: `compat-test.sh --test <display-name>`.
 - **Protocol connectivity matrix**: `scripts/protocol-matrix.sh` — e2e throughput across 11 transport rows (tcp/ws/wss/kcp/quic × tls × tcp_mux). `--floors scripts/protocol-matrix.floors` checks ratio vs each run's `tcp-plain` rate in `compat.yml` (`scripts/protocol-matrix.floors.macos` locally on macOS).
 - **Repo invariants**: `scripts/repo-health.sh` mirrors `health` CI — gates version alignment and tracked-file backticked path resolution (excluding point-in-time `CHANGELOG.md`/`TODO.md`/`performance-audit.md`/`docs/refactor-large-modules.md`; see [docs/developing.md § Repository Invariants](docs/developing.md#repository-invariants-repo-healthsh)).
-- **Security audit**: Run `cargo audit -D warnings` and `cargo deny --all-features check` with **no advisory ignores** (`scripts/vendored-advisory-check.sh` rejects `.cargo/audit.toml`; keep `ci.yml` and `deny.toml` synced). All prior ignores retired (`RUSTSEC-2024-0449`, `RUSTSEC-2023-0071`, `RUSTSEC-2026-0194/0195`, `RUSTSEC-2026-0543` in `vendor/russh` 0.65.4 Patch 4).
+- **Security audit**: Run `cargo audit -D warnings` and `cargo deny --all-features check` with **no advisory ignores** (`scripts/vendored-advisory-check.sh` rejects `.cargo/audit.toml`; keep `ci.yml` and `deny.toml` synced). All prior ignores retired (`RUSTSEC-2024-0449`, `RUSTSEC-2023-0071`, `RUSTSEC-2026-0194/0195`, `RUSTSEC-2026-0543` via `russh` `0.66.1` / `russh-util` `0.66.0` dropping `chrono`; the vendored russh fork is retired).
 
 ## Test Coverage Gaps
 
@@ -234,7 +234,7 @@ Pre-approved tech stack. Use these unless strong reason to deviate:
 | Crypto (Go compat) | `aes` (in-tree CFB-128), `md-5` | AES-128-CFB, MD5 — ring lacks these |
 | Crypto (V2 XChaCha20) | `chacha20poly1305` | ring only has ChaCha20 (96-bit nonce), V2 needs XChaCha20 (192-bit) |
 | TLS | `rustls` + `tokio-rustls` + `rustls-platform-verifier` | ring, tls12, native cert verifier. **Vendored** at `vendor/rustls` 0.23.46 (invalid-SNI + deframer `READ_SIZE` patches; remove on ≥0.24, track 0.23.x security releases) |
-| SSH | `russh` | ring backend (NOT aws-lc-rs), features: ring+rsa only. **Vendored** at `vendor/russh` 0.65.4 (4 patches trimming dead key/ppk chains + `russh-util`/`chrono`) |
+| SSH | `russh` | `0.66.1` (crates.io, unvendored): `ring` backend (NOT `aws-lc-rs`), explicit features (`cipher-aes-gcm`, `cipher-aes-ctr`, `kex-dh`, `kex-ecdh`, `kex-mlkem`, `key-ecdsa`, `key-rsa`), `key-encryption` disabled |
 | HTTP client | inline `frp_core::http_client` | hyper + tokio-rustls direct (not reqwest — size-pruned); OIDC + http-proxy + dashboard health use it |
 | HTTP server | `axum` | dashboard, admin auth |
 | WebSocket | manual RFC 6455 framing (in-tree `websocket.rs`; `tokio-tungstenite` removed 2026-08-09) |
@@ -267,7 +267,7 @@ Pre-approved tech stack. Use these unless strong reason to deviate:
 - `webpki-roots` — replaced by `rustls-platform-verifier` (OS trust store; Docker `FROM scratch` ships `/etc/ssl/certs/ca-certificates.crt`)
 - `libc` — active direct dependency (frp-core Linux splice(2), frp-vnet TUN ioctl)
 
-> Note: "banned" means no **direct** dependency. Several remain **transitively** in default `frps` via the SSH feature chain (russh 0.65.4 → ssh-key): `data-encoding`, `sha2`, `hkdf`, `hmac` (plus `lazy_static` via `tracing-subscriber`). Elsewhere in the workspace/lockfile, `base64` enters only via `axum`/dev `rcgen` rather than default `frps`, and `aes-gcm` survives only as an orphaned `Cargo.lock` entry. Direct use stays forbidden.
+> Note: "banned" means no **direct** dependency. Several remain **transitively** in default `frps` via `russh` `0.66.1` (`data-encoding` directly; `sha2`, `sha1`, `hkdf`, `hmac` via `ssh-key`) plus `lazy_static` via `tracing-subscriber`. Elsewhere in the workspace/lockfile, `base64` enters via `axum`/dev `rcgen`/dev `reqwest` (and `hyper-util` with client-proxy features) rather than default `frps`, while `aes-gcm`, `ml-dsa`, `ghash`, `polyval`, and `des` survive only as unactivated optional `Cargo.lock` entries. Direct use stays forbidden.
 
 ## Workspace Dependencies
 

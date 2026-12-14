@@ -242,7 +242,7 @@ async fn test_pubkey_and_none_rejections_do_not_consume_throttle_slots() {
     // `auth_publickey`: russh 0.63+ passes that method a
     // `russh::server::VerifiedPublicKey`, which is `#[non_exhaustive]` and
     // cannot be constructed out-of-tree (and adding a test-only constructor
-    // to the vendored crate is out of scope). The helper is exactly the
+    // to upstream russh is out of scope). The helper is exactly the
     // decision the trait method delegates to, so the D5 pin still covers
     // the pubkey-rejection path. Trait wiring + real pubkey acceptance are
     // covered end-to-end by `frp-server/tests/ssh_gateway.rs`; the R2-F2
@@ -1812,11 +1812,12 @@ fn build_v1_frame_rejects_oversized_proxy_config() {
 
 /// Fabricate a `ChannelId` for the routing-table tests: russh keeps its inner
 /// `u32` private and exposes no constructor, but implements ssh-encoding's
-/// `Decode` and `&[u8]` implements the matching `Reader`.
+/// `Decode` via `Reader::into_decoder`.
 fn test_channel_id(number: u32) -> russh::ChannelId {
-    use russh::keys::ssh_encoding::Decode;
-    let mut bytes: &[u8] = &number.to_be_bytes();
-    russh::ChannelId::decode(&mut bytes).expect("ChannelId decodes from a big-endian u32")
+    use russh::keys::ssh_encoding::{Decode, Reader};
+    let bytes: &[u8] = &number.to_be_bytes();
+    let mut decoder = bytes.into_decoder().expect("slice fits MAX_MSG_SIZE");
+    russh::ChannelId::decode(&mut decoder).expect("ChannelId decodes from a big-endian u32")
 }
 
 /// A peer `CHANNEL_EOF` drops the channel's data sender — the one signal that

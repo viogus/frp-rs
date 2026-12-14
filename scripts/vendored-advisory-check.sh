@@ -3,7 +3,7 @@
 #
 # Why this exists
 # ---------------
-# The workspace vendors `rustls`, `yamux` and `russh` through
+# The workspace vendors `rustls` and `yamux` through
 # `[patch.crates-io]`. A patched (path) crate has no registry source, and both
 # `cargo-deny` and `cargo-audit` drop a package with no crates.io source before
 # the advisory lookup, so a vulnerability in one of those versions is invisible

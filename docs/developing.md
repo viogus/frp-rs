@@ -946,8 +946,8 @@ author. The controls that substitute for a second person are:
 
 - the two-review rule in [§ Review protocol](#review-protocol-mandatory) — which
   requires a *second agent*, not a second look by you;
-- the pre-release checklist item for vendored crates (`vendor/rustls`,
-  `vendor/yamux`, `vendor/russh` under `[patch.crates-io]`), which no tool covers
+- the pre-release checklist item for vendored crates (`vendor/rustls` and
+  `vendor/yamux` under `[patch.crates-io]`), which no tool covers
   because `cargo update` will not pick up upstream security releases for a patched
   crate — that checklist line **is** the control;
 - `scripts/compat-test.sh` against a real Go binary, which is the only evidence of
@@ -3911,7 +3911,7 @@ covered by any gate and are the ones that have actually been missed before.
       `cargo audit -D warnings`
       and `cargo deny --all-features check`.
 - [ ] **Vendored crates — advisory coverage is automated, the re-vendor decision is not.**
-      `[patch.crates-io]` pins `rustls`, `yamux` and `russh`, so **`cargo update`
+      `[patch.crates-io]` pins `rustls` and `yamux`, so **`cargo update`
       will not pick up upstream security releases for them**. Before every release:
       - the `security` job runs `scripts/vendored-advisory-check.sh`, which audits
         the versions pinned in `vendor/*/Cargo.toml` against the advisory DB **out

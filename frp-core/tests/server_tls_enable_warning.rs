@@ -111,7 +111,7 @@ const NEEDLE: &str = "tls_enable has no effect on the server";
 /// The hash is FNV-1a 64, chosen because it is stable by specification: not
 /// `std::hash::DefaultHasher` (its output is explicitly not stable across
 /// releases) and not `sha2` (not a dependency of this crate — it is in
-/// `Cargo.lock` only through the vendored `russh`).
+/// `Cargo.lock` only through `russh`).
 #[cfg(feature = "tls")]
 const TLS_RENDERED_LEN: usize = 433;
 #[cfg(feature = "tls")]

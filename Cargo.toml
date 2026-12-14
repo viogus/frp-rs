@@ -83,7 +83,22 @@ http-body-util = "0.1"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "json", "query", "tracing"] }
 prometheus = { version = "0.14", default-features = false }
 yamux = "0.14"
-russh = { version = "0.65.4", default-features = false, features = ["ring", "rsa"] }
+# Upstream russh 0.66.1: `default-features = false` drops `aws-lc-rs`,
+# `flate2`, `key-encryption` (the dead ssh-key/pkcs8/pkcs5/ppk decryption
+# chain that previously required vendor/russh), legacy `cipher-aes-cbc` /
+# `russh/hash-sha1` (keeping `ssh-key/sha1` via `key-rsa`), and unused `kex-mlkem-nistp` / `key-mldsa`. Explicit features
+# keep modern + standard OpenSSH client compatibility (including `kex-mlkem`
+# so OpenSSH 10+ connects without a post-quantum warning).
+russh = { version = "0.66.1", default-features = false, features = [
+    "ring",
+    "cipher-aes-gcm",
+    "cipher-aes-ctr",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "key-ecdsa",
+    "key-rsa",
+] }
 tokio-util = { version = "0.7", default-features = false }
 h2 = "0.4"
 http = "1"
@@ -124,9 +139,6 @@ rustls = { path = "vendor/rustls" }
 # yamux 0.14.0 with a per-stream RST on inbound stream-cap hits (instead
 # of a session-killing GoAway) — see vendor/yamux/README-FRP-RS.md.
 yamux = { path = "vendor/yamux" }
-# russh 0.65.4 with 4 patches (dead encrypted-key/ppk chains + wasm32
-# russh-util dropped) — see vendor/russh/README-FRP-RS.md.
-russh = { path = "vendor/russh" }
 
 [profile.release]
 opt-level = "z"

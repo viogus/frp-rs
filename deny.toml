@@ -12,9 +12,9 @@ targets = [
 [advisories]
 # All prior ignores retired:
 # - RUSTSEC-2024-0449 (unsafe-libyaml via serde_yaml_ng) → yaml-rust2 0.13
-# - RUSTSEC-2023-0071 (rsa via vendored russh) → russh 0.65.4 / rsa 0.10.0
+# - RUSTSEC-2023-0071 (rsa via russh) → russh >= 0.65.4 / rsa 0.10.0 (unvendored at russh 0.66.1)
 # - RUSTSEC-2026-0194/0195 (quick-xml via pprof/inferno 0.11) → dropped `flamegraph` feature in favor of `frp-core/src/profiling.rs` SVG renderer
-# - RUSTSEC-2026-0543 (chrono via russh-util in vendored russh) → dropped russh-util for in-tree std::time::Instant + tokio::task
+# - RUSTSEC-2026-0543 (chrono via russh-util) → retired via upstream russh 0.66.1 / russh-util 0.66.0 (chrono dropped; vendor/russh removed)
 ignore = []
 
 [licenses]
