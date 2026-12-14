@@ -11,7 +11,7 @@
 # =============================================================================
 set -euo pipefail
 
-VERSION="${1:-0.72.0}"
+VERSION="${1:-0.72.1}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 

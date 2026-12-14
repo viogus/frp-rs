@@ -116,7 +116,7 @@ Feature-surface maintenance policy — which surfaces keep Go parity, which are 
 
 ## Versioning (mandatory)
 
-**frp-rs 自身版本号严格对齐 Go frp 的发布号** —— frp-rs 的版本号 = 当前兼容目标 Go frp 的版本号（当前 `0.72.0`），不搞独立版本演进。Go frp 发布新版本号时，frp-rs 同步 bump 到相同号。以下位置必须保持一致：
+**frp-rs 自身版本号严格对齐 Go frp 的发布号** —— frp-rs 的版本号 = 当前兼容目标 Go frp 的版本号（当前 `0.72.1`），不搞独立版本演进。Go frp 发布新版本号时，frp-rs 同步 bump 到相同号。以下位置必须保持一致：
 
 - 各 crate `Cargo.toml` 的 `version`（`frp-core` / `frp-server` / `frp-client` / `frps` / `frpc`）
 - `frp-core/src/lib.rs` 的 `VERSION` 常量
@@ -148,7 +148,7 @@ a review must refuse to accept — is in
 
 ## Current Health
 
-**Last verified: 2026-12-04 at `e106ca59`.** Round-by-round history is in
+**Last verified: 2026-12-15 at `17891b79`.** Round-by-round history is in
 [`docs/history/development-log.md`](docs/history/development-log.md).
 
 Countable figures are **generated, not hand-maintained** — run
@@ -167,13 +167,13 @@ not be cited for them.
 
 | Metric | State / how to check |
 |--------|----------------------|
-| **Version alignment (mandatory)** | `bash scripts/repo-health.sh` — gate; 5 crates + `VERSION` + download script + README at `0.72.0` (`frp-vnet` `0.1.0`) |
+| **Version alignment (mandatory)** | `bash scripts/repo-health.sh` — gate; 5 crates + `VERSION` + download script + README at `0.72.1` (`frp-vnet` `0.1.0`) |
 | `cargo fmt --all -- --check` | zero diffs |
 | `cargo clippy --workspace --all-targets --all-features -- -D warnings` | zero warnings (pinned toolchain) |
 | `cargo test --workspace --all-features` | must pass (needs an all-features `frps` binary). Pass count and test-function total are runtime/volatile; read "Tests" in `bash scripts/repo-health.sh` |
 | `cargo build --release` | all 4 profiles pass — sizes in [Binary Variants](#binary-variants) |
 | `unsafe` (`repo-health.sh`) | frp-core: 46 blocks + 5 `unsafe fn` + 2 `unsafe impl` (comment-stripped); frp-vnet: 42 blocks — all carry `// SAFETY:` |
-| `scripts/compat-test.sh` vs Go frp v0.72.0 | 86 passed, 0 failed |
+| `scripts/compat-test.sh` vs Go frp v0.72.1 | 86 passed, 0 failed |
 | `scripts/protocol-matrix.sh` | 11/11 transport rows move data |
 | Security audit | `cargo audit -D warnings` + `cargo deny --all-features check` before release |
 | Vendored crates | `rustls`, `yamux` under `[patch.crates-io]` — **each has an exit condition, see [Vendored crates](README.md#vendored-crates)** |
@@ -201,7 +201,7 @@ context and has a 64 KB instruction budget; keep it under ~25 KB.
 - **Integration tests**: KCP real-UDP (`frp-core/tests/kcp.rs`), XTCP hole-punch (`frp-server/tests/xtcp_hole_punch.rs`), plus `frp-server/tests` suites (volatile count in `repo-health.sh`).
 - **Stress tests**: `scripts/stress-test.sh` + `scripts/frp-stress/` (`stress-test.yml` weekly).
 - **Perf baselines**: 4-axis JSONL under `scripts/frp-stress/baselines/` (`throughput-baseline.sh`, `latency-baseline.sh`, `memory-baseline.sh`; manual pre/post data-plane checks; >5% throughput or RTT p99 regression threshold).
-- **Cross-compat tests**: `scripts/compat-test.sh` — 86 run_test scenarios + 17 XTCP pairwise scenarios against Go frp v0.72.0 (V2 + KCP+TLS/tcpMux included; `compat.yml` on push, `xtcp-compat.yml` daily on VPS). Subset: `compat-test.sh --test <display-name>`.
+- **Cross-compat tests**: `scripts/compat-test.sh` — 86 run_test scenarios + 17 XTCP pairwise scenarios against Go frp v0.72.1 (V2 + KCP+TLS/tcpMux included; `compat.yml` on push, `xtcp-compat.yml` daily on VPS). Subset: `compat-test.sh --test <display-name>`.
 - **Protocol connectivity matrix**: `scripts/protocol-matrix.sh` — e2e throughput across 11 transport rows (tcp/ws/wss/kcp/quic × tls × tcp_mux). `--floors scripts/protocol-matrix.floors` checks ratio vs each run's `tcp-plain` rate in `compat.yml` (`scripts/protocol-matrix.floors.macos` locally on macOS).
 - **Repo invariants**: `scripts/repo-health.sh` mirrors `health` CI — gates version alignment and tracked-file backticked path resolution (excluding point-in-time `CHANGELOG.md`/`TODO.md`/`performance-audit.md`/`docs/refactor-large-modules.md`; see [docs/developing.md § Repository Invariants](docs/developing.md#repository-invariants-repo-healthsh)).
 - **Security audit**: Run `cargo audit -D warnings` and `cargo deny --all-features check` with **no advisory ignores** (`scripts/vendored-advisory-check.sh` rejects `.cargo/audit.toml`; keep `ci.yml` and `deny.toml` synced). All prior ignores retired (`RUSTSEC-2024-0449`, `RUSTSEC-2023-0071`, `RUSTSEC-2026-0194/0195`, `RUSTSEC-2026-0543` via `russh` `0.66.1` / `russh-util` `0.66.0` dropping `chrono`; the vendored russh fork is retired).
@@ -245,7 +245,7 @@ Pre-approved tech stack. Use these unless strong reason to deviate:
 | OIDC/JWT | in-tree `frp-core/src/auth/oidc_jwt.rs` | JWS verify on `ring` (HS/RS/PS/ES/EdDSA); replaced `jsonwebtoken` 9.3.1 on 2026-10-30 |
 | Logging | `tracing` + `tracing-subscriber` + `tracing-appender` | env-filter |
 | Error handling | `anyhow` + `thiserror` | |
-| Random | `rand` | 0.10.4 direct; 0.9.5 remains transitively via opt-in `otel` (`opentelemetry_sdk`) and `axum` → `tungstenite` |
+| Random | `rand` | 0.10.5 direct; 0.9.5 remains transitively via opt-in `otel` (`opentelemetry_sdk`) and `axum` → `tungstenite` |
 | Misc | `bytes`, `futures-util`, `tokio-util`, `socket2`, `prometheus` | |
 
 **Removed and banned as direct dependencies** (do not reintroduce without approval):

@@ -11,6 +11,27 @@ User-facing release notes for frp-rs.
 
 ## Unreleased
 
+## v0.72.1 (2026-12-15)
+
+Aligned with upstream Go [`fatedier/frp v0.72.1`](https://github.com/fatedier/frp/releases/tag/v0.72.1), bringing security hardening, `vendor/russh` unvendoring, and the six-batch performance/size release train (`#696`–`#705`).
+
+### Security & Dependencies
+
+- **Go frp v0.72.1 upstream parity & hardening (`#704`):**
+  - HTTP Basic Auth now triggers when either `http_user` or `http_pwd` is configured on `tcpmux` or `vhost` forwarding (`#5654`), verified in constant time.
+  - XTCP/Visitor admission enforces `allow_users` on control-channel `NatHoleVisitor` requests (`#5656`), restricts `NewVisitorConn` and `NatHoleVisitor` proxy types, and uses constant-time `sk_index` lookups.
+  - XTCP QUIC disables connection migration (`#5648`), verifies peer endpoints before and after handshake, and bounds concurrent incoming handshakes.
+  - Server yamux pre-login hardening (`#5653`): bounds unauthenticated streams and handshake duration across accept paths, closes dropped single-stream pre-login sessions promptly, guards OIDC cross-subject `run_id` supersession, preserves QUIC cleanup ordering, and bounds pre-login control writes.
+  - Refreshed `Cargo.lock` dependencies, clearing `RUSTSEC-2026-0662`, `RUSTSEC-2026-0650`, `RUSTSEC-2026-0649`, and `RUSTSEC-2026-0659`.
+- **Retired `vendor/russh` via upstream `russh 0.66.1` (`#705`):** switched SSH gateway support directly to crates.io `russh 0.66.1` / `russh-util 0.66.0` (retiring `chrono` upstream and disabling unreachable encrypted-key/CBC/SHA-1 features while preserving OpenSSH 10+ `mlkem768x25519-sha256` negotiation and picking up fixes for `GHSA-x27v-4rm5-89m6` and `GHSA-x28r-6p66-v6mv`).
+- **Unified platform CA verifier & `FROM scratch` trust bundle (`#703`):** unified OS certificate verification + custom CA fallback across TLS and HTTP clients, bundled system CA roots into `FROM scratch` Docker images, and removed `webpki-roots`.
+- Binary sizes and idle RSS across tiers vs Go frp v0.72.1 are regenerated in [README § Technical Differences vs Go frp](README.md#technical-differences-vs-go-frp).
+
+### Performance, Binary Size & Refactoring
+
+- **Six-batch transport, server & memory optimization train (`#698`–`#703`):** isolated `-p frps`/`-p frpc` release builds, gated `store`, and removed `cfb-mode` (`#698`); idle bridge buffer reclamation, thread-local pool cache, yamux frame coalescing, and clamped WebSocket writes (`#699`); read-first `ProxyManager` health check, `DashMap` group counters & `udp_ports` reverse index, O(k) `by_client` teardown, lock-free/batched metrics, and bounded caches (`#700`); x86/x86_64 8-block parallel AES-128-CFB decrypt and HTTP/2 plugin keep-alive pooling (`#701`); KCP `DialDriverPool`, datagram batch recycling, and fused AVX2/NEON `xor_mul` (`#702`); opt-out-for-`micro` `client-plugins` feature and reduced buffer-pool ceiling on `tiny`/`micro` (`#703`).
+- **Maintenance (`#696`, `#697`):** extracted remaining trailing inline `#[cfg(test)]` modules into sibling test files across six modules (`#697`) and closed resolved KCP/fan-in backlog items (`#696`).
+
 ## v0.72.0 — re-release (2026-11-29)
 
 Supersedes the 2026-11-07 `v0.72.0` build (`75656016`) and the 2026-11-28
