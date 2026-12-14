@@ -156,14 +156,7 @@ impl Service {
                                                     // reading the first message (matches Go frp — Go frpc uses
                                                     // tcp_mux by default over all transports).
                                                     if state.tcp_mux {
-                                                        let mux_cfg = mux::TcpMuxConfig {
-                                                            keepalive_interval: std::time::Duration::from_secs(
-                                                                state.tcp_mux_keepalive.max(1) as u64
-                                                            ),
-                                                            idle_dead_timeout: state.tcp_mux_keepalive_timeout,
-
-                                                        ..Default::default()
-                                                        };
+                                                        let mux_cfg = crate::handlers::server_mux_config(&state);
                                                         match mux::server_mux_iostream(IoStream::Tls(Box::new(tls_stream), addr), &mux_cfg, accept_deadline).await {
                                                             Ok((control_stream, incoming)) => {
                                                                 let mut io = IoStream::Yamux(control_stream);
@@ -240,14 +233,7 @@ impl Service {
                                                 // upgraded stream in yamux before any FRP bytes, so
                                                 // wrap here and run V2/V1 detection on the yamux stream.
                                                 let stream = IoStream::BufferedRead(magic.to_vec(), 0, Box::new(ws));
-                                                let mux_cfg = mux::TcpMuxConfig {
-                                                    keepalive_interval: std::time::Duration::from_secs(
-                                                        state.tcp_mux_keepalive.max(1) as u64
-                                                    ),
-                                                    idle_dead_timeout: state.tcp_mux_keepalive_timeout,
-
-                                                ..Default::default()
-                                                };
+                                                let mux_cfg = crate::handlers::server_mux_config(&state);
                                                 match mux::server_mux_iostream(stream, &mux_cfg, accept_deadline).await {
                                                     Ok((control_stream, incoming)) => {
                                                         let mut io = IoStream::Yamux(control_stream);
@@ -510,14 +496,7 @@ impl Service {
                                                 // After TLS: if tcpMux, wrap in yamux before V2/V1
                                                 // (matching Go frps: TLS accept → yamux → V2/V1 on yamux stream).
                                                 if state.tcp_mux {
-                                                    let mux_cfg = frp_core::mux::TcpMuxConfig {
-                                                        keepalive_interval: std::time::Duration::from_secs(
-                                                            state.tcp_mux_keepalive.max(1) as u64
-                                                        ),
-                                                        idle_dead_timeout: state.tcp_mux_keepalive_timeout,
-
-                                                    ..Default::default()
-                                                    };
+                                                    let mux_cfg = crate::handlers::server_mux_config(&state);
                                                     match frp_core::mux::server_mux_iostream(tls_io, &mux_cfg, accept_deadline).await {
                                                         Ok((control_stream, incoming)) => {
                                                             let mut io = frp_core::transport::IoStream::Yamux(control_stream);
@@ -552,15 +531,15 @@ impl Service {
                                                                     }
                                                                     Ok(Ok(frp_core::msg::FrpMessage::NewWorkConn(nwc))) => {
                                                                         tracing::info!(peer = %peer, run_id = ?nwc.run_id, "KCP TLS+yamux NewWorkConn from {}", peer);
-                                                                        crate::handlers::handle_work_conn_inner(io, nwc, state, false).await;
+                                                                        crate::handlers::handle_work_conn_inner(io, nwc, state, false, Some(&incoming)).await;
                                                                     }
                                                                     Ok(Ok(frp_core::msg::FrpMessage::NewVisitorConn(nvc))) => {
                                                                         tracing::info!(peer = %peer, proxy_name = %nvc.proxy_name, "KCP TLS+yamux NewVisitorConn from {}", peer);
-                                                                        crate::handlers::handle_visitor_conn_inner(io, nvc, state, false, Some(peer)).await;
+                                                                        crate::handlers::handle_visitor_conn_inner(io, nvc, state, false, Some(peer), Some(&incoming)).await;
                                                                     }
                                                                     Ok(Ok(frp_core::msg::FrpMessage::NatHoleVisitor(nhv))) => {
                                                                         tracing::info!(peer = %peer, "KCP TLS+yamux NatHoleVisitor from {}", peer);
-                                                                        crate::handlers::handle_nat_hole_visitor(io, nhv, state, None, false).await;
+                                                                        crate::handlers::handle_nat_hole_visitor(io, nhv, state, None, false, Some(&incoming)).await;
                                                                     }
                                                                     Ok(Ok(other)) => {
                                                                         tracing::warn!(peer = %peer, other = ?other.v1_type_byte(), "Unexpected KCP TLS+yamux message: {:?}", other.v1_type_byte());
@@ -674,15 +653,15 @@ impl Service {
                                                                 }
                                                                 Ok(Ok(frp_core::msg::FrpMessage::NewWorkConn(nwc))) => {
                                                                     tracing::info!(peer = %peer, run_id = ?nwc.run_id, "KCP TLS NewWorkConn from {}", peer);
-                                                                    crate::handlers::handle_work_conn_inner(ctl, nwc, state, false).await;
+                                                                    crate::handlers::handle_work_conn_inner(ctl, nwc, state, false, None).await;
                                                                 }
                                                                 Ok(Ok(frp_core::msg::FrpMessage::NewVisitorConn(nvc))) => {
                                                                     tracing::info!(peer = %peer, proxy_name = %nvc.proxy_name, "KCP TLS NewVisitorConn from {}", peer);
-                                                                    crate::handlers::handle_visitor_conn_inner(ctl, nvc, state, false, Some(peer)).await;
+                                                                    crate::handlers::handle_visitor_conn_inner(ctl, nvc, state, false, Some(peer), None).await;
                                                                 }
                                                                 Ok(Ok(frp_core::msg::FrpMessage::NatHoleVisitor(nhv))) => {
                                                                     tracing::info!(peer = %peer, "KCP TLS NatHoleVisitor from {}", peer);
-                                                                    crate::handlers::handle_nat_hole_visitor(ctl, nhv, state, None, false).await;
+                                                                    crate::handlers::handle_nat_hole_visitor(ctl, nhv, state, None, false, None).await;
                                                                 }
                                                                 Ok(Ok(other)) => {
                                                                     tracing::warn!(other = ?other.v1_type_byte(), "Unexpected KCP TLS message: {:?}", other.v1_type_byte());
@@ -722,14 +701,7 @@ impl Service {
                                             // Replay the 7 bytes consumed by magic check —
                                             // they are part of the yamux SYN header.
                                             let stream = frp_core::transport::IoStream::BufferedRead(magic.to_vec(), 0, Box::new(ctl));
-                                            let mux_cfg = frp_core::mux::TcpMuxConfig {
-                                                keepalive_interval: std::time::Duration::from_secs(
-                                                    state.tcp_mux_keepalive.max(1) as u64
-                                                ),
-                                                idle_dead_timeout: state.tcp_mux_keepalive_timeout,
-
-                                            ..Default::default()
-                                            };
+                                            let mux_cfg = crate::handlers::server_mux_config(&state);
                                             match frp_core::mux::server_mux_iostream(stream, &mux_cfg, accept_deadline).await {
                                                 Ok((control_stream, incoming)) => {
                                                     let mut io = frp_core::transport::IoStream::Yamux(control_stream);
@@ -765,15 +737,15 @@ impl Service {
                                                             }
                                                             Ok(Ok(frp_core::msg::FrpMessage::NewWorkConn(nwc))) => {
                                                                 tracing::info!(peer = %peer, run_id = ?nwc.run_id, "KCP yamux NewWorkConn from {}", peer);
-                                                                crate::handlers::handle_work_conn_inner(io, nwc, state, false).await;
+                                                                crate::handlers::handle_work_conn_inner(io, nwc, state, false, Some(&incoming)).await;
                                                             }
                                                             Ok(Ok(frp_core::msg::FrpMessage::NewVisitorConn(nvc))) => {
                                                                 tracing::info!(peer = %peer, proxy_name = %nvc.proxy_name, "KCP yamux NewVisitorConn from {}", peer);
-                                                                crate::handlers::handle_visitor_conn_inner(io, nvc, state, false, Some(peer)).await;
+                                                                crate::handlers::handle_visitor_conn_inner(io, nvc, state, false, Some(peer), Some(&incoming)).await;
                                                             }
                                                             Ok(Ok(frp_core::msg::FrpMessage::NatHoleVisitor(nhv))) => {
                                                                 tracing::info!(peer = %peer, "KCP yamux NatHoleVisitor from {}", peer);
-                                                                crate::handlers::handle_nat_hole_visitor(io, nhv, state, None, false).await;
+                                                                crate::handlers::handle_nat_hole_visitor(io, nhv, state, None, false, Some(&incoming)).await;
                                                             }
                                                             Ok(Ok(other)) => {
                                                                 tracing::warn!(peer = %peer, other = ?other.v1_type_byte(), "Unexpected KCP yamux message: {:?}", other.v1_type_byte());
@@ -803,15 +775,15 @@ impl Service {
                                                 }
                                                 Ok(Ok(frp_core::msg::FrpMessage::NewWorkConn(nwc))) => {
                                                     tracing::info!(peer = %peer, run_id = ?nwc.run_id, "KCP NewWorkConn from {}", peer);
-                                                    crate::handlers::handle_work_conn_inner(ctl, nwc, state, false).await;
+                                                    crate::handlers::handle_work_conn_inner(ctl, nwc, state, false, None).await;
                                                 }
                                                 Ok(Ok(frp_core::msg::FrpMessage::NewVisitorConn(nvc))) => {
                                                     tracing::info!(peer = %peer, proxy_name = %nvc.proxy_name, "KCP NewVisitorConn from {}", peer);
-                                                    crate::handlers::handle_visitor_conn_inner(ctl, nvc, state, false, Some(peer)).await;
+                                                    crate::handlers::handle_visitor_conn_inner(ctl, nvc, state, false, Some(peer), None).await;
                                                 }
                                                 Ok(Ok(frp_core::msg::FrpMessage::NatHoleVisitor(nhv))) => {
                                                     tracing::info!(peer = %peer, "KCP NatHoleVisitor from {}", peer);
-                                                    crate::handlers::handle_nat_hole_visitor(ctl, nhv, state, None, false).await;
+                                                    crate::handlers::handle_nat_hole_visitor(ctl, nhv, state, None, false, None).await;
                                                 }
                                                 Ok(Ok(other)) => {
                                                     tracing::warn!(other = ?other.v1_type_byte(), "Unexpected KCP message: {:?}", other.v1_type_byte());

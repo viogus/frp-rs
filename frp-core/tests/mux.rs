@@ -769,3 +769,295 @@ async fn stream_graceful_shutdown_delivers_clean_eof_and_session_survives() {
         .expect("second payload plus its EOF");
     assert_eq!(&buf, b"still alive");
 }
+
+#[tokio::test]
+async fn pre_login_stream_limit_allows_two_and_closes_on_third() {
+    let server_cfg = TcpMuxConfig {
+        keepalive_interval: Duration::from_secs(60),
+        pre_login_gate: Some((2, Duration::from_secs(30))),
+        ..Default::default()
+    };
+    let (mut server_control, mut incoming, mut client_control, session) =
+        connected_mux_pair(mux_config(Duration::from_secs(60)), server_cfg).await;
+
+    // Stream #1 (control) is already accepted; stream #2 is within the
+    // pre-login cap of 2 and must be accepted cleanly.
+    let mut s2 = tokio::time::timeout(Duration::from_secs(2), session.open_stream())
+        .await
+        .expect("open stream #2")
+        .expect("stream #2 must succeed");
+    s2.write_all(b"s2").await.expect("write stream #2");
+    s2.flush().await.expect("flush stream #2");
+
+    let mut srv_s2 = tokio::time::timeout(Duration::from_secs(2), incoming.recv())
+        .await
+        .expect("accept stream #2")
+        .expect("session stays open on stream #2");
+    let mut buf = [0u8; 2];
+    srv_s2.read_exact(&mut buf).await.expect("read s2");
+    assert_eq!(&buf, b"s2");
+
+    // Stream #3 before Login/disarm exceeds the pre-login cap (2) and must
+    // tear down the entire yamux session.
+    if let Ok(Some(mut s3)) =
+        tokio::time::timeout(Duration::from_secs(2), session.open_stream()).await
+    {
+        let _ = s3.write_all(b"s3").await;
+        let _ = s3.flush().await;
+    }
+
+    let next = tokio::time::timeout(Duration::from_secs(2), incoming.recv())
+        .await
+        .expect("incoming.recv must resolve when session closes");
+    assert!(
+        next.is_none(),
+        "3rd pre-login stream must close the yamux session instead of queuing"
+    );
+
+    // Control stream must also observe EOF/error because the session dropped.
+    let mut ctl_buf = [0u8; 1];
+    let closed = tokio::time::timeout(Duration::from_secs(2), async {
+        match server_control.read(&mut ctl_buf).await {
+            Ok(0) | Err(_) => true,
+            Ok(_) => false,
+        }
+    })
+    .await
+    .expect("server_control read after close");
+    assert!(closed, "server control stream must close with the session");
+    let _ = client_control.write_all(b"x").await;
+}
+
+#[tokio::test]
+async fn pre_login_timeout_closes_unauthenticated_session() {
+    let server_cfg = TcpMuxConfig {
+        keepalive_interval: Duration::from_secs(60),
+        pre_login_gate: Some((2, Duration::from_millis(200))),
+        ..Default::default()
+    };
+    let (mut server_control, mut incoming, mut client_control, session) =
+        connected_mux_pair(mux_config(Duration::from_secs(60)), server_cfg).await;
+
+    // Even if stream #1 exchanges traffic, staying unauthenticated past the
+    // pre-login timeout must close the session promptly.
+    server_control
+        .write_all(b"pong")
+        .await
+        .expect("write control");
+    server_control.flush().await.expect("flush control");
+
+    let closed_incoming = tokio::time::timeout(Duration::from_secs(2), incoming.recv())
+        .await
+        .expect("pre-login timeout must close incoming within 2s");
+    assert!(
+        closed_incoming.is_none(),
+        "unauthenticated session must close after pre_login_timeout"
+    );
+
+    // Wait for the client mux driver to observe the server EOF on the control
+    // stream before checking `session.open_stream().await.is_none()` (otherwise
+    // an un-polled local `poll_new_outbound` could race ahead of peer close).
+    let mut ctl_buf = [0u8; 16];
+    let client_eof = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match client_control.read(&mut ctl_buf).await {
+                Ok(0) | Err(_) => return true,
+                Ok(_) => continue,
+            }
+        }
+    })
+    .await
+    .expect("client_control must observe EOF within 2s");
+    assert!(client_eof);
+    assert!(
+        session.open_stream().await.is_none(),
+        "client open_stream must fail once server closes pre-login session"
+    );
+}
+
+#[tokio::test]
+async fn mark_logged_in_lifts_stream_limit_and_timeout() {
+    let server_cfg = TcpMuxConfig {
+        keepalive_interval: Duration::from_secs(60),
+        pre_login_gate: Some((2, Duration::from_millis(200))),
+        ..Default::default()
+    };
+    let (_server_control, mut incoming, _client_control, session) =
+        connected_mux_pair(mux_config(Duration::from_secs(60)), server_cfg).await;
+
+    incoming.mark_logged_in();
+
+    // Sleep well past the 200ms pre-login timeout — session must remain alive.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    for i in 2..=5u8 {
+        let mut s = tokio::time::timeout(Duration::from_secs(2), session.open_stream())
+            .await
+            .expect("open_stream post-login")
+            .expect("session must stay alive post-login");
+        s.write_all(&[i]).await.expect("write stream");
+        s.flush().await.expect("flush stream");
+
+        let mut srv_s = tokio::time::timeout(Duration::from_secs(2), incoming.recv())
+            .await
+            .expect("accept post-login stream")
+            .expect("incoming must stay open");
+        let mut b = [0u8; 1];
+        srv_s.read_exact(&mut b).await.expect("read byte");
+        assert_eq!(b, [i]);
+    }
+}
+
+#[tokio::test]
+async fn disarm_pre_login_timeout_survives_timeout_but_rejects_extra_stream() {
+    let server_cfg = TcpMuxConfig {
+        keepalive_interval: Duration::from_secs(60),
+        pre_login_gate: Some((2, Duration::from_millis(200))),
+        ..Default::default()
+    };
+    let (mut server_control, mut incoming, mut client_control, session) =
+        connected_mux_pair(mux_config(Duration::from_secs(60)), server_cfg).await;
+
+    incoming.disarm_pre_login_timeout();
+
+    // Sleep past the 200ms pre-login timeout — single-stream auth must not
+    // be reaped by the timer.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    // Stream #1 must remain usable past the disarmed pre-login timeout.
+    client_control
+        .write_all(b"s1")
+        .await
+        .expect("write stream #1 after timeout");
+    client_control.flush().await.expect("flush stream #1");
+    let mut buf = [0u8; 2];
+    tokio::time::timeout(Duration::from_secs(2), server_control.read_exact(&mut buf))
+        .await
+        .expect("read s1 timeout")
+        .expect("read s1 after disarm");
+    assert_eq!(&buf, b"s1");
+
+    // Any extra inbound stream (#2+) on a single-stream session must
+    // immediately close the session, even while `incoming` is still alive.
+    if let Ok(Some(mut s2)) =
+        tokio::time::timeout(Duration::from_secs(2), session.open_stream()).await
+    {
+        let _ = s2.write_all(b"s2").await;
+        let _ = s2.flush().await;
+    }
+    let next = tokio::time::timeout(Duration::from_secs(2), incoming.recv())
+        .await
+        .expect("incoming.recv must resolve on 2nd stream close");
+    assert!(
+        next.is_none(),
+        "2nd stream must close single-stream session immediately"
+    );
+}
+
+#[tokio::test]
+async fn disarm_pre_login_timeout_drains_and_closes_when_first_stream_drops() {
+    let server_cfg = TcpMuxConfig {
+        keepalive_interval: Duration::from_secs(60),
+        idle_dead_timeout: Some(Duration::ZERO),
+        pre_login_gate: Some((2, Duration::from_millis(200))),
+        ..Default::default()
+    };
+    let (mut server_control, incoming, mut client_control, session) =
+        connected_mux_pair(mux_config(Duration::from_secs(60)), server_cfg).await;
+
+    incoming.disarm_pre_login_timeout();
+    drop(incoming);
+
+    // Simulate sending a final rejection or response on stream #1 and then
+    // dropping stream #1 (or finishing a visitor tunnel). The session must
+    // flush queued bytes and close immediately rather than leaking the TCP FD
+    // with `idle_dead_timeout = Some(Duration::ZERO)`.
+    server_control
+        .write_all(b"reject-or-final")
+        .await
+        .expect("write final payload");
+    server_control.flush().await.expect("flush final payload");
+    drop(server_control);
+
+    let mut received = Vec::new();
+    let mut buf = [0u8; 64];
+    tokio::time::timeout(Duration::from_millis(500), async {
+        loop {
+            match client_control.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => received.extend_from_slice(&buf[..n]),
+                Err(e) => panic!("unexpected read error before EOF: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("client must read final payload and EOF when single stream drops");
+    assert_eq!(received.as_slice(), b"reject-or-final");
+
+    // Outer yamux session must terminate passively without opening a 2nd stream.
+    tokio::time::timeout(Duration::from_millis(500), session.closed())
+        .await
+        .expect("outer yamux session must close passively after single stream drops");
+    assert!(session.is_closed());
+}
+
+#[tokio::test]
+async fn pre_login_drop_closes_session_immediately() {
+    let server_cfg = TcpMuxConfig {
+        keepalive_interval: Duration::from_secs(30),
+        pre_login_gate: Some((2, Duration::from_secs(30))),
+        ..Default::default()
+    };
+    let (_server_control, incoming, mut client_control, _session) =
+        connected_mux_pair(mux_config(Duration::from_secs(30)), server_cfg).await;
+
+    // Dropping `incoming` while still in PRE_LOGIN_PENDING (e.g., rejected
+    // login / malformed first frame) must close the session immediately
+    // rather than leaking the yamux driver & FD until the 30s keepalive tick.
+    drop(incoming);
+
+    let mut buf = [0u8; 8];
+    let closed = tokio::time::timeout(Duration::from_millis(500), async {
+        loop {
+            match client_control.read(&mut buf).await {
+                Ok(0) | Err(_) => return true,
+                Ok(_) => continue,
+            }
+        }
+    })
+    .await
+    .expect("session must close immediately on pre-login handler drop");
+    assert!(closed);
+}
+
+#[tokio::test]
+async fn disarm_pre_login_timeout_survives_keepalive_ticks_after_drop() {
+    let server_cfg = TcpMuxConfig {
+        keepalive_interval: Duration::from_secs(1),
+        idle_dead_timeout: Some(Duration::ZERO),
+        pre_login_gate: Some((2, Duration::from_millis(200))),
+        ..Default::default()
+    };
+    let (mut server_control, incoming, mut client_control, _session) =
+        connected_mux_pair(mux_config(Duration::from_secs(1)), server_cfg).await;
+
+    incoming.disarm_pre_login_timeout();
+    // Simulate single-stream auth handoff (NewVisitorConn / NewWorkConn):
+    // dispatch drops `incoming` right after handing stream #1 to the bridge/pool.
+    drop(incoming);
+
+    // Wait past BOTH the 200ms pre-login timeout and the 1s keepalive tick.
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+
+    client_control
+        .write_all(b"alive")
+        .await
+        .expect("stream #1 write after keepalive tick");
+    client_control.flush().await.expect("flush stream #1");
+    let mut got = [0u8; 5];
+    tokio::time::timeout(Duration::from_secs(2), server_control.read_exact(&mut got))
+        .await
+        .expect("read stream #1 after keepalive tick")
+        .expect("stream #1 must survive keepalive ticks after disarm");
+    assert_eq!(&got, b"alive");
+}

@@ -851,17 +851,44 @@ pub async fn quic_dial_on_socket(
     Ok((stream, connection))
 }
 
+/// Return whether `remote` matches `expected`, normalizing IPv4-mapped IPv6
+/// addresses (`::ffff:a.b.c.d`) against plain IPv4 (`a.b.c.d`) and comparing
+/// IPv6 `scope_id` for native IPv6 addresses — Go frp v0.72.1 `sameUDPAddr`
+/// parity (`#5648`).
+pub(crate) fn same_udp_addr(remote: SocketAddr, expected: SocketAddr) -> bool {
+    if remote.port() != expected.port() {
+        return false;
+    }
+    match (remote.ip().to_canonical(), expected.ip().to_canonical()) {
+        (std::net::IpAddr::V6(r_v6), std::net::IpAddr::V6(e_v6)) => {
+            if r_v6 != e_v6 {
+                return false;
+            }
+            match (remote, expected) {
+                (SocketAddr::V6(r), SocketAddr::V6(e)) => r.scope_id() == e.scope_id(),
+                _ => true,
+            }
+        }
+        (r_ip, e_ip) => r_ip == e_ip,
+    }
+}
+
 /// Accept a QUIC connection on an existing UDP socket (XTCP QUIC data plane).
 ///
 /// Server-side counterpart of [`quic_dial_on_socket`]: sets the `frp` ALPN on
 /// `tls_config`, wraps it in QUIC TLS, and hands the hole-punched UDP socket
 /// to quinn (matching Go frp's `quic.Listen` on the winning UDP conn).
-/// Waits for the first connection and returns its handle; the caller then
-/// accepts a bidirectional stream.
+/// Loops up to `accept_timeout` filtering unexpected peers **before**
+/// handshaking (`incoming.ignore()`, avoiding TLS amplification or stray-packet
+/// DoS), re-verifies post-handshake `remote_address()` against `expected_peer`
+/// (Go frp v0.72.1 `#5648`), and returns its handle; the caller then accepts a
+/// bidirectional stream.
 pub async fn quic_accept_on_socket(
     socket: std::net::UdpSocket,
     mut tls_config: rustls::ServerConfig,
     params: QuicTransportParams,
+    expected_peer: SocketAddr,
+    accept_timeout: std::time::Duration,
 ) -> io::Result<QuicConnection> {
     tls_config.alpn_protocols = vec![b"frp".to_vec()];
 
@@ -870,6 +897,7 @@ pub async fn quic_accept_on_socket(
 
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_tls));
     server_config.transport_config(Arc::new(build_quic_transport_config(&params)));
+    server_config.migration(false);
 
     configure_quic_udp_socket(&socket);
     let endpoint = quinn::Endpoint::new(
@@ -880,14 +908,91 @@ pub async fn quic_accept_on_socket(
     )
     .map_err(|e| io::Error::other(format!("quinn endpoint: {e}")))?;
 
-    let incoming = endpoint
-        .accept()
-        .await
-        .ok_or_else(|| io::Error::other("quinn endpoint closed"))?;
-    let conn = incoming
-        .await
-        .map_err(|e| io::Error::other(format!("quinn accept conn: {e}")))?;
-    Ok(QuicConnection { conn })
+    let deadline =
+        tokio::time::Instant::now() + accept_timeout.max(std::time::Duration::from_millis(1));
+    const MAX_CONCURRENT_HANDSHAKES: usize = 16;
+    const MAX_UNEXPECTED_PEER_WARNS: usize = 4;
+
+    let deadline_sleep = tokio::time::sleep_until(deadline);
+    tokio::pin!(deadline_sleep);
+    let mut handshakes: tokio::task::JoinSet<Result<quinn::Connection, quinn::ConnectionError>> =
+        tokio::task::JoinSet::new();
+    let mut ignored_count: usize = 0;
+
+    loop {
+        tokio::select! {
+            _ = &mut deadline_sleep => {
+                handshakes.abort_all();
+                endpoint.close(quinn::VarInt::from_u32(0), b"accept timeout");
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("quic accept timed out waiting for expected peer {expected_peer}"),
+                ));
+            }
+            Some(joined) = handshakes.join_next(), if !handshakes.is_empty() => {
+                match joined {
+                    Ok(Ok(conn)) => {
+                        let remote = conn.remote_address();
+                        if same_udp_addr(remote, expected_peer) {
+                            handshakes.abort_all();
+                            return Ok(QuicConnection { conn });
+                        }
+                        tracing::warn!(
+                            remote = %remote,
+                            expected = %expected_peer,
+                            "closing QUIC connection whose post-handshake peer did not match expected peer"
+                        );
+                        conn.close(quinn::VarInt::from_u32(0), b"unexpected remote address");
+                    }
+                    Ok(Err(e)) => {
+                        tracing::debug!(
+                            error = %e,
+                            expected = %expected_peer,
+                            "QUIC handshake error while accepting expected peer; continuing until deadline"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            error = %e,
+                            expected = %expected_peer,
+                            "QUIC handshake task failed; continuing until deadline"
+                        );
+                    }
+                }
+            }
+            incoming_opt = endpoint.accept(), if handshakes.len() < MAX_CONCURRENT_HANDSHAKES => {
+                let Some(incoming) = incoming_opt else {
+                    handshakes.abort_all();
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "quinn endpoint closed",
+                    ));
+                };
+                let initial_remote = incoming.remote_address();
+                if !same_udp_addr(initial_remote, expected_peer) {
+                    ignored_count = ignored_count.saturating_add(1);
+                    if ignored_count <= MAX_UNEXPECTED_PEER_WARNS {
+                        tracing::warn!(
+                            remote = %initial_remote,
+                            expected = %expected_peer,
+                            ignored_count,
+                            "ignoring QUIC incoming connection from unexpected remote address before handshake"
+                        );
+                    } else {
+                        tracing::debug!(
+                            remote = %initial_remote,
+                            expected = %expected_peer,
+                            ignored_count,
+                            "ignoring QUIC incoming connection from unexpected remote address before handshake"
+                        );
+                    }
+                    incoming.ignore();
+                    continue;
+                }
+                handshakes.spawn(async move { incoming.await });
+            }
+        }
+    }
 }
 
 // ---- AsyncRead / AsyncWrite ----
@@ -1140,5 +1245,245 @@ mod tests {
             cached_quic_client_tls_config(Some(""), Some(""), Some(""), false, false)
                 .expect("empty cert/key paths should not trigger mTLS-without-CA error");
         assert!(!Arc::ptr_eq(&cfg_none, &cfg_mtls_empty));
+    }
+
+    #[test]
+    fn test_same_udp_addr_ipv4_and_mapped_ipv6() {
+        let v4: SocketAddr = "127.0.0.1:4000".parse().unwrap();
+        let v6_mapped: SocketAddr = "[::ffff:127.0.0.1]:4000".parse().unwrap();
+        let v4_other_port: SocketAddr = "127.0.0.1:4001".parse().unwrap();
+        let v4_other_ip: SocketAddr = "127.0.0.2:4000".parse().unwrap();
+        let v6_other: SocketAddr = "[::1]:4000".parse().unwrap();
+        let v6_link_a: SocketAddr = "[fe80::1%1]:4000".parse().unwrap();
+        let v6_link_b: SocketAddr = "[fe80::1%2]:4000".parse().unwrap();
+
+        assert!(same_udp_addr(v4, v4));
+        assert!(same_udp_addr(v6_mapped, v4));
+        assert!(same_udp_addr(v4, v6_mapped));
+        assert!(!same_udp_addr(v4_other_port, v4));
+        assert!(!same_udp_addr(v4_other_ip, v4));
+        assert!(!same_udp_addr(v6_other, v4));
+        assert!(same_udp_addr(v6_link_a, v6_link_a));
+        assert!(!same_udp_addr(v6_link_a, v6_link_b));
+    }
+
+    #[tokio::test]
+    async fn test_quic_accept_on_socket_enforces_expected_peer() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1) Stray/rogue peer dials BEFORE expected peer: ignored pre-handshake
+        // without aborting the socket, and expected peer still succeeds.
+        let server_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind server udp");
+        let server_addr = server_sock.local_addr().unwrap();
+        let visitor_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind visitor udp");
+        let visitor_addr = visitor_sock.local_addr().unwrap();
+        let rogue_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind rogue udp");
+
+        let tls_cfg = crate::transport::generate_self_signed_tls_config().expect("tls cfg");
+        let accept_task = tokio::spawn(async move {
+            let conn = quic_accept_on_socket(
+                server_sock,
+                tls_cfg,
+                QuicTransportParams::default(),
+                visitor_addr,
+                Duration::from_secs(5),
+            )
+            .await?;
+            let mut stream = conn.accept_bi_owned().await?;
+            let mut buf = [0u8; 4];
+            stream.read_exact(&mut buf).await?;
+            stream.write_all(&buf).await?;
+            stream.flush().await?;
+            stream.shutdown().await?;
+            Ok::<_, io::Error>((conn, stream))
+        });
+
+        // Rogue probe completes neither handshake nor session: ignored pre-handshake
+        // and therefore times out its own dial while the accept loop keeps waiting.
+        let rogue_dial = tokio::time::timeout(
+            Duration::from_millis(250),
+            quic_dial_conn_on_socket(
+                rogue_sock,
+                server_addr,
+                &server_addr.ip().to_string(),
+                QuicTransportParams::default(),
+            ),
+        )
+        .await;
+        assert!(
+            rogue_dial.is_err(),
+            "rogue peer must time out silently (pre-handshake incoming.ignore sends no reply), got: {:?}",
+            rogue_dial.as_ref().map(|r| r.as_ref().map(|_| "Ok(conn)"))
+        );
+
+        let (mut client_stream, _client_conn) = quic_dial_on_socket(
+            visitor_sock,
+            server_addr,
+            &server_addr.ip().to_string(),
+            QuicTransportParams::default(),
+        )
+        .await
+        .expect("matching visitor dial after rogue probe must still succeed");
+        client_stream.write_all(b"ping").await.expect("write ping");
+        let mut reply = [0u8; 4];
+        client_stream
+            .read_exact(&mut reply)
+            .await
+            .expect("read pong");
+        assert_eq!(&reply, b"ping");
+        let _keep = accept_task.await.expect("join").expect("accept ok");
+    }
+
+    #[tokio::test]
+    async fn test_quic_accept_on_socket_times_out_when_only_rogue_dials() {
+        use std::time::Duration;
+
+        // When only an unexpected peer dials, accept loop ignores it and
+        // returns TimedOut at accept_timeout.
+        let server_sock2 = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind server2 udp");
+        let server_addr2 = server_sock2.local_addr().unwrap();
+        let expected_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind expected udp");
+        let expected_addr = expected_sock.local_addr().unwrap();
+        let rogue_sock2 = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind rogue2 udp");
+
+        let tls_cfg2 = crate::transport::generate_self_signed_tls_config().expect("tls cfg2");
+        let accept_err_task = tokio::spawn(async move {
+            quic_accept_on_socket(
+                server_sock2,
+                tls_cfg2,
+                QuicTransportParams::default(),
+                expected_addr,
+                Duration::from_millis(300),
+            )
+            .await
+        });
+
+        let rogue_handle = tokio::spawn(async move {
+            let sni = server_addr2.ip().to_string();
+            tokio::time::timeout(
+                Duration::from_millis(200),
+                quic_dial_conn_on_socket(
+                    rogue_sock2,
+                    server_addr2,
+                    &sni,
+                    QuicTransportParams::default(),
+                ),
+            )
+            .await
+        });
+
+        let rogue_res = rogue_handle.await.expect("rogue join");
+        assert!(
+            rogue_res.is_err(),
+            "rogue peer must time out silently under pre-handshake incoming.ignore(), got: {:?}",
+            rogue_res.as_ref().map(|r| r.as_ref().map(|_| "Ok(conn)"))
+        );
+
+        let err = match tokio::time::timeout(Duration::from_secs(3), accept_err_task)
+            .await
+            .expect("accept task timeout")
+            .expect("join")
+        {
+            Ok(_) => panic!("must time out when only unexpected peer dials"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "got: {err}");
+        drop(expected_sock);
+    }
+
+    #[tokio::test]
+    async fn test_quic_accept_on_socket_not_blocked_by_stalled_handshake_from_expected_peer() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Capture a valid QUIC v1 Initial datagram by dialing a throwaway UDP
+        // socket, then replay it from `expected_sock` to plant a genuinely
+        // stalled handshake in `endpoint.accept()` before the real visitor dials.
+        let capture_sock = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind capture udp");
+        let capture_addr = capture_sock.local_addr().unwrap();
+        let temp_client_sock =
+            std::net::UdpSocket::bind("127.0.0.1:0").expect("bind temp client udp");
+        let sni = capture_addr.ip().to_string();
+        let temp_dial = tokio::spawn(async move {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(150),
+                quic_dial_conn_on_socket(
+                    temp_client_sock,
+                    capture_addr,
+                    &sni,
+                    QuicTransportParams::default(),
+                ),
+            )
+            .await;
+        });
+        let mut pkt = [0u8; 2048];
+        let (pkt_len, _) =
+            tokio::time::timeout(Duration::from_secs(2), capture_sock.recv_from(&mut pkt))
+                .await
+                .expect("capture initial timeout")
+                .expect("capture initial QUIC datagram");
+        drop(capture_sock);
+        let _ = temp_dial.await;
+
+        let server_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind server udp");
+        let server_addr = server_sock.local_addr().unwrap();
+        let expected_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind expected udp");
+        let expected_addr = expected_sock.local_addr().unwrap();
+
+        let tls_cfg = crate::transport::generate_self_signed_tls_config().expect("tls cfg");
+        let accept_task = tokio::spawn(async move {
+            let conn = quic_accept_on_socket(
+                server_sock,
+                tls_cfg,
+                QuicTransportParams::default(),
+                expected_addr,
+                Duration::from_secs(5),
+            )
+            .await?;
+            let mut stream = conn.accept_bi_owned().await?;
+            let mut buf = [0u8; 4];
+            stream.read_exact(&mut buf).await?;
+            stream.write_all(&buf).await?;
+            stream.flush().await?;
+            stream.shutdown().await?;
+            Ok::<_, io::Error>((conn, stream))
+        });
+
+        // Replay the stalled Initial packet from `expected_addr`.
+        expected_sock
+            .send_to(&pkt[..pkt_len], server_addr)
+            .expect("send stalled initial packet");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // With concurrent handshake driving (JoinSet), a real handshake from
+        // `expected_addr` must complete promptly (< 2s) despite the stalled
+        // handshake in flight and the 5s accept_timeout.
+        let (mut client_stream, _client_conn) = tokio::time::timeout(
+            Duration::from_secs(2),
+            quic_dial_on_socket(
+                expected_sock,
+                server_addr,
+                &server_addr.ip().to_string(),
+                QuicTransportParams::default(),
+            ),
+        )
+        .await
+        .expect("real handshake must not suffer head-of-line blocking behind stalled Initial")
+        .expect("real QUIC dial from expected peer");
+        client_stream.write_all(b"hola").await.expect("write hola");
+        let mut reply = [0u8; 4];
+        client_stream
+            .read_exact(&mut reply)
+            .await
+            .expect("read hola");
+        assert_eq!(&reply, b"hola");
+        let _keep = tokio::time::timeout(Duration::from_secs(2), accept_task)
+            .await
+            .expect("accept task timeout")
+            .expect("join")
+            .expect("accept ok");
     }
 }

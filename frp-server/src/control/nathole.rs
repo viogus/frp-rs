@@ -375,7 +375,13 @@ pub(crate) async fn handle_new_visitor_conn<W: AsyncWriteExt + Unpin>(
     // Validate proxy exists and sign_key matches.
     // Uses constant-time comparison (verify_token) instead of
     // plain string == to prevent timing side-channel attacks.
-    let ok = if let Some(proxy_info) = ctx.state.proxy_manager.get(&nvc.proxy_name).await {
+    let ok = if let Some(proxy_info) = ctx
+        .state
+        .proxy_manager
+        .get(&nvc.proxy_name)
+        .await
+        .filter(|p| matches!(p.proxy_type.as_str(), "stcp" | "xtcp" | "sudp"))
+    {
         // allow_users check on control channel: match Path A
         // (accept loop) semantics. Empty = owner-only (Go frp compat);
         // if both owner and visitor have no user (empty string),
@@ -459,7 +465,13 @@ pub(crate) async fn handle_nat_hole_visitor_on_ctl<W: AsyncWriteExt + Unpin>(
     // Validate proxy exists and capture info for auth. Go checks
     // proxy-exists in BOTH branches with the same literal — precheck
     // (controller.go:159) and full path (:187).
-    let proxy_info = match ctx.state.proxy_manager.get(&proxy_name).await {
+    let proxy_info = match ctx
+        .state
+        .proxy_manager
+        .get(&proxy_name)
+        .await
+        .filter(|p| p.proxy_type == "xtcp")
+    {
         Some(info) => info,
         None => {
             let resp = FrpMessage::NatHoleResp(Box::new(msg::NatHoleResp {
@@ -473,14 +485,9 @@ pub(crate) async fn handle_nat_hole_visitor_on_ctl<W: AsyncWriteExt + Unpin>(
         }
     };
 
-    // Go frp v0.71.0 pre_check compat (controller.go:154-167): the
-    // allow_users gate lives ONLY in the PreCheck branch. The full path
-    // (:169-194) verifies proxy-exists + sign key only — a full-path
-    // visitor holding the valid sk but outside allow_users is admitted
-    // (Go parity). Rust XTCP proxies normalize exactly like Go's
-    // registration (server/proxy/xtcp.go:58-62: empty allowUsers →
-    // [owner]); the pre_check response returns OK without sign_key/timestamp
-    // auth or session creation.
+    // Enforce allow_users on pre_check (Go frp controller.go:154-167).
+    // Empty allow_users is normalized to owner-only via `visitor_user_allowed`;
+    // pre_check verifies existence + user access before any sign_key/session work.
     if nhv.pre_check {
         if !crate::handlers::visitor_user_allowed(
             login_user,
@@ -515,10 +522,10 @@ pub(crate) async fn handle_nat_hole_visitor_on_ctl<W: AsyncWriteExt + Unpin>(
 
     // Full path: verify sign_key if the proxy has a shared secret (Go
     // controller.go:189-191 — ConstantTimeEqString(m.SignKey,
-    // GetAuthKey(sk, ts)); the ONLY full-path checks are proxy-exists +
-    // sign key). Uses constant-time comparison (verify_token). A missing
-    // sign_key fails the Go equality just like a wrong one, so both arms
-    // carry the same Go literal.
+    // GetAuthKey(sk, ts))), then enforce `allow_users` (Go v0.72.1 #5656).
+    // Uses constant-time comparison (verify_token). A missing sign_key fails
+    // the Go equality just like a wrong one, so both arms carry the same Go
+    // literal.
     let sign_key = nhv.sign_key.as_deref().unwrap_or("");
     let timestamp = nhv.timestamp.unwrap_or(0);
     match proxy_info.sk.as_deref().filter(|s| !s.is_empty()) {
@@ -577,32 +584,51 @@ pub(crate) async fn handle_nat_hole_visitor_on_ctl<W: AsyncWriteExt + Unpin>(
             debug!(proxy_name = %proxy_name, "NatHoleVisitor auth OK (constant-time) on ctl for proxy '{}'", proxy_name);
         }
         None => {
-            // No sk configured — Go frp parity: admit the visitor. The
-            // allow_users gate applies to pre_check only (Go model above),
-            // so the full path admits any visitor who can name the proxy —
-            // matching Go, whose PreCheck branch is the only user check.
-            // Warn when the proxy is open to anonymous frps clients.
+            // No sk configured: allow_users gate below still enforces
+            // owner/allow-list membership. Warn when open to anonymous clients.
             if proxy_info.allow_users.is_empty() && proxy_info.user.is_empty() {
                 warn!(proxy_name = %proxy_name, "NatHoleVisitor: proxy '{}' has no sk and no visitor authorization — anyone with frps access can connect (configure secret_key or allow_users)", proxy_name);
             }
         }
     }
 
-    // Look up provider run_id and control channel
-    let provider_run_id = match ctx.state.proxy_manager.get_run_id(&proxy_name).await {
-        Some(id) => id,
-        None => {
-            // Rust-only arm — Go sends no response here (session timeout at
-            // controller.go:215-220).
-            let resp = FrpMessage::NatHoleResp(Box::new(msg::NatHoleResp {
-                transaction_id: transaction_id.clone(),
-                error: Some("provider offline".into()),
-                ..Default::default()
-            }));
-            // Write failure — peer disconnected, non-recoverable at this point
-            let _ = write_ctl_msg(writer, &resp, ctx.v2).await;
-            return Ok(());
-        }
+    // Enforce allow_users on the full session path too (Go frp v0.72.1 #5656),
+    // AFTER sign_key verification so an attacker without the proxy's secret key
+    // cannot probe the allowlist from this path.
+    if !crate::handlers::visitor_user_allowed(login_user, &proxy_info.user, &proxy_info.allow_users)
+    {
+        warn!(
+            proxy_name = %proxy_name,
+            user = %login_user,
+            "NatHoleVisitor denied for user '{}' on proxy '{}'",
+            login_user,
+            proxy_name
+        );
+        let resp = FrpMessage::NatHoleResp(Box::new(msg::NatHoleResp {
+            transaction_id: transaction_id.clone(),
+            error: Some(format!(
+                "xtcp visitor user [{login_user}] not allowed for [{proxy_name}]"
+            )),
+            ..Default::default()
+        }));
+        let _ = write_ctl_msg(writer, &resp, ctx.v2).await;
+        return Ok(());
+    }
+
+    // Reuse provider run_id from the single ProxyInfo snapshot
+    let provider_run_id = if proxy_info.run_id.is_empty() {
+        // Rust-only arm — Go sends no response here (session timeout at
+        // controller.go:215-220).
+        let resp = FrpMessage::NatHoleResp(Box::new(msg::NatHoleResp {
+            transaction_id: transaction_id.clone(),
+            error: Some("provider offline".into()),
+            ..Default::default()
+        }));
+        // Write failure — peer disconnected, non-recoverable at this point
+        let _ = write_ctl_msg(writer, &resp, ctx.v2).await;
+        return Ok(());
+    } else {
+        proxy_info.run_id.clone()
     };
 
     let provider_ctl = ctx

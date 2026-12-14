@@ -1772,14 +1772,14 @@ jobs:
           guard_subject=scripts/tests/pathline-cite-guard.sh
           guard_subject_pin=fab581a500a64cf2dfe4f65272da18ecbacd0eee76b778528b47f1eb44fdad45
           guard_data_file=scripts/tests/pathline-cite-expectations.txt
-          guard_data_pin=4a5fb574fc141f207a4b69b96f9479c9a6a1acaf7f24ff14dc92470eefa02f58
+          guard_data_pin=0a0285a7e6dec451d559f0166d5a3f46bd15268c8796495cea793fab81075e33
           guard_exact=118
           guard_floor=118
           guard_canary='witness M1: one-line insert reddened notes.md:1'
           # The measured live inventory at this head and a floor under it, the
           # `guard_cites`/`guard_cites_floor` pair the TODO.md citation step
           # uses: a *falling* count has to move both literals.
-          guard_cites=613
+          guard_cites=611
           guard_cites_floor=604
           guard_hasher=''
           guard_abc=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
@@ -1907,7 +1907,7 @@ jobs:
           matrix_file=scripts/protocol-matrix.sh
           matrix_pin=2992d118eddf43e4f49dbe27ba08030316e4848e9ac2f974c48ca772bf3c3649
           compat_file=.github/workflows/compat.yml
-          compat_pin=e84d5e46d244480baef55970708ffeb821ef312b1bfe01580b6b5c1d51457689
+          compat_pin=20416abc87f6d4eb507ebefa74daa624a886886ae16800809da709e2dfdfbd30
           floors_exact=25
           floors_floor=25
           log=/tmp/frp-protocol-matrix-floors.$$.log
@@ -4870,7 +4870,7 @@ jobs:
           guard_file=scripts/tests/remote-frps-cache.sh
           guard_pin=cb7de441bd1e252872c031dd8651405a161edd3727ddb285679ab00d23945163
           helper_file=scripts/remote-frps.sh
-          helper_pin=b940fea3aaade76829772cf960c1955eef71acfd47eb5f1bbf9ab23a8316297e
+          helper_pin=fe5f70777c2ecacb11a8eac60b316162e412384a8705af43980fcef878d3c3f9
           guard_exact=16
           guard_floor=16
           log=/tmp/frp-remote-frps-cache.$$.log
@@ -4933,7 +4933,7 @@ jobs:
           set -o pipefail
           status=0
           guard_file=scripts/tests/health-step-log-privacy.sh
-          guard_pin=6d298f628148fa959e343ddee230770c2c55d892b2b563a0fa01804cb32d63b3
+          guard_pin=80412c9994ab8c7fe3da5e100c1b2e38b2b3fa159bf7236896f4a27856346d5e
           guard_exact=114
           guard_floor=114
           log=/tmp/frp-health-step-log-privacy.$$.log

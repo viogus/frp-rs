@@ -57,7 +57,7 @@ jobs:
 
       # No Go toolchain is needed: the Go frp side is downloaded as a prebuilt
       # release tarball by `scripts/download-go-frp.sh`, which is exactly why
-      # `/tmp/frp_0.72.0_linux_amd64/` below is the one Go path worth caching.
+      # `/tmp/frp_0.72.1_linux_amd64/` below is the one Go path worth caching.
       - name: Cache cargo + go-frp
         if: steps.check.outputs.configured == 'true'
         uses: actions/cache@v4
@@ -66,10 +66,10 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/release/
-            /tmp/frp_0.72.0_linux_amd64/
-          key: ${{ runner.os }}-xtcp-${{ hashFiles('**/Cargo.toml') }}-v3
+            /tmp/frp_0.72.1_linux_amd64/
+          key: ${{ runner.os }}-xtcp-0.72.1-${{ hashFiles('**/Cargo.toml') }}-v4
           restore-keys: |
-            ${{ runner.os }}-xtcp-${{ hashFiles('**/Cargo.toml') }}-
+            ${{ runner.os }}-xtcp-0.72.1-
             ${{ runner.os }}-xtcp-
 
       - name: Build frp-rs (release)
@@ -83,7 +83,7 @@ jobs:
 
       - name: Download Go frp
         if: steps.check.outputs.configured == 'true'
-        run: bash scripts/download-go-frp.sh 0.72.0
+        run: bash scripts/download-go-frp.sh 0.72.1
 
       - name: Select live RFC 5780 STUN server
         if: steps.check.outputs.configured == 'true'
@@ -92,7 +92,7 @@ jobs:
           for pass in 1 2; do
             for cand in stun.nextcloud.com:3478 stun.miwifi.com:3478 stun.easyvoip.com:3478; do
               echo "Probing RFC 5780 STUN candidate $cand (pass $pass/2)..."
-              if out=$(timeout 6 /tmp/frp_0.72.0_linux_amd64/frpc nathole discover --nat-hole-stun-server "$cand" 2>&1); then
+              if out=$(timeout 6 /tmp/frp_0.72.1_linux_amd64/frpc nathole discover --nat-hole-stun-server "$cand" 2>&1); then
                 echo "$out"
                 chosen="$cand"
                 break 2
@@ -112,7 +112,7 @@ jobs:
         if: steps.check.outputs.configured == 'true'
         run: |
           bash scripts/compat-test.sh \
-            --go-version 0.72.0 \
+            --go-version 0.72.1 \
             --frps-remote "$XTCP_VPS_HOST" \
             --xtcp-only \
             --shard ${{ matrix.shard }}/4 \

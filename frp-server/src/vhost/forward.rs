@@ -73,12 +73,13 @@ pub(crate) async fn resolve_vhost_route(
         return Err(VhostResolveError::NotFound);
     };
 
-    // HTTP Basic Auth check (Go frp compat)
-    if !route.http_user.is_empty() {
+    // HTTP Basic Auth check (Go frp v0.72.1 compat: enforce auth whenever
+    // either http_user or http_pwd is non-empty, #5654).
+    if !route.http_user.is_empty() || !route.http_pwd.is_empty() {
         let auth_ok = http_auth
             .map(|(u, p)| {
                 crate::constant_time_eq_str(u, &route.http_user)
-                    && crate::constant_time_eq_str(p, &route.http_pwd)
+                    & crate::constant_time_eq_str(p, &route.http_pwd)
             })
             .unwrap_or(false);
         if !auth_ok {

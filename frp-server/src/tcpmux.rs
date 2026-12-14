@@ -596,15 +596,18 @@ pub async fn run_tcpmux_listener(
             }
 
             // Check Proxy-Authorization if configured — AFTER the 200 in
-            // non-passthrough mode (Go order; the successHook write above
-            // ran first). 407 body = Go ProxyUnauthorizedResponse
-            // (util/http/http.go): realm "Restricted", NOT "frp".
-            if !route.http_user.is_empty() {
+            // non-passthrough mode (Go v0.72.1 order; the successHook write
+            // above ran first). Aligning with Go frp v0.72.1 #5654: enforce
+            // auth whenever either http_user or http_pwd is non-empty (so a
+            // password-only proxy with empty http_user is never unauthenticated).
+            // 407 body = Go ProxyUnauthorizedResponse (util/http/http.go):
+            // realm "Restricted", NOT "frp".
+            if !route.http_user.is_empty() || !route.http_pwd.is_empty() {
                 let auth_ok = proxy_auth
                     .as_ref()
                     .map(|(u, p)| {
                         crate::constant_time_eq_str(u, &route.http_user)
-                            && crate::constant_time_eq_str(p, &route.http_pwd)
+                            & crate::constant_time_eq_str(p, &route.http_pwd)
                     })
                     .unwrap_or(false);
                 if !auth_ok {

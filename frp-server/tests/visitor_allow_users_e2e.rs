@@ -4,14 +4,14 @@
 //! and every e2e fixture registered proxies with `allow_users: None`.
 //!
 //! Server sites exercised, each with its exact denial text asserted:
-//!   STCP fresh-conn NewVisitorConn            frp-server/src/handlers/dispatch.rs:212   -> "visitor not allowed"
-//!   XTCP control-channel NewVisitorConn       frp-server/src/control/nathole.rs:437     -> "auth failed"
+//!   STCP fresh-conn NewVisitorConn            frp-server/src/handlers/dispatch.rs:225   -> "visitor not allowed"
+//!   XTCP control-channel NewVisitorConn       frp-server/src/control/nathole.rs:443     -> "auth failed"
 //!   XTCP control-channel NatHoleVisitor       control/nathole.rs pre_check gate -> Go literal "xtcp visitor user [{user}] not allowed for [{proxy}]" (controller.go:163, one text for owner-only + allow-list denials)
-//!   XTCP control-channel NatHoleVisitor full arm -> NO user gate (Go parity, controller.go:169-194: proxy-exists + sign key only) — a valid-sk holder outside allow_users is admitted
-//!   XTCP control-channel NatHoleVisitor ghost (unregistered proxy name) frp-server/src/control/nathole.rs:467 -> Go literal "xtcp server for [{proxy}] doesn't exist" (controller.go:159/187)
-//!   XTCP control-channel NatHoleVisitor full path, wrong sk frp-server/src/control/nathole.rs:530/541 -> Go literal "xtcp connection of [{proxy}] auth failed" (controller.go:189-191)
-//!   XTCP fresh-conn NatHoleVisitor (precheck) frp-server/src/handlers/dispatch.rs:455-473 -> "access denied: restricted to authenticated users"
-//!   XTCP fresh-conn NatHoleVisitor (full)     frp-server/src/handlers/dispatch.rs:586-599 -> "access denied: use control channel for user-based auth"
+//!   XTCP control-channel NatHoleVisitor full arm -> Go v0.72.1 #5656: verifies sk first ("xtcp connection of [{proxy}] auth failed"), THEN allow_users ("xtcp visitor user [{user}] not allowed for [{proxy}]")
+//!   XTCP control-channel NatHoleVisitor ghost (unregistered proxy name) frp-server/src/control/nathole.rs:479 -> Go literal "xtcp server for [{proxy}] doesn't exist" (controller.go:159/187)
+//!   XTCP control-channel NatHoleVisitor full path, wrong sk frp-server/src/control/nathole.rs:537/548 -> Go literal "xtcp connection of [{proxy}] auth failed" (controller.go:189-191)
+//!   XTCP fresh-conn NatHoleVisitor (precheck) frp-server/src/handlers/dispatch.rs:475-493 -> "access denied: restricted to authenticated users"
+//!   XTCP fresh-conn NatHoleVisitor (full)     frp-server/src/handlers/dispatch.rs:613-621 -> "access denied: use control channel for user-based auth"
 //!
 //! The gate semantics asserted e2e (Go frp visitor/visitor.go:83 + proxy.go:204):
 //!   empty `allow_users`  -> owner only
@@ -58,14 +58,14 @@ fn xtcp_ctl_allow_denied(visitor_user: &str, proxy_name: &str) -> String {
 }
 
 /// Go literal for a NatHoleVisitor naming a proxy this server never
-/// registered (frp-server/src/control/nathole.rs:467 — controller.go:159/187 both check
+/// registered (frp-server/src/control/nathole.rs:479 — controller.go:159/187 both check
 /// proxy-exists with this text before any user/sk auth).
 fn xtcp_ctl_ghost_does_not_exist(proxy_name: &str) -> String {
     format!("xtcp server for [{proxy_name}] doesn't exist")
 }
 
 /// Go literal for a full-path (non-pre_check) NatHoleVisitor whose sign_key
-/// does not match the registered proxy's sk (frp-server/src/control/nathole.rs:530/541 —
+/// does not match the registered proxy's sk (frp-server/src/control/nathole.rs:537/548 —
 /// controller.go:189-191 ConstantTimeEqString parity; a missing sign_key
 /// fails the equality just like a wrong one).
 fn xtcp_ctl_full_auth_failed(proxy_name: &str) -> String {
@@ -303,7 +303,7 @@ async fn start_two_user_server(port: u16) -> SocketAddr {
     test_addr(port)
 }
 
-/// STCP allow-list ([alice]) on the fresh-conn site (dispatch.rs:212):
+/// STCP allow-list ([alice]) on the fresh-conn site (frp-server/src/handlers/dispatch.rs:225):
 /// 1. bob (logged-in user, claiming his own control run_id) -> denied
 ///    with the exact "visitor not allowed" text — a logged-in foreign user
 ///    is refused even with a valid sk sign_key.
@@ -556,16 +556,15 @@ async fn expect_ctl_nat_hole_verdict(
 /// NatHoleVisitor per user connection are both sent over the visitor's own
 /// control channel):
 ///   allow-list proxy: registration "auth failed"; NatHoleVisitor pre_check
-///   denied with the Go literal `xtcp visitor user [bob] not allowed for
-///   [xcp-l]`; the FULL arm (valid sk) is ADMITTED — Go checks allow_users in
-///   the PreCheck branch only (controller.go:154-167), the full path is
-///   proxy-exists + sign key (:169-194). Listed user admitted through both.
-///   owner-only proxy: pre_check denied with the same Go literal (empty
-///   allow_users normalized to [owner]); owner admitted.
-///   round-15 pins: full path with a WRONG sign_key -> Go literal "xtcp
-///   connection of [xcp-l] auth failed" (:543/554, controller.go:189-191);
+///   AND full arm (Go v0.72.1 #5656, even with valid sk) denied with the Go
+///   literal `xtcp visitor user [bob] not allowed for [xcp-l]`. Listed user
+///   (alice) admitted through both.
+///   owner-only proxy: pre_check AND full arm denied with the same Go literal
+///   (empty allow_users normalized to [owner]); owner admitted.
+///   wrong sign_key on full path: checked BEFORE allow_users -> Go literal
+///   "xtcp connection of [xcp-l] auth failed" (controller.go:189-191);
 ///   NatHoleVisitor naming a never-registered proxy -> Go literal "xtcp
-///   server for [no-such-xtcp] doesn't exist" (:480, controller.go:159/187).
+///   server for [no-such-xtcp] doesn't exist" (controller.go:159/187).
 #[tokio::test]
 async fn xtcp_allow_users_enforced_on_control_channel() {
     let addr = start_two_user_server(allocate_port()).await;
@@ -620,44 +619,34 @@ async fn xtcp_allow_users_enforced_on_control_channel() {
         "bob pre_check on allow-list xtcp proxy",
     )
     .await;
-    // Full arm (real punch request): Go checks allow_users ONLY in the
-    // pre_check branch — bob's VALID sk admits him here (controller.go:
-    // 169-194: proxy-exists + sign key only; the Rust-only owner/allow gate
-    // was moved inside pre_check for parity). The session proceeds: the
-    // provider is notified via InternalMsg and — with an empty work pool —
-    // handle_sid_on_work_conn writes ReqWorkConn on the provider's control
-    // and queues the NatHoleSid.
-    write_msg_v1(
-        &mut bob_ctl,
-        &xtcp_visitor_msg("txn-bob-full", "xcp-l", "sk-xl", false),
-    )
-    .await
-    .expect("bob full NatHoleVisitor");
-    // The provider control receives the ReqWorkConn the sid queue requested
-    // (raw_login drained the prewarm ReqWorkConn, so this one is fresh).
-    match recv_msg(&mut owner_ctl, "owner ReqWorkConn for bob full admission").await {
-        FrpMessage::ReqWorkConn(_) => {}
-        other => panic!(
-            "expected ReqWorkConn to provider after bob full-path admission, got type byte {:?}",
-            other.v1_type_byte()
-        ),
-    }
-    // And bob's control gets NO NatHoleResp error — bounded silence proves
-    // the admission did not fail (the punch flow waits for the provider's
-    // NatHoleClient, which this test never sends).
-    match tokio::time::timeout(Duration::from_millis(500), read_msg_v1(&mut bob_ctl)).await {
-        Err(_elapsed) => {}
-        Ok(Ok(other)) => panic!(
-            "expected silence on bob_ctl after full-path admission, got type byte {:?}",
-            other.v1_type_byte()
-        ),
-        Ok(Err(e)) => panic!("bob_ctl read error: {e}"),
-    }
-    // Owner-only proxy (empty allow_users → [owner] in Go): the same Go
-    // literal, since the owner-only and allow-list denials share one text.
+
+    // Full arm (real punch request with valid sk, Go v0.72.1 #5656):
+    // allow_users MUST be enforced here as well — even when bypassing pre_check.
     expect_ctl_nat_hole_verdict(
         &mut bob_ctl,
-        "txn-bob-owneronly",
+        "txn-bob-full-denied",
+        "xcp-l",
+        "sk-xl",
+        false,
+        Some(&xtcp_ctl_allow_denied("bob", "xcp-l")),
+        "bob full NatHoleVisitor with valid sk on allow-list xtcp proxy",
+    )
+    .await;
+    // Provider control must NOT receive a ReqWorkConn for the denied session.
+    match tokio::time::timeout(Duration::from_millis(200), read_msg_v1(&mut owner_ctl)).await {
+        Err(_elapsed) => {}
+        Ok(Ok(other)) => panic!(
+            "denied full-path NatHoleVisitor must not notify provider, got type byte {:?}",
+            other.v1_type_byte()
+        ),
+        Ok(Err(e)) => panic!("owner_ctl read error: {e}"),
+    }
+
+    // Owner-only proxy (empty allow_users → [owner]): both pre_check and full
+    // arm reject bob with the same Go literal.
+    expect_ctl_nat_hole_verdict(
+        &mut bob_ctl,
+        "txn-bob-owneronly-pre",
         "xcp-o",
         "sk-xo",
         true,
@@ -665,12 +654,19 @@ async fn xtcp_allow_users_enforced_on_control_channel() {
         "bob pre_check on owner-only xtcp proxy",
     )
     .await;
+    expect_ctl_nat_hole_verdict(
+        &mut bob_ctl,
+        "txn-bob-owneronly-full",
+        "xcp-o",
+        "sk-xo",
+        false,
+        Some(&xtcp_ctl_allow_denied("bob", "xcp-o")),
+        "bob full NatHoleVisitor with valid sk on owner-only xtcp proxy",
+    )
+    .await;
 
-    // Audit round-15 pin (frp-server/src/control/nathole.rs:530/541, Go controller.go:
-    // 189-191): the FULL path (pre_check=false) verifies proxy-exists +
-    // sign key only — a wrong sign_key (here: a key generated from a
-    // different sk) is rejected with the exact Go literal. (The valid-sk
-    // full-path admission was proven above with the silence arm.)
+    // Full path with a WRONG sign_key: verified BEFORE allow_users so a client
+    // without the proxy secret key cannot probe membership via error messages.
     expect_ctl_nat_hole_verdict(
         &mut bob_ctl,
         "txn-bob-full-wrongsk",
@@ -682,10 +678,7 @@ async fn xtcp_allow_users_enforced_on_control_channel() {
     )
     .await;
 
-    // Audit round-15 pin (frp-server/src/control/nathole.rs:467, Go controller.go:159/187):
-    // a NatHoleVisitor naming a proxy this server never registered is
-    // answered with the exact Go ghost literal — no user/sk auth involved
-    // (the provider's server has no such proxy under ANY run).
+    // NatHoleVisitor naming a never-registered proxy returns the ghost literal.
     expect_ctl_nat_hole_verdict(
         &mut bob_ctl,
         "txn-bob-ghost",
@@ -697,8 +690,8 @@ async fn xtcp_allow_users_enforced_on_control_channel() {
     )
     .await;
 
-    // alice: listed user. Registration succeeds (Go parity ack = ReqWorkConn)
-    // and her pre_check passes the gate (error None).
+    // alice: listed user. Registration succeeds (Go parity ack = ReqWorkConn),
+    // pre_check passes (error None), and full punch request reaches provider.
     let (mut alice_ctl, _) = login_with_identity(addr, "alice", HashMap::new())
         .await
         .expect("alice login");
@@ -722,6 +715,27 @@ async fn xtcp_allow_users_enforced_on_control_channel() {
         "alice pre_check on allow-list xtcp proxy",
     )
     .await;
+    write_msg_v1(
+        &mut alice_ctl,
+        &xtcp_visitor_msg("txn-alice-full", "xcp-l", "sk-xl", false),
+    )
+    .await
+    .expect("alice full NatHoleVisitor");
+    match recv_msg(&mut owner_ctl, "owner ReqWorkConn for alice full admission").await {
+        FrpMessage::ReqWorkConn(_) => {}
+        other => panic!(
+            "expected ReqWorkConn to provider after alice full-path admission, got type byte {:?}",
+            other.v1_type_byte()
+        ),
+    }
+    match tokio::time::timeout(Duration::from_millis(300), read_msg_v1(&mut alice_ctl)).await {
+        Err(_elapsed) => {}
+        Ok(Ok(other)) => panic!(
+            "expected silence on alice_ctl after full-path admission, got type byte {:?}",
+            other.v1_type_byte()
+        ),
+        Ok(Err(e)) => panic!("alice_ctl read error: {e}"),
+    }
 
     // owner: admitted on his own owner-only proxy.
     expect_ctl_nat_hole_verdict(
@@ -740,7 +754,7 @@ async fn xtcp_allow_users_enforced_on_control_channel() {
     drop(owner_ctl);
 }
 
-/// XTCP fresh-conn site (frp-server/src/handlers/dispatch.rs:455-473 pre_check + :586-599
+/// XTCP fresh-conn site (frp-server/src/handlers/dispatch.rs:475-493 pre_check + :613-621
 /// full): a fresh TCP NatHoleVisitor carries no user identity (""), so a
 /// restricted proxy refuses it with the fresh-path texts — restricted
 /// proxies must be reached over the control channel instead.
@@ -798,6 +812,185 @@ async fn xtcp_fresh_conn_restricted_proxy_refused() {
             other.v1_type_byte()
         ),
     }
+
+    drop(owner_ctl);
+}
+
+/// Regression for RT-01 & RT-04: unauthenticated `NewVisitorConn` and
+/// `NatHoleVisitor` must only target visitor/XTCP proxies (`stcp`/`xtcp`/`sudp`
+/// for `NewVisitorConn`, `xtcp` for `NatHoleVisitor`) — never non-visitor
+/// proxies such as Basic-Auth `http` or `tcp`.
+#[tokio::test]
+async fn rt01_and_rt04_non_visitor_proxies_rejected_on_visitor_endpoints() {
+    let port = allocate_port();
+    let vhost_http_port = allocate_port();
+    let tcp_remote_port = allocate_port();
+    let cfg = ServerConfig {
+        bind_addr: "127.0.0.1".into(),
+        bind_port: port,
+        vhost_http_port,
+        auth: test_auth_cfg(),
+        ..Default::default()
+    };
+    let (_handle, _) = start_test_server(cfg).await;
+    let addr = test_addr(port);
+
+    // Owner logs in with empty user ("", default client config) and registers
+    // an HTTP Basic-Auth proxy + a plain TCP proxy (both have sk = None,
+    // user = "", allow_users = []).
+    let (mut owner_ctl, _) = login_with_identity(addr, "", HashMap::new())
+        .await
+        .expect("owner login");
+
+    let http_np = NewProxy {
+        proxy_name: "http-secret".into(),
+        proxy_type: "http".into(),
+        sk: None,
+        use_encryption: None,
+        use_compression: None,
+        group: None,
+        group_key: None,
+        local_str: Some("127.0.0.1:9999".into()),
+        remote_port: None,
+        custom_domains: Some(vec!["auth.example.com".into()]),
+        subdomain: None,
+        locations: None,
+        http_user: None,
+        http_pwd: Some("secret".into()),
+        host_header_rewrite: None,
+        headers: None,
+        response_headers: None,
+        route_by_http_user: None,
+        allow_users: None,
+        bandwidth_limit: None,
+        bandwidth_limit_mode: None,
+        annotations: None,
+        metas: None,
+        multiplexer: None,
+        virtual_net: None,
+        proxy_protocol_version: None,
+        advertise_subnet: None,
+        vnet_ip: None,
+        vnet_netmask: None,
+        vnet_mtu: None,
+    };
+    write_msg_v1(&mut owner_ctl, &FrpMessage::NewProxy(Box::new(http_np)))
+        .await
+        .expect("send http NewProxy");
+    match recv_msg(&mut owner_ctl, "http NewProxyResp").await {
+        FrpMessage::NewProxyResp(r) => assert!(r.error.is_none(), "{:?}", r.error),
+        other => panic!("expected NewProxyResp, got {:?}", other.v1_type_byte()),
+    }
+
+    let tcp_np = NewProxy {
+        proxy_name: "tcp-internal".into(),
+        proxy_type: "tcp".into(),
+        sk: None,
+        use_encryption: None,
+        use_compression: None,
+        group: None,
+        group_key: None,
+        local_str: Some("127.0.0.1:9999".into()),
+        remote_port: Some(tcp_remote_port as i32),
+        custom_domains: None,
+        subdomain: None,
+        locations: None,
+        http_user: None,
+        http_pwd: None,
+        host_header_rewrite: None,
+        headers: None,
+        response_headers: None,
+        route_by_http_user: None,
+        allow_users: None,
+        bandwidth_limit: None,
+        bandwidth_limit_mode: None,
+        annotations: None,
+        metas: None,
+        multiplexer: None,
+        virtual_net: None,
+        proxy_protocol_version: None,
+        advertise_subnet: None,
+        vnet_ip: None,
+        vnet_netmask: None,
+        vnet_mtu: None,
+    };
+    write_msg_v1(&mut owner_ctl, &FrpMessage::NewProxy(Box::new(tcp_np)))
+        .await
+        .expect("send tcp NewProxy");
+    match recv_msg(&mut owner_ctl, "tcp NewProxyResp").await {
+        FrpMessage::NewProxyResp(r) => assert!(r.error.is_none(), "{:?}", r.error),
+        other => panic!("expected NewProxyResp, got {:?}", other.v1_type_byte()),
+    }
+
+    // 1) Unauthenticated NewVisitorConn against http/tcp proxies must reject with "proxy not found".
+    for target in ["http-secret", "tcp-internal"] {
+        let mut io = fresh_conn_with_first_frame(
+            addr,
+            FrpMessage::NewVisitorConn(msg::NewVisitorConn {
+                proxy_name: target.into(),
+                sign_key: None,
+                timestamp: None,
+                use_encryption: None,
+                use_compression: None,
+                run_id: None,
+            }),
+        )
+        .await;
+        match recv_msg(&mut io, "NewVisitorConnResp").await {
+            FrpMessage::NewVisitorConnResp(resp) => {
+                assert_eq!(
+                    resp.error.as_deref(),
+                    Some("proxy not found"),
+                    "non-visitor proxy {target} must be rejected on NewVisitorConn: {:?}",
+                    resp.error
+                );
+            }
+            other => panic!(
+                "expected NewVisitorConnResp, got {:?}",
+                other.v1_type_byte()
+            ),
+        }
+    }
+
+    // 2) Unauthenticated NatHoleVisitor (pre_check=true and false) against http/tcp proxies
+    // must reject with "xtcp server for [...] doesn't exist".
+    for target in ["http-secret", "tcp-internal"] {
+        for pre_check in [true, false] {
+            let mut io = fresh_conn_with_first_frame(
+                addr,
+                FrpMessage::NatHoleVisitor(msg::NatHoleVisitor {
+                    transaction_id: format!("tx-{target}-{pre_check}"),
+                    proxy_name: target.into(),
+                    pre_check,
+                    protocol: None,
+                    sign_key: None,
+                    timestamp: None,
+                    mapped_addrs: None,
+                    assisted_addrs: None,
+                }),
+            )
+            .await;
+            match recv_msg(&mut io, "NatHoleResp").await {
+                FrpMessage::NatHoleResp(resp) => {
+                    assert_eq!(
+                        resp.error.as_deref(),
+                        Some(xtcp_ctl_ghost_does_not_exist(target).as_str()),
+                        "non-xtcp proxy {target} must be rejected on NatHoleVisitor: {:?}",
+                        resp.error
+                    );
+                }
+                other => panic!("expected NatHoleResp, got {:?}", other.v1_type_byte()),
+            }
+        }
+    }
+
+    // Ensure no ReqWorkConn leaked to owner_ctl.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), read_msg_v1(&mut owner_ctl))
+            .await
+            .is_err(),
+        "rejected visitor/nathole probes must never request a work conn from provider"
+    );
 
     drop(owner_ctl);
 }

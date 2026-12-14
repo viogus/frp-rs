@@ -358,7 +358,7 @@ the group, so missing one releases them while a sibling is still live:
 - the dashboard delete path, `cleanup_deleted_proxy_port`
   (`frp-server/src/dashboard.rs:1224-1225`);
 - the TCP-group load-balance filter in the pool dispatch path
-  (`frp-server/src/control/pool.rs:803`, in `handle_proxy_user_conn`).
+  (`frp-server/src/control/pool.rs:824`, in `handle_proxy_user_conn`).
 
 Those are the **tcp**-group sites; HTTP/HTTPS and TCPMux group members route
 through their own, separate predicates. The `kind_https` line at
