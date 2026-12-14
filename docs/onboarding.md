@@ -71,7 +71,7 @@ and two gates that must be run and cited for anything touching protocol,
 transport, encryption or a proxy:
 
 ```bash
-bash scripts/compat-test.sh                     # 86 scenarios against Go frp v0.72.0
+bash scripts/compat-test.sh                     # 86 scenarios against Go frp v0.72.1
 bash scripts/protocol-matrix.sh                 # 11 transport rows must move bytes
 ```
 

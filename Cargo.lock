@@ -1038,7 +1038,7 @@ dependencies = [
 
 [[package]]
 name = "frp-client"
-version = "0.72.0"
+version = "0.72.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -1069,7 +1069,7 @@ dependencies = [
 
 [[package]]
 name = "frp-core"
-version = "0.72.0"
+version = "0.72.1"
 dependencies = [
  "aes",
  "anyhow",
@@ -1119,7 +1119,7 @@ dependencies = [
 
 [[package]]
 name = "frp-server"
-version = "0.72.0"
+version = "0.72.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -1163,7 +1163,7 @@ dependencies = [
 
 [[package]]
 name = "frpc"
-version = "0.72.0"
+version = "0.72.1"
 dependencies = [
  "frp-client",
  "frp-core",
@@ -1175,7 +1175,7 @@ dependencies = [
 
 [[package]]
 name = "frps"
-version = "0.72.0"
+version = "0.72.1"
 dependencies = [
  "frp-core",
  "frp-server",

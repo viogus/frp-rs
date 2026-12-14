@@ -1290,7 +1290,7 @@ the bound cannot be the cause):
 | one KCP flow, 512 MiB | 116.0 / 115.6 MiB/s | 107.2 / 119.1 |
 
 Two datagrams per second per idle session per end is invisible in CPU and in
-throughput, and the compat suite against Go frp v0.72.0 stays green.
+throughput, and the compat suite against Go frp v0.72.1 stays green.
 
 **When to turn it off.** The probe is inbound traffic, so it cannot be told
 apart from a dead peer when that direction is closed while the tunnel is idle —
