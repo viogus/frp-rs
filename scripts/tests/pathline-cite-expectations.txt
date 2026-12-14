@@ -56,7 +56,7 @@ docs/config.md	25	-	4b0b3551a5d1e2d1	-	absolute	scripts/tests/docs-go-column.sh	
 docs/config.md	25	-	4b0b3551a5d1e2d1	-	absolute	scripts/tests/docs-go-column.sh	docs/config.md:25	64
 docs/config.md	675	-	6ab008a0707cd783	-	absolute	docs/developing.md	docs/config.md:675	4124
 docs/deployment.md	900	-	4459a65e565615ca	-	absolute	frp-core/src/config/tests.rs	docs/deployment.md:900	13412
-docs/developing.md	3932	-	f5cdbd4e6493ff81	-	absolute	scripts/repo-health.sh	docs/developing.md:3932	2478
+docs/developing.md	3932	-	f5cdbd4e6493ff81	-	absolute	scripts/repo-health.sh	docs/developing.md:3932	2473
 frp-client/src/admin.rs	1327	-	11314c6e379da4e8	-	absolute	.github/workflows/ci.yml	frp-client/src/admin.rs:1327	4380
 frp-client/src/admin.rs	1327	-	11314c6e379da4e8	-	absolute	docs/config.md	frp-client/src/admin.rs:1327	195
 frp-client/src/admin.rs	1342	-	4c89606352d037fc	-	absolute	.github/workflows/ci.yml	frp-client/src/admin.rs:1342	4381
@@ -623,8 +623,8 @@ scripts/tests/repo-health-fixtures.sh	628	-	6018ad7271207f2f	-	absolute	scripts/
 scripts/tests/repo-health-fixtures.sh	666	-	ea3a01e306ae784f	-	absolute	.github/workflows/ci.yml	scripts/tests/repo-health-fixtures.sh:666	273
 scripts/tests/rss-soak-run-dir.sh	57	-	b73144f48f56d3ae	-	absolute	scripts/frp-stress/baselines/README.md	scripts/tests/rss-soak-run-dir.sh:57	159
 scripts/tests/rss-soak-run-dir.sh	93	-	4aba9fd2ed383d4a	-	absolute	scripts/frp-stress/baselines/README.md	scripts/tests/rss-soak-run-dir.sh:93	162
-vendor/rustls/README-FRP-RS.md	101	-	da2f3d4cfb7eb930	-	absolute	scripts/repo-health.sh	vendor/rustls/README-FRP-RS.md:101	2472
-vendor/rustls/README-FRP-RS.md	147	-	061ba1967b15cb2c	-	absolute	scripts/repo-health.sh	vendor/rustls/README-FRP-RS.md:147	2475
+vendor/rustls/README-FRP-RS.md	101	-	da2f3d4cfb7eb930	-	absolute	scripts/repo-health.sh	vendor/rustls/README-FRP-RS.md:101	2467
+vendor/rustls/README-FRP-RS.md	147	-	061ba1967b15cb2c	-	absolute	scripts/repo-health.sh	vendor/rustls/README-FRP-RS.md:147	2470
 vendor/yamux/src/connection.rs	183	-	01846589e610cd4d	-	shorthand	vendor/yamux/README-FRP-RS.md	:183	385
 vendor/yamux/src/connection.rs	240	-	fe141fed83051941	-	absolute	vendor/yamux/README-FRP-RS.md	vendor/yamux/src/connection.rs:240	384
 vendor/yamux/src/connection.rs	606	-	1d0557bbcd66a8dd	-	absolute	vendor/yamux/README-FRP-RS.md	vendor/yamux/src/connection.rs:606	406

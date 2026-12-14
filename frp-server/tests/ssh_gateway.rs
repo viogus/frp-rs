@@ -1174,7 +1174,7 @@ async fn test_ssh_gateway_frps_eof_reaches_client() {
 /// always got a fresh Reject round-trip.
 ///
 /// Wire signature of the cutoff: the russh CLIENT maps a dropped connection
-/// during auth to `Ok(Failure { empty methods })` (vendor/russh client
+/// during auth to `Ok(Failure { empty methods })` (russh client
 /// `wait_recv_reply`, receiver-closed arm — client/mod.rs), so the result
 /// TYPE cannot distinguish a server cutoff from a normal reject. What
 /// distinguishes them on the wire: every evaluated rejection round-trip is
@@ -1203,7 +1203,7 @@ async fn test_ssh_gateway_password_throttle_cuts_off_fresh_connection() {
     // auth_rejection_time) while the ~15s SSH_AUTH_DEADLINE watchdog kills
     // the session at ~15s — the attempt's slot is still consumed at
     // arrival (~12.3s, before the sleep), and the russh CLIENT maps the
-    // dropped session to Ok(Failure) (vendor/russh client
+    // dropped session to Ok(Failure) (russh client
     // `wait_recv_reply` receiver-closed arm), so `!auth.success()` holds
     // on every arm either way.
     //

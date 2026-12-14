@@ -493,7 +493,7 @@ larger than a release build.
 
 **What frp-rs is not.** Go frp wins on ecosystem, documentation, community and
 cross-compilation. frp-rs has a single maintainer and no third-party security audit.
-`rustls`, `yamux` and `russh` are vendored, so `cargo update` does not deliver their
+`rustls` and `yamux` are vendored, so `cargo update` does not deliver their
 security releases — that check is manual (see [Vendored crates](#vendored-crates)).
 And `panic = "abort"` means one panic takes down that frps process and every proxy on
 it. "Memory safety" is **not** a difference: Go is memory-safe too; the Rust-specific
@@ -503,7 +503,7 @@ claims are *no GC*, *no runtime*, and *compile-time data-race freedom*.
 
 ## Vendored crates
 
-Three crates are patched via `[patch.crates-io]` in the workspace `Cargo.toml`.
+Two crates are patched via `[patch.crates-io]` in the workspace `Cargo.toml`.
 Each exists for a concrete, documented reason and **each has an exit condition** —
 a vendored crypto/TLS tree is a maintenance liability, not a resting state.
 
@@ -511,10 +511,9 @@ a vendored crypto/TLS tree is a maintenance liability, not a resting state.
 |---|---|---|---|
 | [`rustls`](vendor/rustls/README-FRP-RS.md) | 0.23.46 | Two patches. (1) Go frp XTCP QUIC visitors send the peer `"ip:port"` as the TLS SNI and rustls 0.23 rejects it as invalid; the patch treats an invalid SNI as *no SNI* (server-side only). (2) The deframer reads in 4 KiB steps and frees the grown buffer whenever it empties, which cost `Vec::resize` 16.9% of frpc's samples in a bulk transfer; it now reads a whole record per syscall (+4.2% throughput, −4.8% CPU). | **Delete when the workspace moves to rustls ≥ 0.24** — `invalid_sni_policy = IgnoreAll` is native there. Until then, track 0.23.x `RUSTSEC` advisories manually on every release. 0.23.46 is the fix for RUSTSEC-2026-0346/-0347/-0348/-0349 (published 2026-10-14); the earlier 0.23.45 bump fixed GHSA-2mjx-qc3c-rqvc (affects 0.23.13–0.23.44). |
 | [`yamux`](vendor/yamux/README-FRP-RS.md) | 0.14.1 | 6 patches: per-stream RST at the inbound stream cap (instead of a session-killing GoAway, matching Go frp's fork), a per-stream receive-window cap, window-growth RTT seeding, a send+read body-buffer pool (with `alloc_zeroed`/4 KiB zero-slab fill and immediate consumed-chunk return), an exact `outbound_unacked` ACK counter, and a split read/driver-owned `Writer` with vectored `writev` and 16-frame burst flushing (no `tokio` dep). | Upstream each patch, or re-apply on every yamux bump (each patch section lists its own upgrade note). The read-side lost-wakeup fix carried at 0.14.0 is upstream as of 0.14.1 (`libp2p/rust-yamux` PR #233, closing issue #232, commit `a9ea49e4`). The vendored crate is not a workspace member, so no gate compiles its own tests; its README lists the two manual re-check commands. |
-| [`russh`](vendor/russh/README-FRP-RS.md) | 0.65.4 | 4 patches dropping the `ssh-key` `encryption` + `ppk`, `pkcs8` `encryption`, and `pkcs5` (`md5 0.8`) chains, unused direct deps (`ghash`, `polyval`, `pbkdf2`), and `russh-util` 0.52.0 (in-tree `std::time::Instant` + `tokio::task`, retiring `chrono` 0.4.45 / `RUSTSEC-2026-0543` and removing its `oneshot` spawner wrapper), which the SSH gateway never uses (`load_secret_key(path, None)` only; no `wasm32` target). | Drop when upstream makes those `ssh-key` features and `russh-util` optional. |
 
 > The rustls patch is the security-sensitive one, and **`cargo update` will not
-> pick up upstream security releases for any of these three** — `[patch.crates-io]`
+> pick up upstream security releases for either of these two** — `[patch.crates-io]`
 > pins them. The manual advisory check is a step in the
 > [pre-release checklist](docs/developing.md#pre-release-checklist), not something
 > a tool will remind you about.

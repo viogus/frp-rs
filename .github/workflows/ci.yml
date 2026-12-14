@@ -167,7 +167,7 @@ jobs:
           log=/tmp/frp-repo-health-fixtures.$$.log
           status=0
           guard_file=scripts/tests/repo-health-fixtures.sh
-          guard_pin=70f7329c18be220cf6541ce7853d8d4aadea9bd070818cd5565ccf433e9b7cf3
+          guard_pin=e64bdc0b77a4613b03bda45fd66ba93724ee4afaa13a379e7e3242c041294060
           # The declared check total and the absolute floor under it, the
           # same pair the three steps below use: the `ok`-line count is
           # compared for equality with `guard_exact`, so a fixture case
@@ -1772,7 +1772,7 @@ jobs:
           guard_subject=scripts/tests/pathline-cite-guard.sh
           guard_subject_pin=fab581a500a64cf2dfe4f65272da18ecbacd0eee76b778528b47f1eb44fdad45
           guard_data_file=scripts/tests/pathline-cite-expectations.txt
-          guard_data_pin=0a0285a7e6dec451d559f0166d5a3f46bd15268c8796495cea793fab81075e33
+          guard_data_pin=1da75409f74060fe84201558b25244d701f84e538ad365b77d6f3ac6f28c81b6
           guard_exact=118
           guard_floor=118
           guard_canary='witness M1: one-line insert reddened notes.md:1'
@@ -4851,7 +4851,7 @@ jobs:
         # the license/advisory checks.
         run: cargo deny --all-features check
       # Appended at EOF so no existing `ci.yml:<n>` citation is renumbered by
-      # this step. The three `[patch.crates-io]` crates have no registry source,
+      # this step. The two `[patch.crates-io]` crates have no registry source,
       # so cargo-deny and cargo-audit drop them *before* the advisory lookup:
       # a vulnerability in a vendored version is invisible to the two steps
       # above. This re-derives the verdict from the versions pinned in
@@ -4933,7 +4933,7 @@ jobs:
           set -o pipefail
           status=0
           guard_file=scripts/tests/health-step-log-privacy.sh
-          guard_pin=80412c9994ab8c7fe3da5e100c1b2e38b2b3fa159bf7236896f4a27856346d5e
+          guard_pin=303f7dccfc8d25f2e96fd61fc13329ca1c6d87f8f390e55ac29cacbeab8e7333
           guard_exact=114
           guard_floor=114
           log=/tmp/frp-health-step-log-privacy.$$.log

@@ -879,8 +879,7 @@ new_tree() {
 new_full_tree() {
   d=$(new_tree "$1") || return 1
   mkdir -p "$d/frp-core/src" "$d/frp-vnet/src" "$d/frp-core/benches" \
-           "$d/frp-server/benches" "$d/vendor/rustls" "$d/vendor/yamux" \
-           "$d/vendor/russh" || return 1
+           "$d/frp-server/benches" "$d/vendor/rustls" "$d/vendor/yamux" || return 1
   cp "$RC_PY" "$d/scripts/rust_comments.py" || return 1
   # `--list` must yield a non-empty token list or count_compat() reports a
   # partial tree and exits before unsafe_counts (site 4) runs.
@@ -891,7 +890,7 @@ exit 0
 STUB
   printf '#!/usr/bin/env bash\nexit 0\n' > "$d/scripts/protocol-matrix.sh"
   printf '[package]\nname = "frp-core"\nversion = "0.71.0"\n' > "$d/frp-core/Cargo.toml"
-  for v in rustls yamux russh; do
+  for v in rustls yamux; do
     printf '[package]\nname = "%s"\nversion = "1.2.3"\n' "$v" > "$d/vendor/$v/Cargo.toml"
   done
   printf 'pub fn placeholder() {}\n' > "$d/frp-core/src/lib.rs"
