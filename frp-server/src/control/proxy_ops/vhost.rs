@@ -709,4 +709,147 @@ mod proxy_ops_vhost_tests {
             "expected repeated-pair error after trailing-dot normalization, got: {err}"
         );
     }
+
+    #[tokio::test]
+    async fn lone_dot_custom_domain_rejected_and_managers_never_insert_empty_route_key() {
+        let state = crate::control::proxy_ops::unregister_generation_tests::test_state();
+        let (itx, _irx) = mpsc::channel(16);
+        let mut handles = HashMap::new();
+        let mut udp_sockets = HashMap::new();
+
+        // 1. validate_new_proxy rejects custom_domains = ["."] while keeping
+        // sub_domain_host = "." with multi-dot custom_domains allowed.
+        let err = crate::control::proxy_ops::validate::validate_new_proxy(
+            &http_np("dot-http", vec!["."], None, None, None),
+            "",
+        )
+        .expect_err("custom_domains = [\".\"] must be rejected by validate_new_proxy");
+        assert!(err.contains("empty"), "unexpected error: {err}");
+        assert!(
+            crate::control::proxy_ops::validate::validate_new_proxy(
+                &http_np("two-dots-ok", vec!["a.b.."], None, None, None),
+                ".",
+            )
+            .is_ok(),
+            "sub_domain_host = \".\" with multi-dot custom domain must stay allowed"
+        );
+
+        // Full handle_new_proxy pipeline rejects "." across http, https, and tcpmux.
+        for proxy_type in ["http", "https", "tcpmux"] {
+            let mut np = http_np(&format!("dot-{proxy_type}"), vec!["."], None, None, None);
+            np.proxy_type = proxy_type.to_string();
+            if proxy_type == "tcpmux" {
+                np.multiplexer = Some("httpconnect".to_string());
+            }
+            let mut w = Vec::new();
+            assert!(
+                !crate::control::proxy_ops::handle_new_proxy(
+                    np,
+                    "run-dot",
+                    1,
+                    &state,
+                    &mut w,
+                    &itx,
+                    &mut handles,
+                    &mut udp_sockets,
+                    false,
+                )
+                .await,
+                "handle_new_proxy must reject custom_domains=[\".\"] for {proxy_type}"
+            );
+            assert!(decode_resp_err(&w).await.is_some());
+        }
+
+        // 2. Direct VhostManager::register with ["."] skips the empty
+        // post-normalization domain and structurally never matches lookup("", ...).
+        let vhost = crate::vhost::VhostManager::new();
+        vhost
+            .register(
+                "raw-http-dot",
+                &[".".to_string()],
+                "http",
+                &["/".to_string()],
+                "run-1",
+                "",
+                "",
+                "",
+                "",
+                &[],
+                "",
+            )
+            .await
+            .expect("direct VhostManager::register skips empty normalized domain");
+        vhost
+            .register(
+                "raw-https-dot",
+                &[".".to_string()],
+                "https",
+                &[],
+                "run-1",
+                "",
+                "",
+                "",
+                "",
+                &[],
+                "",
+            )
+            .await
+            .expect("direct HTTPS VhostManager::register skips empty normalized domain");
+        assert!(vhost.lookup("", "/", "", "http").await.is_none());
+        assert!(vhost.lookup_combined("", "/", "", "http").await.is_none());
+        assert!(vhost.lookup(".", "/", "", "http").await.is_none());
+        assert!(vhost.lookup("", "", "", "https").await.is_none());
+        assert!(vhost.lookup_combined("", "", "", "https").await.is_none());
+        assert!(vhost.lookup(".", "", "", "https").await.is_none());
+
+        // 3. Direct TcpMuxManager::register with ["."] skips the empty
+        // post-normalization domain and structurally never matches lookup("", "").
+        let tcpmux = crate::tcpmux::TcpMuxManager::new();
+        tcpmux
+            .register(
+                "raw-tcpmux-dot",
+                &[".".to_string()],
+                "run-1",
+                "",
+                "",
+                "",
+                &[],
+                "",
+            )
+            .await
+            .expect("direct TcpMuxManager::register skips empty normalized domain");
+        assert!(tcpmux.lookup("", "").await.is_none());
+        assert!(tcpmux.lookup(".", "").await.is_none());
+
+        // 4. Group controllers also reject empty post-normalization domains.
+        for raw in ["", "."] {
+            assert_eq!(
+                state
+                    .http_group_ctl
+                    .register_member("g-http", "k", raw, "/", "", "p1")
+                    .await
+                    .err()
+                    .as_deref(),
+                Some("group params invalid")
+            );
+            assert_eq!(
+                state
+                    .http_group_ctl
+                    .register_https_member("g-https", "k", raw, "p1")
+                    .await
+                    .err()
+                    .as_deref(),
+                Some("group params invalid")
+            );
+            assert_eq!(
+                state
+                    .tcpmux_group_ctl
+                    .register_member("g-tcpmux", "k", raw, "", "", "", "p1")
+                    .await
+                    .err()
+                    .as_deref(),
+                Some("group params invalid")
+            );
+        }
+    }
 }

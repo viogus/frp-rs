@@ -38,12 +38,14 @@ impl Rtt {
     }
 
     pub(crate) fn with_ping_interval(ping_interval: Duration) -> Self {
+        Self::with_ping_interval_at(ping_interval, Instant::now())
+    }
+
+    fn with_ping_interval_at(ping_interval: Duration, now: Instant) -> Self {
         Self {
             inner: Arc::new(Mutex::new(RttInner {
                 rtt: None,
-                state: RttState::Waiting {
-                    next: Some(Instant::now()),
-                },
+                state: RttState::Waiting { next: Some(now) },
             })),
             next_id: Arc::new(AtomicU32::new(0)),
             ping_interval,
@@ -51,8 +53,11 @@ impl Rtt {
     }
 
     pub(crate) fn next_ping(&mut self) -> Option<Frame<Ping>> {
+        self.next_ping_at(Instant::now())
+    }
+
+    fn next_ping_at(&mut self, now: Instant) -> Option<Frame<Ping>> {
         let state = &mut self.inner.lock().state;
-        let now = Instant::now();
 
         let due = match state {
             RttState::AwaitingPong { .. } => return None,
@@ -60,7 +65,14 @@ impl Rtt {
                 if *next > now {
                     return None;
                 }
-                *next
+                let grid_due = if !self.ping_interval.is_zero()
+                    && now.saturating_duration_since(*next) >= self.ping_interval
+                {
+                    now
+                } else {
+                    *next
+                };
+                grid_due
             }
             RttState::Waiting { next: None } => return None,
         };
@@ -76,6 +88,10 @@ impl Rtt {
     }
 
     pub(crate) fn handle_pong(&mut self, received_id: u32) -> Action {
+        self.handle_pong_at(received_id, Instant::now())
+    }
+
+    fn handle_pong_at(&mut self, received_id: u32, now: Instant) -> Action {
         let inner = &mut self.inner.lock();
 
         let (sent_at, due, expected_id) = match inner.state {
@@ -91,7 +107,6 @@ impl Rtt {
             return Action::Terminate(Frame::protocol_error());
         }
 
-        let now = Instant::now();
         let rtt = now.saturating_duration_since(sent_at);
         inner.rtt = Some(rtt);
         log::debug!("received pong {received_id}, estimated round-trip-time {rtt:?}");
@@ -246,5 +261,55 @@ mod tests {
             rtt.next_ping().is_some(),
             "grid-anchored schedule must fire at T_conn + 60 ms without skipping tick #1"
         );
+    }
+
+    #[test]
+    fn delayed_initial_poll_reanchors_grid_without_skipping_alternate_ticks() {
+        let t0 = Instant::now();
+        let mut rtt = Rtt::with_ping_interval_at(Duration::from_secs(1), t0);
+
+        // Connection created at t0, but first driver poll arrives 1.96s later
+        // (e.g. server_mux waiting for stream #1 before starting its 1s
+        // keepalive_timer at t0 + 1.96s). With 60ms RTT, the pong lands at
+        // t0 + 2.02s — without re-anchoring `due` to t0 + 1.96s, the old t0
+        // grid would advance to t0 + 3.00s and step right over the t0 + 2.96s
+        // keepalive tick (and every alternate tick thereafter).
+        let p0 = rtt
+            .next_ping_at(t0 + Duration::from_millis(1960))
+            .expect("initial ping after 1.96s stream-1 delay");
+        assert!(matches!(
+            rtt.handle_pong_at(p0.id(), t0 + Duration::from_millis(2020)),
+            Action::None
+        ));
+        assert_eq!(rtt.get(), Some(Duration::from_millis(60)));
+
+        // Every subsequent 1s keepalive tick (2.96s, 3.96s, 4.96s) must emit a
+        // ping without skipping alternate ticks, even when an intermediate tick
+        // also experiences normal (< ping_interval) wakeup jitter.
+        let p1 = rtt
+            .next_ping_at(t0 + Duration::from_millis(2960))
+            .expect("ping must fire on 2.96s tick without skipping");
+        assert!(matches!(
+            rtt.handle_pong_at(p1.id(), t0 + Duration::from_millis(3020)),
+            Action::None
+        ));
+
+        // +15ms wakeup jitter on the 3.96s tick stays phase-locked to 1.96s + k*1s,
+        // so the 4.96s tick (without jitter) still fires right on schedule.
+        let p2 = rtt
+            .next_ping_at(t0 + Duration::from_millis(3975))
+            .expect("ping must fire on jittered 3.96s tick");
+        assert!(matches!(
+            rtt.handle_pong_at(p2.id(), t0 + Duration::from_millis(4035)),
+            Action::None
+        ));
+
+        let p3 = rtt
+            .next_ping_at(t0 + Duration::from_millis(4960))
+            .expect("ping must stay phase-locked and fire on 4.96s tick");
+        assert!(matches!(
+            rtt.handle_pong_at(p3.id(), t0 + Duration::from_millis(5020)),
+            Action::None
+        ));
     }
 }

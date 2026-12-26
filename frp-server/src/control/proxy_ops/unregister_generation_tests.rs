@@ -175,7 +175,7 @@ async fn stale_failure_cannot_unregister_superseding_control() {
 /// and asserts `plugin_manager.user_info` is `Some`, but the
 /// `#[cfg(not(feature = "http-proxy"))]` stub at
 /// frp-server/src/plugin/mod.rs:17-55 makes the first a no-op (:50) and
-/// the second return `None` (:51-53), so the `assert_eq!` at unregister_generation_tests.rs:206 cannot
+/// the second return `None` (:51-53), so the `assert_eq!` at unregister_generation_tests.rs:205 cannot
 /// hold in that configuration. Measured: `cargo test -p frp-server
 /// --no-default-features --lib unregister_generation_tests` ->
 /// `48 passed; 1 failed` (`left: None`, `right: Some("fresh")`); with

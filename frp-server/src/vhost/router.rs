@@ -423,8 +423,8 @@ impl VhostManager {
         // never runs, and the proxy is accepted (listening nothing).
         let domains: Vec<String> = domains
             .iter()
-            .filter(|d| !d.is_empty())
             .map(|d| normalize_vhost_domain(d))
+            .filter(|d| !d.is_empty())
             .collect();
 
         // Effective location set for conflict checking. HTTPS/SNI (and the

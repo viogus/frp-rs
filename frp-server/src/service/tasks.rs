@@ -215,6 +215,12 @@ impl Service {
                 .run_id_to_ctl_tx
                 .remove_if(&run_id, |_, cur| cur.control_id == control_id);
             if let Some((_, removed_ctl)) = removed {
+                let has_close_proxy_plugin = state.plugin_manager.has_op("close_proxy");
+                let user_info = if has_close_proxy_plugin {
+                    state.plugin_manager.user_info(&run_id).unwrap_or_default()
+                } else {
+                    crate::plugin::UserInfo::default()
+                };
                 removed_ctl.ctl_cancel.cancel();
                 state
                     .client_registry
@@ -252,6 +258,7 @@ impl Service {
                 // The removed entry's own type drives the https
                 // gate-count decrement, so no separate get is needed.
                 let proxy_names = state.proxy_manager.list_client_proxy_names(&run_id).await;
+                let mut removed_proxy_names = Vec::new();
                 for name in proxy_names {
                     if let Some(removed) = state
                         .proxy_manager
@@ -260,6 +267,9 @@ impl Service {
                     {
                         if removed.proxy_type == "https" {
                             state.dec_https_proxy_count();
+                        }
+                        if has_close_proxy_plugin {
+                            removed_proxy_names.push(removed.name.clone());
                         }
                     }
                 }
@@ -336,6 +346,25 @@ impl Service {
                     state.plugin_manager.remove_user(&run_id, control_id);
                 }
                 drop(reaper_run_guard);
+                for pn in removed_proxy_names {
+                    let plugin_state = state.clone();
+                    let rid = run_id.clone();
+                    let ui = user_info.clone();
+                    tokio::spawn(async move {
+                        let _ = plugin_state
+                            .plugin_manager
+                            .notify_cancellable(
+                                "close_proxy",
+                                serde_json::json!({
+                                    "user": ui,
+                                    "proxy_name": pn,
+                                    "run_id": rid,
+                                }),
+                                &plugin_state.shutdown_token,
+                            )
+                            .await;
+                    });
+                }
                 tracing::info!(
                     run_id = %run_id,
                     "removed stale control entry (handler died)"

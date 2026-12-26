@@ -442,6 +442,49 @@ amplifies per-stream RSS:
   tail `Chunk` up to `16 KiB` total vector length, and shrink `seq` back toward
   `16` when drained after exceeding capacity `64`.
 
+## Patch: configurable target initial stream receive window (Go `fatedier/frp` `#5685`)
+
+Go `fatedier/frp` `#5685` raises each yamux stream's target initial receive
+window from `256 KiB` to `512 KiB` while keeping the wire baseline credit at
+`DEFAULT_CREDIT = 256 KiB` so unmodified yamux peers agree on the initial
+`256 KiB` window before any `WindowUpdate` frame arrives:
+
+- `src/lib.rs`: `Config` gains `initial_stream_receive_window: u32` (default
+  `DEFAULT_CREDIT = 256 KiB`) plus `Config::set_initial_stream_receive_window`
+  and `Config::initial_stream_receive_window`, asserting
+  `>= DEFAULT_CREDIT`, `<= max_stream_receive_window` (when set), and
+  `initial_stream_receive_window * max_num_streams <= max_connection_receive_window`
+  across `set_max_num_streams`, `set_max_connection_receive_window`,
+  `set_initial_stream_receive_window`, and `set_max_stream_receive_window`.
+- `src/connection/stream/flow_control.rs`: `FlowController::new` keeps
+  `receive_window = DEFAULT_CREDIT`, sets `max_receive_window = initial_window`,
+  and arms `pending_initial_window_update` whenever
+  `initial_window > DEFAULT_CREDIT` so the first `next_window_update` grants
+  the exact `+256 KiB` delta (`initial_window - DEFAULT_CREDIT`) without
+  tripping false BDP doubling under the seed-RTT growth gate.
+- `src/connection/stream.rs` and `src/connection.rs`: `Stream::send_initial_window_update`
+  queues that initial `WindowUpdate` delta frame on outbound first write and
+  inbound stream accept (`Active::on_data` and `Active::on_window_update`).
+
+## Patch: configurable RTT ping interval and phase-locked keepalive grid (Go `fatedier/frp` `#5730`)
+
+Upstream hard-codes a `10 s` RTT `PING` period inside `Rtt`, which starves
+liveness detection when a caller configures `tcp_mux_keepalive_interval < 10 s`
+(Go `fatedier/frp` `#5730` scales short keepalive intervals and idle bounds
+down below `10 s`):
+
+- `src/lib.rs` and `src/connection.rs`: `Config` gains `ping_interval: Duration`
+  (default `DEFAULT_PING_INTERVAL = 10 s`) with `Config::set_ping_interval`
+  (asserting non-zero) and `Config::ping_interval`, threaded into
+  `Rtt::with_ping_interval(cfg.ping_interval)` in `Active::new`.
+- `src/connection/rtt.rs`: `Rtt::handle_pong` schedules the next `PING` along a
+  phase-locked grid (`next_ping_deadline(due, now, ping_interval)`) instead of
+  `sent_at + ping_interval`, so sub-interval wakeup jitter on the caller's
+  keepalive timer never causes alternate ticks to see `next > now`; when an
+  initial stream-open wait or transport stall delays polling by
+  `>= ping_interval`, `Rtt::next_ping` re-anchors `due` to `now` so subsequent
+  ticks stay locked to the active timer phase without skipping alternate ticks.
+
 ## Minor deviations (not patches)
 
 - `frame::header::internal_error()` / `Frame::internal_error()` (GoAway
@@ -505,34 +548,36 @@ nothing about this crate's test targets.
 
 0.14.1; the full delta from the crates.io tarball against the normalized
 `Cargo.toml` is the table below. Re-diffed against the unpacked
-`yamux-0.14.1.crate` (30 018 bytes from crates.io) on 2026-10-29. Every
-difference, by file:
+`yamux-0.14.1.crate` (30 018 bytes from crates.io; line counts are
+`git diff --no-index --numstat` `+ins/-del` totals). Every difference, by file:
 
 | File | Changed lines | What |
 |------|---------------|------|
-| `Cargo.toml` | — | `crossbeam-queue = "0.3"` (body-pool patch); restored `[dev-dependencies.quickcheck]` + empty `[workspace]` (vendoring repair); the unused `[dependencies.tokio]` is removed (write-path split no longer needs it) |
-| `src/connection.rs` | — | per-stream RST on inbound cap; exact outbound-ACK counter; threads the body pool into `Active`/`frame::Writer`; `new_split` + driver-owned `Writer` with burst flush (`poll_writes`, `writer_needs_flush`, `reply_in_flight`) |
-| `src/connection/stream/flow_control.rs` | 210 | receive-window cap clamp; seed-RTT growth gate (`window_growth_gate_open`) |
-| `src/lib.rs` | 101 | `max_stream_receive_window` + setter; `window_growth_seed_rtt` + accessors, `WINDOW_GROWTH_SEED_RTT`, `Config::default()` seed; `web_time::Duration` import; clause additions inside upstream's `#[cfg(test)] impl Arbitrary for Config` (repair #3 above) |
-| `src/frame/io.rs` | — | `Io` split into `Reader`/`Writer`; pooled read/write bodies (`body_len >= 4096` threshold, `vec![0u8; len]` + `ZERO_CHUNK` slab fill under `opt-level = "z"`), `split_send_size` field, body return at `WriteState::Body` completion; `poll_finish_current`/`poll_send_frame`/`poll_flush_io` |
-| `src/chunks.rs` | — | coalesce small (`<= 4096 B`) incoming chunks up to `16 KiB` per tail `Chunk`; shrink drained `VecDeque` capacity > 64 back to 16; unit tests |
-| `src/connection/stream.rs` | — | body-pool field + `poll_write` reuse + immediate `poll_read` consumed-chunk return (`capacity >= 4096`); test call site gains the pool (repair #2 above) |
-| `src/connection/closing.rs` | — | takes ownership of the `frame::Writer` transferred from `Active` and drains it (`poll_drain`) |
-| `src/frame/header.rs` | 4 | `#[allow(dead_code)]` on `internal_error()` |
-| `src/frame.rs` | 4 | same, on `Frame::internal_error()` |
+| `Cargo.toml` | 23 (`+23/-0`) | `crossbeam-queue = "0.3"` (body-pool patch); restored `[dev-dependencies.quickcheck]` + empty `[workspace]` (vendoring repair); the unused `[dependencies.tokio]` is removed (write-path split no longer needs it) |
+| `src/connection.rs` | 495 (`+394/-101`) | per-stream RST on inbound cap; exact outbound-ACK counter; threads the body pool into `Active`/`frame::Writer`; `new_split` + driver-owned `Writer` with burst flush (`poll_writes`, `writer_needs_flush`, `reply_in_flight`); wires `Rtt::with_ping_interval(cfg.ping_interval)` and inbound `Stream::send_initial_window_update` |
+| `src/connection/rtt.rs` | 202 (`+183/-19`) | `DEFAULT_PING_INTERVAL`, `Rtt::with_ping_interval`, phase-locked `next_ping_deadline` grid with `>= ping_interval` delay re-anchoring in `next_ping`, `Arbitrary` update, and unit tests (`#5730`) |
+| `src/connection/stream/flow_control.rs` | 384 (`+347/-37`) | receive-window cap clamp; seed-RTT growth gate (`window_growth_gate_open`); `initial_stream_receive_window` baseline + `pending_initial_window_update` initial delta without false BDP doubling (`#5685`) |
+| `src/lib.rs` | 433 (`+416/-17`) | `initial_stream_receive_window`, `max_stream_receive_window`, `window_growth_seed_rtt` (`WINDOW_GROWTH_SEED_RTT` default seed), and `ping_interval` fields + accessors + cross-field window assertions (`DEFAULT_CREDIT = 256 KiB` preserved); `web_time::Duration` import; `#[cfg(test)] impl Arbitrary for Config` repair + config invariant tests |
+| `src/frame/io.rs` | 366 (`+278/-88`) | `Io` split into `Reader`/`Writer`; pooled read/write bodies (`body_len >= 4096` threshold, `vec![0u8; len]` + `ZERO_CHUNK` slab fill under `opt-level = "z"`), `split_send_size` field, body return at `WriteState::Body` completion; `poll_finish_current`/`poll_send_frame`/`poll_flush_io` |
+| `src/chunks.rs` | 86 (`+79/-7`) | coalesce small (`<= 4096 B`) incoming chunks up to `16 KiB` per tail `Chunk`; shrink drained `VecDeque` capacity > 64 back to 16; unit tests |
+| `src/connection/stream.rs` | 91 (`+89/-2`) | body-pool field + `poll_write` reuse + immediate `poll_read` consumed-chunk return (`capacity >= 4096`); `send_initial_window_update` + `Shared::has_pending_initial_window_update` (`#5685`); test call site gains the pool (repair #2 above) |
+| `src/connection/closing.rs` | 106 (`+53/-53`) | takes ownership of the `frame::Writer` transferred from `Active` and drains it (`poll_drain`) |
+| `src/frame/header.rs` | 4 (`+4/-0`) | `#[allow(dead_code)]` on `internal_error()` |
+| `src/frame.rs` | 6 (`+5/-1`) | same, on `Frame::internal_error()` |
 | `Cargo.lock` | — | present in the tarball, not vendored (regenerated by the standalone check) |
 | `LICENSE-APACHE`, `LICENSE-MIT` | added | license files, copied verbatim from upstream |
 | `README-FRP-RS.md` | added | this file |
 | `quickcheck-ext/` | added | vendored upstream test helper (repair #1 above) |
 
 Everything else — `Cargo.toml.orig`, `.cargo_vcs_info.json`, and every
-other file under `src/**` — is byte-identical to the tarball. Note the
-earlier revision of this section claimed the delta was exactly the five
-patches plus the two `#[allow(dead_code)]` annotations; that was wrong. It
-missed the test-only `closing.rs` constructor delta, and
-`src/connection/stream.rs` additionally carried two gratuitous rewrites of
-upstream idioms (`ready!(…?)` rewritten into explicit `match` arms in
-`poll_write`/`poll_flush`). Those rewrites were **dropped** — the upstream
-form compiles unchanged on the pinned toolchain — so `stream.rs` now
-differs only by the body-pool patch and the test call-site repair.
+other file under `src/**` (`src/connection/cleanup.rs`, `src/error.rs`, and
+`src/tagged_stream.rs`) — is byte-identical to the tarball. Note an
+earlier revision of this section claimed the delta was only the initial five
+patches plus the two `#[allow(dead_code)]` annotations; it now enumerates every
+modified file across all eight patches (plus the `chunks.rs` / small-frame
+threshold refinement), the `closing.rs` writer-drain split, and the test-only
+vendoring repairs. `src/connection/stream.rs` previously carried two gratuitous
+rewrites of upstream idioms (`ready!(…?)` rewritten into explicit `match` arms
+in `poll_write`/`poll_flush`); those rewrites were **dropped** because the
+upstream form compiles unchanged on the pinned toolchain.
 

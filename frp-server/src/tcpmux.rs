@@ -122,14 +122,14 @@ impl TcpMuxManager {
         let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let current = self.snapshot();
 
-        // Go frp compat (pkg/util/vhost/router.go, #5674): `Routers.Add`
-        // normalizes domains by lowercasing and stripping at most one trailing
-        // dot (`normalizeDomain`), so CONNECT Host lookups and conflict checks
-        // treat `example.com.` and `example.com` identically while preserving
-        // multi-dot suffixes (`example.com..` -> `example.com.`). Normalize
-        // each domain ONCE before the duplicate check, conflict check, insert,
-        // and by_proxy bookkeeping so register/unregister stay symmetric.
-        let domains: Vec<String> = domains.iter().map(|d| normalize_vhost_domain(d)).collect();
+        // Go frp compat (pkg/util/vhost/router.go, #5674): lowercase and strip
+        // at most one trailing `.` (`example.com..` -> `example.com.`), then
+        // drop empty results (`""` / `"."`) before dedup, conflict, and insert.
+        let domains: Vec<String> = domains
+            .iter()
+            .map(|d| normalize_vhost_domain(d))
+            .filter(|d| !d.is_empty())
+            .collect();
 
         // Same-call duplicate detection (Go parity): Go's registration loop
         // calls `Routers.Add` once per domain, and the SECOND Add of a

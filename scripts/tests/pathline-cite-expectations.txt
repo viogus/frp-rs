@@ -20,7 +20,7 @@
 #   checked — an out-of-tree token names a file this tree does not
 #   contain, so pinning it would forbid citing Go frp by
 #   `file:line`, which this repo's own convention requires.
-#   pins: checked=611 weak=112 ambiguous=1 excluded=101 foreign_reported=1114 spaced_reported=0 skipped_large=0 skipped_binary=0 weak_set=ee195e2fd3219ee7 ambiguous_set=1a668834c8d8f144 excluded_set=f27a4478973baf34
+#   pins: checked=611 weak=113 ambiguous=1 excluded=101 foreign_reported=1114 spaced_reported=0 skipped_large=0 skipped_binary=0 weak_set=33b8602f7e61f8af ambiguous_set=1a668834c8d8f144 excluded_set=f27a4478973baf34
 .github/workflows/ab-matrix.yml	15	17	d3ca8d7588c88a54	c35eb273098ddf0f	absolute	scripts/ab-matrix.sh	.github/workflows/ab-matrix.yml:15-17	32
 .github/workflows/ab-matrix.yml	15	17	d3ca8d7588c88a54	c35eb273098ddf0f	absolute	scripts/ab-measurable-delta.sh	.github/workflows/ab-matrix.yml:15-17	20
 .github/workflows/ci.yml	2485	-	e9765b5fb64124d3	-	absolute	frp-server/src/service.rs	.github/workflows/ci.yml:2485	1542
@@ -399,7 +399,7 @@ frp-server/src/control/proxy_ops/listener.rs	430	-	e46da6cf2d1034dd	-	absolute	d
 frp-server/src/control/proxy_ops/listener.rs	56	57	05623eb437552a51	f8f55adc39482622	absolute	docs/developing.md	frp-server/src/control/proxy_ops/listener.rs:56-57	422
 frp-server/src/control/proxy_ops/listener.rs	600	-	53af932e819d3cb0	-	absolute	docs/developing.md	frp-server/src/control/proxy_ops/listener.rs:600	393
 frp-server/src/control/proxy_ops/listener.rs	70	-	f29f2238704ca3eb	-	absolute	docs/developing.md	frp-server/src/control/proxy_ops/listener.rs:70	418
-frp-server/src/control/proxy_ops/mod.rs	198	-	554a88c364372fd9	-	absolute	docs/developing.md	frp-server/src/control/proxy_ops/mod.rs:198	285
+frp-server/src/control/proxy_ops/mod.rs	236	-	4d721fc5aaa3a486	-	absolute	docs/developing.md	frp-server/src/control/proxy_ops/mod.rs:236	285
 frp-server/src/control/proxy_ops/mod.rs	258	-	58c3468d66d09c7d	-	absolute	docs/developing.md	frp-server/src/control/proxy_ops/mod.rs:258	333
 frp-server/src/control/proxy_ops/mod.rs	342	343	bbb5660d746e725b	c9a9807e0ce10e25	absolute	docs/developing.md	frp-server/src/control/proxy_ops/mod.rs:342-343	353
 frp-server/src/control/proxy_ops/mod.rs	423	-	d109d40073e9fe4c	-	absolute	docs/developing.md	frp-server/src/control/proxy_ops/mod.rs:423	298
@@ -415,7 +415,7 @@ frp-server/src/control/proxy_ops/registry.rs	373	-	4ae548b351510b48	-	shorthand	
 frp-server/src/control/proxy_ops/registry.rs	379	-	4d3d6e1d372181bd	-	absolute	docs/developing.md	frp-server/src/control/proxy_ops/registry.rs:379	332
 frp-server/src/control/proxy_ops/registry.rs	48	-	ac88edc29838c3d4	-	absolute	docs/developing.md	frp-server/src/control/proxy_ops/registry.rs:48	286
 frp-server/src/control/proxy_ops/teardown.rs	180	181	bbb5660d746e725b	57c25670e494c7c9	absolute	docs/developing.md	frp-server/src/control/proxy_ops/teardown.rs:180-181	354
-frp-server/src/control/proxy_ops/unregister_generation_tests.rs	206	-	7f2bb2b6137ee0f1	-	absolute	frp-server/src/control/proxy_ops/unregister_generation_tests.rs	unregister_generation_tests.rs:206	178
+frp-server/src/control/proxy_ops/unregister_generation_tests.rs	205	-	119fe0b5b92fc3f6	-	absolute	frp-server/src/control/proxy_ops/unregister_generation_tests.rs	unregister_generation_tests.rs:205	178
 frp-server/src/control/proxy_ops/validate.rs	70	-	6da09ee45ea980d1	-	absolute	docs/developing.md	frp-server/src/control/proxy_ops/validate.rs:70	272
 frp-server/src/control/proxy_ops/vhost.rs	35	-	e977fbae34f48651	-	absolute	frp-core/src/cli/flag_tables.rs	frp-server/src/control/proxy_ops/vhost.rs:35	492
 frp-server/src/dashboard.rs	1224	1225	bbb5660d746e725b	f3494f034620a6c9	absolute	docs/developing.md	frp-server/src/dashboard.rs:1224-1225	359
@@ -444,7 +444,7 @@ frp-server/src/handlers/transport.rs	1644	-	c6a8bd377e839231	-	absolute	frp-serv
 frp-server/src/handlers/transport.rs	243	-	21a5b9cde656d99c	-	absolute	frp-server/src/handlers/transport.rs	frp-server/src/handlers/transport.rs:243	20
 frp-server/src/handlers/transport.rs	671	-	a5e8fea2069641bb	-	absolute	frp-server/tests/server_protocol.rs	frp-server/src/handlers/transport.rs:671	753
 frp-server/src/handlers/transport.rs	671	-	a5e8fea2069641bb	-	absolute	frp-server/tests/slowloris.rs	frp-server/src/handlers/transport.rs:671	302
-frp-server/src/plugin/http.rs	129	133	83ec21160630267f	06d167faa256f147	absolute	frp-server/src/service/tasks.rs	frp-server/src/plugin/http.rs:129-133	283
+frp-server/src/plugin/http.rs	129	133	83ec21160630267f	06d167faa256f147	absolute	frp-server/src/service/tasks.rs	frp-server/src/plugin/http.rs:129-133	293
 frp-server/src/plugin/mod.rs	17	55	16355c1105b446b6	d10b36aa74a59bcf	absolute	frp-server/src/control/proxy_ops/unregister_generation_tests.rs	frp-server/src/plugin/mod.rs:17-55	177
 frp-server/src/plugin/mod.rs	17	55	16355c1105b446b6	d10b36aa74a59bcf	absolute	frp-server/tests/http_plugin.rs	frp-server/src/plugin/mod.rs:17-55	9
 frp-server/src/plugin/mod.rs	17	55	16355c1105b446b6	d10b36aa74a59bcf	absolute	frp-server/tests/http_plugin_ping.rs	frp-server/src/plugin/mod.rs:17-55	22

@@ -895,6 +895,9 @@ impl HttpGroupController {
         proxy_name: &str,
     ) -> Result<(Arc<HttpGroup>, bool), String> {
         let domain = crate::tcpmux::normalize_vhost_domain(domain);
+        if domain.is_empty() {
+            return Err("group params invalid".to_string());
+        }
         let mut groups = self.http_groups.write().await;
         if let Some(g) = groups.get(group) {
             // Existing http-kind group: validate the routing params (Go
@@ -948,6 +951,9 @@ impl HttpGroupController {
         proxy_name: &str,
     ) -> Result<(Arc<HttpGroup>, bool), String> {
         let domain = crate::tcpmux::normalize_vhost_domain(domain);
+        if domain.is_empty() {
+            return Err("group params invalid".to_string());
+        }
         let mut groups = self.https_groups.write().await;
         if let Some(g) = groups.get(group) {
             // Go HTTPSGroup.Listen (https.go): route config in the same
@@ -1094,6 +1100,9 @@ impl TcpMuxGroupController {
         proxy_name: &str,
     ) -> Result<(Arc<TcpMuxGroup>, bool), String> {
         let domain = crate::tcpmux::normalize_vhost_domain(domain);
+        if domain.is_empty() {
+            return Err("group params invalid".to_string());
+        }
         let mut groups = self.groups.write().await;
         if let Some(g) = groups.get(group) {
             // Existing group: validate routing params first, then the

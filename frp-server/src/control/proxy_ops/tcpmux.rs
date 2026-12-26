@@ -83,7 +83,10 @@ pub(super) async fn register_tcpmux_proxy(
     // can't trip it; the register below with an empty list is a
     // no-op. The len(customDomains)==0 gate above stays on the
     // raw list (Go checks it before buildDomains).
-    let domains: Vec<String> = domains.into_iter().filter(|d| !d.is_empty()).collect();
+    let domains: Vec<String> = domains
+        .into_iter()
+        .filter(|d| !crate::tcpmux::normalize_vhost_domain(d).is_empty())
+        .collect();
     // Go frp v0.71.0 parity (tcpmux.go httpConnectRun →
     // httpConnectListen → Muxer.Listen → Routers.Add): buildDomains
     // does no dedup, so a duplicate domain within one proxy's own

@@ -96,11 +96,11 @@ struct PluginResponse {
 /// closed (Go handleMutableContent parity: a plugin outage must not
 /// silently pass operations through).
 ///
-/// Timeout deviation from Go: every plugin call is bounded by the
-/// per-plugin `timeout` (default 5s, config default_plugin_timeout). Go
-/// frp v0.71.0 uses a bare `http.Client{}` with NO timeout and waits
-/// indefinitely; frp-rs fail-closes after the timeout — deliberately
-/// safer.
+/// Timeout policy (Go `#5696` parity): every plugin call is bounded by
+/// per-plugin `timeoutSeconds` (default `30s`, `<= 0` disables the
+/// request timeout), falling back to legacy `timeout` when
+/// `timeoutSeconds` is unset; timed-out calls fail closed instead of
+/// passing operations through.
 ///
 /// Join an HTTP plugin addr + path into a base URL, forgiving style:
 /// - trailing '/' on addr is trimmed (the `http://` scheme is preserved);

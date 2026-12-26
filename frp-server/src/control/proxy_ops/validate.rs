@@ -93,7 +93,10 @@ pub(super) fn validate_new_proxy(np: &msg::NewProxy, sub_domain_host: &str) -> R
             // control characters (CR/LF header injection — Go's http router
             // rejects these at request time, frp-rs rejects at register time)
             // and empty entries.
-            if domain.is_empty() || domain.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            if domain.is_empty()
+                || normalize_vhost_domain(domain).is_empty()
+                || domain.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
                 return Err(format!(
                     "custom_domain '{}' is empty or contains control/whitespace characters",
                     domain

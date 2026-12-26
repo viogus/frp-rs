@@ -1283,3 +1283,136 @@ async fn stale_control_reaper_cancels_ctl_cancel_for_dead_session_only() {
         "live control entry must remain registered"
     );
 }
+
+#[cfg(feature = "http-proxy")]
+#[tokio::test]
+async fn stale_control_reaper_emits_close_proxy_plugin_for_removed_proxies() {
+    use axum::{extract::Query, routing::post, Json, Router};
+    use std::collections::HashMap;
+
+    let (hook_tx, mut hook_rx) = mpsc::unbounded_channel::<(String, serde_json::Value)>();
+    let app = Router::new().route(
+        "/handler",
+        post(
+            move |Query(q): Query<HashMap<String, String>>, Json(body): Json<serde_json::Value>| {
+                let hook_tx = hook_tx.clone();
+                async move {
+                    let op = q.get("op").cloned().unwrap_or_default();
+                    let _ = hook_tx.send((op, body));
+                    Json(serde_json::json!({
+                        "reject": false,
+                        "unchange": true
+                    }))
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut state = test_state();
+    Arc::get_mut(&mut state).unwrap().plugin_manager =
+        Arc::new(crate::plugin::HttpPluginManager::new(vec![
+            frp_core::config::HttpPluginConfig {
+                name: "close-audit".into(),
+                addr: format!("http://127.0.0.1:{port}"),
+                path: "/handler".into(),
+                ops: vec!["CloseProxy".into()],
+                timeout_seconds: Some(2),
+                timeout: 2,
+                enable_control: true,
+                tls_verify: true,
+            },
+        ]));
+
+    state.plugin_manager.record_login_user(
+        "run-dead",
+        11,
+        &crate::plugin::UserInfo {
+            user: "alice".to_string(),
+            metas: HashMap::from([("env".to_string(), "prod".to_string())]),
+            run_id: "run-dead".to_string(),
+        },
+    );
+
+    let (dead_tx, dead_rx) = mpsc::channel(4);
+    state.run_id_to_ctl_tx.insert(
+        "run-dead".to_string(),
+        ControlTx {
+            tx: dead_tx,
+            mux_shutdown: None,
+            client_addr: None,
+            login_time: Instant::now(),
+            login_time_unix: 0,
+            pool_stats: Arc::new(PoolStats::default()),
+            user: "alice".to_string(),
+            control_id: 11,
+            udp_packet_codec: String::new(),
+            wire_v2: false,
+            superseded: Arc::new(AtomicBool::new(false)),
+            ctl_cancel: CancellationToken::new(),
+        },
+    );
+    drop(dead_rx);
+
+    // One proxy owned by dead generation 11 (must be reaped + fire CloseProxy)
+    // and one already superseded by generation 99 (must survive + NOT fire).
+    state
+        .proxy_manager
+        .register_or_replace(
+            "run-dead".to_string(),
+            crate::control::proxy_ops::unregister_generation_tests::proxy_info(
+                "dead-tcp",
+                "tcp",
+                "run-dead",
+                Some(18080),
+                11,
+            ),
+        )
+        .await
+        .unwrap();
+    state
+        .proxy_manager
+        .register_or_replace(
+            "run-dead".to_string(),
+            crate::control::proxy_ops::unregister_generation_tests::proxy_info(
+                "fresh-tcp",
+                "tcp",
+                "run-dead",
+                Some(18081),
+                99,
+            ),
+        )
+        .await
+        .unwrap();
+
+    crate::service::Service::reap_stale_controls_once(&state).await;
+
+    let (op, body) = tokio::time::timeout(std::time::Duration::from_secs(2), hook_rx.recv())
+        .await
+        .expect("CloseProxy plugin notification must arrive before timeout")
+        .expect("hook channel open");
+    assert_eq!(op, "CloseProxy");
+    assert_eq!(body["content"]["proxy_name"], "dead-tcp");
+    assert_eq!(body["content"]["run_id"], "run-dead");
+    assert_eq!(body["content"]["user"]["user"], "alice");
+    assert_eq!(body["content"]["user"]["run_id"], "run-dead");
+    assert_eq!(body["content"]["user"]["metas"]["env"], "prod");
+
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        hook_rx.try_recv().is_err(),
+        "superseding generation's proxy must not trigger CloseProxy"
+    );
+    assert!(state.proxy_manager.get("dead-tcp").await.is_none());
+    assert!(state.proxy_manager.get("fresh-tcp").await.is_some());
+    assert!(
+        state.plugin_manager.user_info("run-dead").is_none(),
+        "reaper must drop the dead control's user record after snapshotting it"
+    );
+
+    srv_handle.abort();
+}
