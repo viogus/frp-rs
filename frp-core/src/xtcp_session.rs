@@ -345,9 +345,17 @@ impl QuicTunnelSession {
         }
     }
 
-    /// Whether the session has been closed locally.
+    /// Whether the session is still alive (not closed locally or by the remote
+    /// peer / idle timeout; Go frp `#5713`).
     pub fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::Acquire)
+        if !self.alive.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.conn.is_closed() {
+            self.alive.store(false, Ordering::Release);
+            return false;
+        }
+        true
     }
 
     /// Close the QUIC connection (Go `CloseWithError(0, "")`).
@@ -1170,67 +1178,19 @@ pub async fn xtcp_p2p_connect_quic_session_with_params(
     is_server: bool,
     params: crate::quic::QuicTransportParams,
 ) -> Result<QuicTunnelSession, String> {
-    // 1. Punch hole. With a server-provided DetectBehavior use the full Go
-    //    MakeHole state machine, otherwise the simplified punch.
-    let (win_socket, peer_addr) = match behavior {
-        Some(b) => {
-            crate::xtcp_p2p::punch_udp_hole_makehole_owned(
-                socket, candidates, assisted, b, timeout_ms, sid, key,
-            )
-            .await?
-        }
-        None => {
-            let peer_addr =
-                crate::xtcp_p2p::punch_udp_hole(&socket, candidates, timeout_ms, sid, key).await?;
-            (socket, peer_addr)
-        }
-    };
-
-    tracing::info!(
-        peer = %peer_addr,
-        role = if is_server { "server" } else { "client" },
-        "XTCP P2P QUIC: hole punched to {}",
-        peer_addr,
-    );
-
-    // 2. Hand the winning tokio socket to quinn as a std socket.
-    let std_socket = win_socket
-        .into_std()
-        .map_err(|e| format!("convert UDP socket to std: {e}"))?;
-
-    // 3. QUIC data plane over the punched socket. The connection itself owns
-    //    the quinn endpoint (and with it the UDP socket); the returned
-    //    handle is cloned per stream.
-    let conn = if is_server {
-        // Provider = QUIC server: self-signed TLS, accept one connection.
-        let tls_config = crate::transport::generate_self_signed_tls_config()
-            .map_err(|e| format!("generate self-signed TLS config: {e}"))?;
-        crate::quic::quic_accept_on_socket(
-            std_socket,
-            tls_config,
-            params,
-            peer_addr,
-            std::time::Duration::from_millis(timeout_ms.max(1)),
-        )
-        .await
-        .map_err(|e| format!("QUIC accept: {e}"))?
-    } else {
-        // Visitor = QUIC client: dial (InsecureSkipVerify) without opening a
-        // phantom stream (Go `QUICTunnelSession.Init` dials only).
-        crate::quic::quic_dial_conn_on_socket(
-            std_socket,
-            peer_addr,
-            &peer_addr.ip().to_string(),
-            params,
-        )
-        .await
-        .map_err(|e| format!("QUIC dial: {e}"))?
-    };
-
-    Ok(QuicTunnelSession {
-        conn,
-        alive: Arc::new(AtomicBool::new(true)),
-    })
+    xtcp_p2p_connect_quic_session_with_timeouts(
+        socket,
+        candidates,
+        assisted,
+        behavior,
+        sid,
+        key,
+        is_server,
+        timeout_ms,
+        Some(std::time::Duration::from_millis(timeout_ms.max(1))),
+        params,
+    )
+    .await
 }
 
 /// Thin wrapper over [`xtcp_p2p_connect_quic_session_with_params`] using the
@@ -1261,6 +1221,106 @@ pub async fn xtcp_p2p_connect_quic_session(
         crate::quic::QuicTransportParams::default(),
     )
     .await
+}
+
+/// Punch a UDP NAT hole and create a persistent QUIC tunnel session with
+/// separate hole-punch and QUIC handshake timeouts (Go frp `#5748` / `#5710`).
+///
+/// - `hole_punch_timeout_ms` bounds the UDP NAT hole-punch exchange.
+/// - `quic_handshake_timeout` bounds the post-punch QUIC connection accept
+///   (`is_server = true`, falling back to `hole_punch_timeout_ms` if `None`)
+///   or QUIC client dial (`is_server = false`, where `None` disables the
+///   application-level dial deadline when `dial_server_timeout <= 0`).
+#[cfg(feature = "quic")]
+#[allow(clippy::too_many_arguments)]
+pub async fn xtcp_p2p_connect_quic_session_with_timeouts(
+    socket: UdpSocket,
+    candidates: &[String],
+    assisted: &[String],
+    behavior: Option<&NatHoleDetectBehavior>,
+    sid: Option<&str>,
+    key: Option<&[u8; 16]>,
+    is_server: bool,
+    hole_punch_timeout_ms: u64,
+    quic_handshake_timeout: Option<Duration>,
+    params: crate::quic::QuicTransportParams,
+) -> Result<QuicTunnelSession, String> {
+    // 1. Punch hole. With a server-provided DetectBehavior use the full Go
+    //    MakeHole state machine, otherwise the simplified punch.
+    let (win_socket, peer_addr) = match behavior {
+        Some(b) => {
+            crate::xtcp_p2p::punch_udp_hole_makehole_owned(
+                socket,
+                candidates,
+                assisted,
+                b,
+                hole_punch_timeout_ms,
+                sid,
+                key,
+            )
+            .await?
+        }
+        None => {
+            let peer_addr = crate::xtcp_p2p::punch_udp_hole(
+                &socket,
+                candidates,
+                hole_punch_timeout_ms,
+                sid,
+                key,
+            )
+            .await?;
+            (socket, peer_addr)
+        }
+    };
+
+    tracing::info!(
+        peer = %peer_addr,
+        role = if is_server { "server" } else { "client" },
+        "XTCP P2P QUIC: hole punched to {}",
+        peer_addr,
+    );
+
+    // 2. Hand the winning tokio socket to quinn as a std socket.
+    let std_socket = win_socket
+        .into_std()
+        .map_err(|e| format!("convert UDP socket to std: {e}"))?;
+
+    // 3. QUIC data plane over the punched socket. The connection itself owns
+    //    the quinn endpoint (and with it the UDP socket); the returned
+    //    handle is cloned per stream.
+    let conn = if is_server {
+        // Provider = QUIC server: self-signed TLS, accept one connection.
+        let tls_config = crate::transport::generate_self_signed_tls_config()
+            .map_err(|e| format!("generate self-signed TLS config: {e}"))?;
+        let accept_timeout = quic_handshake_timeout
+            .unwrap_or_else(|| std::time::Duration::from_millis(hole_punch_timeout_ms.max(1)));
+        crate::quic::quic_accept_on_socket(
+            std_socket,
+            tls_config,
+            params,
+            peer_addr,
+            accept_timeout,
+        )
+        .await
+        .map_err(|e| format!("QUIC accept: {e}"))?
+    } else {
+        // Visitor = QUIC client: dial (InsecureSkipVerify) without opening a
+        // phantom stream (Go `QUICTunnelSession.Init` dials only).
+        crate::quic::quic_dial_conn_on_socket_with_timeout(
+            std_socket,
+            peer_addr,
+            &peer_addr.ip().to_string(),
+            params,
+            quic_handshake_timeout,
+        )
+        .await
+        .map_err(|e| format!("QUIC dial: {e}"))?
+    };
+
+    Ok(QuicTunnelSession {
+        conn,
+        alive: Arc::new(AtomicBool::new(true)),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1436,5 +1496,70 @@ mod tests {
             closed.is_ok(),
             "a stalled XTCP tunnel transport must be torn down at the write deadline, not parked"
         );
+    }
+}
+
+#[cfg(all(test, feature = "quic"))]
+mod quic_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn quic_tunnel_session_is_alive_detects_peer_connection_close() {
+        let sock_srv = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind server udp");
+        let sock_cli = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind client udp");
+        let addr_srv = sock_srv.local_addr().expect("server addr");
+        let addr_cli = sock_cli.local_addr().expect("client addr");
+        let cand_cli = vec![addr_cli.to_string()];
+        let cand_srv = vec![addr_srv.to_string()];
+
+        let (server, client) = tokio::join!(
+            xtcp_p2p_connect_quic_session_with_timeouts(
+                sock_srv,
+                &cand_cli,
+                &[],
+                None,
+                None,
+                None,
+                true,
+                3000,
+                Some(Duration::from_secs(5)),
+                crate::quic::QuicTransportParams::default(),
+            ),
+            xtcp_p2p_connect_quic_session_with_timeouts(
+                sock_cli,
+                &cand_srv,
+                &[],
+                None,
+                None,
+                None,
+                false,
+                3000,
+                Some(Duration::from_secs(5)),
+                crate::quic::QuicTransportParams::default(),
+            ),
+        );
+        let server = server.expect("server QUIC tunnel session");
+        let client = client.expect("client QUIC tunnel session");
+        assert!(server.is_alive());
+        assert!(client.is_alive());
+
+        server.close().await;
+        assert!(!server.is_alive());
+
+        let detected = tokio::time::timeout(Duration::from_millis(800), async {
+            while client.is_alive() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            detected.is_ok(),
+            "client.is_alive() must transition to false once peer CONNECTION_CLOSE arrives without calling open_stream"
+        );
+        assert!(!client.is_alive());
     }
 }

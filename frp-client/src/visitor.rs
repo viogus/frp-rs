@@ -297,9 +297,39 @@ pub(crate) enum TunnelSession {
     Kcp(frp_core::xtcp_p2p::XtcpTunnelSession),
     #[cfg(all(feature = "quic", feature = "kcp"))]
     Quic(frp_core::xtcp_p2p::QuicTunnelSession),
+    #[cfg(test)]
+    Mock {
+        alive: Arc<AtomicBool>,
+        closed: Arc<AtomicBool>,
+        open_stream_count: Arc<std::sync::atomic::AtomicUsize>,
+    },
 }
 
 impl TunnelSession {
+    #[cfg(test)]
+    pub(crate) fn mock(
+        initial_alive: bool,
+    ) -> (
+        Self,
+        Arc<AtomicBool>,
+        Arc<AtomicBool>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let alive = Arc::new(AtomicBool::new(initial_alive));
+        let closed = Arc::new(AtomicBool::new(false));
+        let open_stream_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        (
+            Self::Mock {
+                alive: alive.clone(),
+                closed: closed.clone(),
+                open_stream_count: open_stream_count.clone(),
+            },
+            alive,
+            closed,
+            open_stream_count,
+        )
+    }
+
     /// Open a new stream (visitor / client role).
     pub(crate) async fn open_stream(
         &self,
@@ -309,6 +339,20 @@ impl TunnelSession {
             TunnelSession::Kcp(s) => s.open_stream(timeout).await,
             #[cfg(all(feature = "quic", feature = "kcp"))]
             TunnelSession::Quic(s) => s.open_stream(timeout).await,
+            #[cfg(test)]
+            TunnelSession::Mock {
+                alive,
+                open_stream_count,
+                ..
+            } => {
+                open_stream_count.fetch_add(1, Ordering::AcqRel);
+                if alive.load(Ordering::Acquire) {
+                    let (a, _b) = tokio::io::duplex(64);
+                    Ok(Box::new(a))
+                } else {
+                    Err("no tunnel session".into())
+                }
+            }
         }
     }
 
@@ -321,6 +365,11 @@ impl TunnelSession {
             TunnelSession::Kcp(s) => s.accept_stream(timeout).await,
             #[cfg(all(feature = "quic", feature = "kcp"))]
             TunnelSession::Quic(s) => s.accept_stream(timeout).await,
+            #[cfg(test)]
+            TunnelSession::Mock { .. } => {
+                tokio::time::sleep(timeout).await;
+                Err(format!("timeout waiting for inbound stream ({timeout:?})"))
+            }
         }
     }
 
@@ -330,26 +379,8 @@ impl TunnelSession {
             TunnelSession::Kcp(s) => s.is_alive(),
             #[cfg(all(feature = "quic", feature = "kcp"))]
             TunnelSession::Quic(s) => s.is_alive(),
-        }
-    }
-
-    /// Whether opening a throwaway probe stream is safe for this session.
-    ///
-    /// The no-tcp-mux raw-KCP session is ONE-SHOT: `open_stream` hands out
-    /// the session's only stream and flips `alive=false` — a keepalive probe
-    /// would SPEND a freshly punched session and force a re-punch churn on
-    /// the next user connection. Go has no such mode (its KCP tunnel is
-    /// always yamux-wrapped), so there is no parity constraint; user
-    /// connections re-punch on demand. QUIC and yamux sessions multiplex
-    /// streams, so probing them is harmless.
-    pub(crate) fn probe_safe(&self) -> bool {
-        match self {
-            #[cfg(not(feature = "tcp-mux"))]
-            TunnelSession::Kcp(_) => false,
-            #[cfg(feature = "tcp-mux")]
-            TunnelSession::Kcp(_) => true,
-            #[cfg(all(feature = "quic", feature = "kcp"))]
-            TunnelSession::Quic(_) => true,
+            #[cfg(test)]
+            TunnelSession::Mock { alive, .. } => alive.load(Ordering::Acquire),
         }
     }
 
@@ -359,6 +390,99 @@ impl TunnelSession {
             TunnelSession::Kcp(s) => s.close().await,
             #[cfg(all(feature = "quic", feature = "kcp"))]
             TunnelSession::Quic(s) => s.close().await,
+            #[cfg(test)]
+            TunnelSession::Mock { alive, closed, .. } => {
+                closed.store(true, Ordering::Release);
+                alive.store(false, Ordering::Release);
+            }
+        }
+    }
+}
+
+/// Shared persistent XTCP tunnel session slot paired with a monotonic
+/// state-change `watch` counter (Go frp `#5714`).
+///
+/// Every publish, retirement, failed-punch wakeup, or listener shutdown bumps
+/// `state_tx` so `open_tunnel` waiters wake in 0ms instead of sleeping 500ms
+/// on `NoTunnelSession`.
+pub(super) struct TunnelSlot {
+    inner: tokio::sync::Mutex<Option<Arc<TunnelSession>>>,
+    state_tx: tokio::sync::watch::Sender<u64>,
+}
+
+impl TunnelSlot {
+    pub(super) fn new() -> Arc<Self> {
+        let (state_tx, _rx) = tokio::sync::watch::channel(0u64);
+        Arc::new(Self {
+            inner: tokio::sync::Mutex::new(None),
+            state_tx,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_session(session: Arc<TunnelSession>) -> Arc<Self> {
+        let (state_tx, _rx) = tokio::sync::watch::channel(1u64);
+        Arc::new(Self {
+            inner: tokio::sync::Mutex::new(Some(session)),
+            state_tx,
+        })
+    }
+
+    pub(super) fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.state_tx.subscribe()
+    }
+
+    fn bump_state(&self) {
+        self.state_tx.send_modify(|g| *g = g.wrapping_add(1));
+    }
+
+    pub(super) fn notify_state_change(&self) {
+        self.bump_state();
+    }
+
+    pub(super) async fn get(&self) -> Option<Arc<TunnelSession>> {
+        self.inner.lock().await.clone()
+    }
+
+    #[cfg(test)]
+    pub(super) async fn is_none(&self) -> bool {
+        self.inner.lock().await.is_none()
+    }
+
+    pub(super) async fn publish(&self, session: Arc<TunnelSession>) -> Option<Arc<TunnelSession>> {
+        let mut guard = self.inner.lock().await;
+        let old = guard.replace(session);
+        self.bump_state();
+        old
+    }
+
+    /// Clear `session` if `inner` still points to it.
+    ///
+    /// Returns `true` when a re-punch signal should be sent (`inner` is now
+    /// `None`), or `false` when a fresh replacement session is already present.
+    pub(super) async fn clear_if_same(&self, session: &Arc<TunnelSession>) -> bool {
+        let mut guard = self.inner.lock().await;
+        let matches = guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, session));
+        if matches {
+            guard.take();
+            self.bump_state();
+            true
+        } else {
+            guard.is_none()
+        }
+    }
+
+    /// Take and close any active session on listener shutdown, bumping
+    /// `state_tx` so parked `open_tunnel` waiters wake promptly.
+    pub(super) async fn shutdown(&self) {
+        let old = {
+            let mut guard = self.inner.lock().await;
+            let old = guard.take();
+            self.bump_state();
+            old
+        };
+        if let Some(old) = old {
+            old.close().await;
         }
     }
 }
@@ -386,59 +510,99 @@ fn clamp_hp_timeout(read_timeout_ms: i32) -> u64 {
 /// first). At least `MIN_PUNCH_INTERVAL` between punches.
 async fn process_tunnel_start_events(
     cfg: XtcpPunchConfig,
-    slot: Arc<tokio::sync::Mutex<Option<Arc<TunnelSession>>>>,
-    mut start_rx: mpsc::Receiver<()>,
+    slot: Arc<TunnelSlot>,
+    start_rx: mpsc::Receiver<()>,
     armed: &AtomicBool,
     cancel: CancellationToken,
 ) {
+    let visitor_name = cfg.visitor_name.clone();
+    process_tunnel_start_events_with(
+        &visitor_name,
+        slot,
+        start_rx,
+        armed,
+        cancel,
+        MIN_PUNCH_INTERVAL,
+        || do_hole_punch(&cfg),
+    )
+    .await;
+}
+
+async fn process_tunnel_start_events_with<F, Fut>(
+    visitor_name: &str,
+    slot: Arc<TunnelSlot>,
+    mut start_rx: mpsc::Receiver<()>,
+    armed: &AtomicBool,
+    cancel: CancellationToken,
+    min_punch_interval: Duration,
+    mut punch_fn: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<TunnelSession, String>>,
+{
+    armed.store(true, Ordering::Release);
     loop {
-        // Parked-gate (Go unbuffered startTunnelCh): while this receiver is
-        // parked in recv, non-blocking senders may deliver a signal; once a
-        // signal arrives the gate drops — the receiver is busy punching and
-        // sleeping, and further signals are dropped, exactly like a send to
-        // Go's unbuffered channel while the receiver is not in select.
-        // Release/Acquire (not Relaxed): the store must be visible to a
-        // sender's load BEFORE the sender's channel send, and the load on
-        // the send side must not observe a stale "not parked" — a lost
-        // signal on weak-memory CPUs would strand the session until the
-        // next user connection. Zero cost on x86.
-        //
-        // L22: the sender's check-then-send is not atomic — a sender can
-        // load `armed==true` just before our dequeue flips it false and
-        // deliver a signal the busy receiver never asked for. That stale
-        // signal would be consumed immediately on re-parking, triggering a
-        // redundant punch (during which genuine signals are dropped — Go's
-        // unbuffered channel drops them too, but only because the receiver
-        // is NOT in select). Draining before re-parking removes stale
-        // signals, restoring Go's drop-while-busy semantics exactly.
-        while start_rx.try_recv().is_ok() {}
-        armed.store(true, Ordering::Release);
         tokio::select! {
-            _ = cancel.cancelled() => return,
-            _ = start_rx.recv() => {
+            _ = cancel.cancelled() => {
+                slot.shutdown().await;
+                return;
+            }
+            recv = start_rx.recv() => {
+                if recv.is_none() {
+                    slot.shutdown().await;
+                    return;
+                }
+                // Drop the parked-gate while actively punching so concurrent
+                // `NoTunnelSession` callers wait on `state_rx` for this punch
+                // instead of queueing duplicate wakes; drain any racing send
+                // that observed `armed == true` right before the store.
                 armed.store(false, Ordering::Release);
-                let start = std::time::Instant::now();
-                match do_hole_punch(&cfg).await {
+                while start_rx.try_recv().is_ok() {}
+
+                // Do not tear down an already-healthy live session.
+                if slot.get().await.is_some_and(|s| s.is_alive()) {
+                    armed.store(true, Ordering::Release);
+                    continue;
+                }
+
+                let start = tokio::time::Instant::now();
+                let punch_res = punch_fn().await;
+                if cancel.is_cancelled() {
+                    if let Ok(new_session) = punch_res {
+                        new_session.close().await;
+                    }
+                    slot.shutdown().await;
+                    return;
+                }
+                // Re-arm BEFORE publishing/notifying and entering the cooldown
+                // sleep (Go `#5714`): if the newly published session dies
+                // during cooldown — or if a waiting `open_tunnel` caller still
+                // needs a retry after a failed punch — one pending wake can
+                // buffer in `start_rx` (cap 1) across cooldown and trigger
+                // immediately once `min_punch_interval` elapses.
+                armed.store(true, Ordering::Release);
+                match punch_res {
                     Ok(new_session) => {
-                        let old = {
-                            let mut guard = slot.lock().await;
-                            guard.replace(Arc::new(new_session))
-                        };
+                        let old = slot.publish(Arc::new(new_session)).await;
                         if let Some(old) = old {
                             old.close().await;
                         }
-                        info!(visitor_name = %cfg.visitor_name, "Visitor '{}': XTCP tunnel session (re)established", cfg.visitor_name);
+                        info!(visitor_name = %visitor_name, "Visitor '{}': XTCP tunnel session (re)established", visitor_name);
                     }
                     Err(e) => {
-                        warn!(visitor_name = %cfg.visitor_name, error = %e, "Visitor '{}': XTCP hole punch failed: {}", cfg.visitor_name, e);
+                        warn!(visitor_name = %visitor_name, error = %e, "Visitor '{}': XTCP hole punch failed: {}", visitor_name, e);
+                        slot.notify_state_change();
                     }
                 }
-                // avoid too frequently (Go: sleep remainder of 10s)
+                // Avoid punching too frequently (Go: sleep remainder of 10s).
                 let elapsed = start.elapsed();
-                if elapsed < MIN_PUNCH_INTERVAL {
+                if elapsed < min_punch_interval {
                     tokio::select! {
-                        _ = tokio::time::sleep(MIN_PUNCH_INTERVAL - elapsed) => {}
-                        _ = cancel.cancelled() => return,
+                        _ = tokio::time::sleep(min_punch_interval - elapsed) => {}
+                        _ = cancel.cancelled() => {
+                            slot.shutdown().await;
+                            return;
+                        }
                     }
                 }
             }
@@ -480,26 +644,20 @@ async fn process_tunnel_start_events(
 /// and must be re-punched (Go's worker closes + re-punches on any probe
 /// failure too).
 async fn get_tunnel_conn(
-    slot: &Arc<tokio::sync::Mutex<Option<Arc<TunnelSession>>>>,
+    slot: &Arc<TunnelSlot>,
     start_tx: &mpsc::Sender<()>,
     armed: &AtomicBool,
     timeout: Duration,
     close_on_timeout: bool,
 ) -> Result<Box<dyn frp_core::xtcp_p2p::P2pStream>, String> {
-    let session = {
-        let guard = slot.lock().await;
-        match guard.as_ref() {
-            Some(s) => s.clone(),
-            None => {
-                // Go parity: getTunnelConn signals startTunnelCh (non-blocking)
-                // on every error path — with keep_tunnel_open=false the first
-                // user connection's failure is what triggers the initial punch.
-                if armed.load(Ordering::Acquire) {
-                    let _ = start_tx.try_send(());
-                }
-                return Err("no tunnel session".into());
-            }
+    let Some(session) = slot.get().await else {
+        // Go parity: getTunnelConn signals startTunnelCh (non-blocking)
+        // on every error path — with keep_tunnel_open=false the first
+        // user connection's failure is what triggers the initial punch.
+        if armed.load(Ordering::Acquire) {
+            let _ = start_tx.try_send(());
         }
+        return Err("no tunnel session".into());
     };
     match session.open_stream(timeout).await {
         Ok(stream) => Ok(stream),
@@ -510,7 +668,7 @@ async fn get_tunnel_conn(
         Err(e) if is_session_capacity_error(&e) => Err(format!("tunnel session busy: {e}")),
         Err(e) if is_busy_open_error(&e) => {
             if close_on_timeout {
-                // The caller (keepalive probe) judged this a dead session.
+                // The caller judged this a dead session.
                 close_and_signal(session, slot, start_tx, armed, &e).await
             } else {
                 // Session alive but busy: do NOT close it (that would kill
@@ -556,92 +714,109 @@ fn is_session_capacity_error(e: &str) -> bool {
 /// the signal is gated on the receiver being parked (`armed`).
 async fn close_and_signal(
     session: Arc<TunnelSession>,
-    slot: &Arc<tokio::sync::Mutex<Option<Arc<TunnelSession>>>>,
+    slot: &Arc<TunnelSlot>,
     start_tx: &mpsc::Sender<()>,
     armed: &AtomicBool,
     e: &str,
 ) -> Result<Box<dyn frp_core::xtcp_p2p::P2pStream>, String> {
     session.close().await;
-    let mut guard = slot.lock().await;
-    let cleared = guard
-        .as_ref()
-        .map(|cur| Arc::ptr_eq(cur, &session))
-        .unwrap_or(false);
-    if cleared {
-        guard.take();
-    }
-    drop(guard);
-    if cleared && armed.load(Ordering::Acquire) {
+    let should_signal = slot.clear_if_same(&session).await;
+    if should_signal && armed.load(Ordering::Acquire) {
         let _ = start_tx.try_send(());
     }
     Err(e.to_string())
 }
 
-/// Go frp v0.71 `openTunnel`: poll `get_tunnel_conn` until a tunnel stream is
-/// available or `budget` expires. The effective budget is capped at 20s — Go
-/// ALWAYS wraps the caller's ctx in `context.WithTimeout(ctx, 20s)`
-/// (xtcp.go:202-206), so when `fallback_to` is set the budget is
-/// min(20s, fallback_timeout_ms), never the raw fallback timeout. Each probe
-/// is bounded by 500ms so a dead session cannot eat the whole budget on one
-/// attempt (Go: OpenConn carries the full deadline, timer.Reset(500ms) paces
-/// retries).
-///
-/// `get_tunnel_conn` is called with close_on_timeout=false: a probe TIMEOUT
-/// means the session is alive but busy (peer ACK backlog / request-queue
-/// congestion — e.g. a >64-concurrent-open burst), NOT dead — closing it
-/// would kill every in-flight bridge on that session. The busy error is
-/// retried like any other; the session stays in the slot. (Capacity errors
-/// — stream-cap reached / request queue full — never close the session
-/// regardless of the flag: they prove the driver is alive.)
+/// Go frp v0.71 + `#5714` `openTunnel`: attempt `get_tunnel_conn` until a
+/// tunnel stream is available or `budget` expires, waking immediately via
+/// `TunnelSlot`'s `watch` notifier whenever a session publishes or changes
+/// instead of sleeping 500ms on `NoTunnelSession`.
 async fn open_tunnel(
     visitor_name: &str,
-    slot: &Arc<tokio::sync::Mutex<Option<Arc<TunnelSession>>>>,
+    slot: &Arc<TunnelSlot>,
     start_tx: &mpsc::Sender<()>,
     armed: &AtomicBool,
     conn_cancel: &CancellationToken,
     budget: Duration,
 ) -> Result<Box<dyn frp_core::xtcp_p2p::P2pStream>, String> {
-    let deadline = tokio::time::Instant::now() + budget;
+    let start_instant = tokio::time::Instant::now();
+    let deadline = start_instant
+        .checked_add(budget)
+        .unwrap_or_else(|| start_instant + Duration::from_secs(365 * 24 * 3600));
+    let mut state_rx = slot.subscribe();
     loop {
         if conn_cancel.is_cancelled() {
             return Err("visitor shutting down".into());
         }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(format!("open tunnel timeout after {budget:?}"));
+        }
+        // Snapshot the slot's current generation BEFORE reading `slot` so any
+        // publish/retire landing after `slot.get()` makes `state_rx.changed()`
+        // resolve in 0ms without lost wakeups.
+        let _ = *state_rx.borrow_and_update();
+        let probe_timeout = Duration::from_millis(500)
+            .min(deadline.saturating_duration_since(now))
+            .max(Duration::from_millis(1));
         match get_tunnel_conn(
             slot,
             start_tx,
             armed,
-            Duration::from_millis(500),
+            probe_timeout,
             false, // probe timeout = busy session, not dead
         )
         .await
         {
             Ok(stream) => return Ok(stream),
-            Err(e) => {
-                debug!(visitor_name = %visitor_name, error = %e, "Visitor '{}': open tunnel attempt failed: {}", visitor_name, e);
-                if tokio::time::Instant::now() >= deadline {
+            Err(err) => {
+                debug!(visitor_name = %visitor_name, error = %err, "Visitor '{}': open tunnel attempt failed: {}", visitor_name, err);
+                let after = tokio::time::Instant::now();
+                if after >= deadline {
                     return Err(format!("open tunnel timeout after {budget:?}"));
                 }
+                if err.starts_with("tunnel session busy:") {
+                    let retry_at = after
+                        .checked_add(Duration::from_millis(500))
+                        .map_or(deadline, |t| t.min(deadline));
+                    tokio::select! {
+                        res = state_rx.changed() => {
+                            if res.is_err() {
+                                return Err("visitor shutting down".into());
+                            }
+                        }
+                        _ = tokio::time::sleep_until(retry_at) => {}
+                        _ = conn_cancel.cancelled() => return Err("visitor shutting down".into()),
+                    }
+                } else {
+                    tokio::select! {
+                        res = state_rx.changed() => {
+                            if res.is_err() {
+                                return Err("visitor shutting down".into());
+                            }
+                        }
+                        _ = tokio::time::sleep_until(deadline) => {
+                            return Err(format!("open tunnel timeout after {budget:?}"));
+                        }
+                        _ = conn_cancel.cancelled() => return Err("visitor shutting down".into()),
+                    }
+                }
             }
-        }
-        // Pace attempts (Go: timer.Reset(500ms)); a healthy session answers
-        // in milliseconds so this only paces failures. Cancellation-aware: a
-        // bare sleep would park up to 500ms past shutdown.
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-            _ = conn_cancel.cancelled() => return Err("visitor shutting down".into()),
         }
     }
 }
 
-/// Go frp v0.71 `keepTunnelOpenWorker`: keep a live session punched in the
-/// background. FIRST action is a BLOCKING startTunnelCh send (initial
-/// punch); then every `min_retry_interval` seconds probe the session via
-/// `get_tunnel_conn` — a healthy session yields a probe stream that is
-/// closed immediately; a failure waits on the retry limiter (token bucket:
-/// `max_retries_an_hour` per hour) before the next tick.
+/// Go frp v0.71 + `#5713` `keepTunnelOpenWorker`: keep a live session punched
+/// in the background without opening throwaway probe streams.
+///
+/// FIRST action is a BLOCKING `startTunnelCh` send (initial punch); then every
+/// `min_retry_interval` seconds inspect `session.is_alive()` directly — retiring
+/// dead sessions via `close_and_signal`, poking `start_tx` when empty/dead, and
+/// rate-limiting re-punch attempts through the `max_retries_an_hour` token
+/// bucket.
 async fn keep_tunnel_open_worker(
     cfg: XtcpPunchConfig,
-    slot: Arc<tokio::sync::Mutex<Option<Arc<TunnelSession>>>>,
+    slot: Arc<TunnelSlot>,
     start_tx: mpsc::Sender<()>,
     armed: &AtomicBool,
     cancel: CancellationToken,
@@ -649,17 +824,10 @@ async fn keep_tunnel_open_worker(
     max_retries_an_hour: i32,
 ) {
     // FIRST action: blocking send (Go: `sv.startTunnelCh <- struct{}{}`).
-    // UNGATED on purpose: Go's initial send blocks until received; the
-    // cap-1 buffer absorbs it if the receiver has not parked yet (the gate
-    // covers only non-blocking sends — same net effect).
     tokio::select! {
         _ = start_tx.send(()) => {}
         _ = cancel.cancelled() => return,
     }
-    // Token bucket: burst = max_retries_an_hour, one token per
-    // (3600 / max_retries_an_hour) seconds (Go
-    // rate.NewLimiter(rate.Every(Hour/MaxRetriesAnHour), MaxRetriesAnHour)).
-    // The limiter starts full (Go rate.NewLimiter initial burst).
     let burst = max_retries_an_hour.max(1) as usize;
     let refill_secs = (3600.0 / max_retries_an_hour.max(1) as f64).max(1.0);
     let mut tokens = burst;
@@ -671,41 +839,38 @@ async fn keep_tunnel_open_worker(
         tokio::select! {
             _ = cancel.cancelled() => return,
             _ = ticker.tick() => {
-                // No-tcp-mux raw-KCP sessions are ONE-SHOT: `open_stream`
-                // spends the session's only stream, so every probe would
-                // force a re-punch churn on the next user connection. Go
-                // has no such mode (KCP tunnel is always yamux-wrapped);
-                // skip the probe — user connections re-punch on demand.
-                let probe_skipped = {
-                    let guard = slot.lock().await;
-                    guard
-                        .as_ref()
-                        .map(|s| !s.probe_safe())
-                        .unwrap_or(false)
-                };
-                if probe_skipped {
-                    continue;
-                }
-                // Probe the session: open a stream (bounded — a healthy
-                // session answers in milliseconds; 30s covers a
-                // dead-but-undetected peer until KCP dead-link trips).
-                // On success close the probe stream; on failure rate-limit
-                // and continue (Go: retryLimiter.Wait + continue).
-                // close_on_timeout=true: this is a liveness check, not a
-                // user open — 30s without service is a dead session, and
-                // Go's worker closes + re-punches on any probe failure.
-                // (Capacity errors — stream cap / request queue — still
-                // never close the session: the driver provably lives.)
-                match get_tunnel_conn(&slot, &start_tx, armed, Duration::from_secs(30), true)
-                    .await
-                {
-                    Ok(stream) => drop(stream),
-                    Err(e) => {
-                        warn!(visitor_name = %cfg.visitor_name, error = %e, "Visitor '{}': keepTunnelOpenWorker probe failed, rate-limiting retries", cfg.visitor_name);
-                        tokio::select! {
-                            _ = cancel.cancelled() => return,
-                            _ = wait_for_retry_token(&mut tokens, refill_secs) => {}
+                let needs_repunch = match slot.get().await {
+                    Some(session) => {
+                        if session.is_alive() {
+                            false
+                        } else {
+                            let _ = close_and_signal(
+                                session,
+                                &slot,
+                                &start_tx,
+                                armed,
+                                "tunnel session closed",
+                            )
+                            .await;
+                            true
                         }
+                    }
+                    None => {
+                        if armed.load(Ordering::Acquire) {
+                            let _ = start_tx.try_send(());
+                        }
+                        true
+                    }
+                };
+                if needs_repunch {
+                    warn!(
+                        visitor_name = %cfg.visitor_name,
+                        "Visitor '{}': keepTunnelOpenWorker detected closed or missing tunnel session, rate-limiting retries",
+                        cfg.visitor_name
+                    );
+                    tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        _ = wait_for_retry_token(&mut tokens, refill_secs) => {}
                     }
                 }
             }
@@ -1049,8 +1214,7 @@ mod tunnel_session_tests {
     /// making the "signal is sent" assertion deterministic.
     #[tokio::test]
     async fn get_tunnel_conn_empty_slot_signals_repunch() {
-        let slot: Arc<tokio::sync::Mutex<Option<Arc<TunnelSession>>>> =
-            Arc::new(tokio::sync::Mutex::new(None));
+        let slot = TunnelSlot::new();
         let (start_tx, mut start_rx) = mpsc::channel::<()>(1);
         let armed = AtomicBool::new(true);
         let err =
@@ -1073,8 +1237,7 @@ mod tunnel_session_tests {
     /// only succeeds while the receiver is parked in select.
     #[tokio::test]
     async fn get_tunnel_conn_empty_slot_armed_false_drops_signal() {
-        let slot: Arc<tokio::sync::Mutex<Option<Arc<TunnelSession>>>> =
-            Arc::new(tokio::sync::Mutex::new(None));
+        let slot = TunnelSlot::new();
         let (start_tx, mut start_rx) = mpsc::channel::<()>(1);
         let armed = AtomicBool::new(false);
         let err =
@@ -1105,9 +1268,7 @@ mod tunnel_session_tests {
     #[tokio::test]
     async fn get_tunnel_conn_dead_session_clears_slot_and_signals_repunch() {
         let (_server, client) = loopback_session_pair().await;
-        let slot: Arc<tokio::sync::Mutex<Option<Arc<TunnelSession>>>> =
-            Arc::new(tokio::sync::Mutex::new(None));
-        *slot.lock().await = Some(client.clone());
+        let slot = TunnelSlot::with_session(client.clone());
         let (start_tx, mut start_rx) = mpsc::channel::<()>(1);
         let armed = AtomicBool::new(true);
 
@@ -1116,7 +1277,7 @@ mod tunnel_session_tests {
         let err =
             get_tunnel_conn(&slot, &start_tx, &armed, Duration::from_millis(100), false).await;
         assert!(err.is_err(), "closed session must fail open_stream");
-        assert!(slot.lock().await.is_none(), "dead session must be cleared");
+        assert!(slot.is_none().await, "dead session must be cleared");
         assert!(
             start_rx.try_recv().is_ok(),
             "clearing the slot must signal a re-punch"
@@ -1138,9 +1299,7 @@ mod tunnel_session_tests {
     #[tokio::test]
     async fn get_tunnel_conn_live_session_opens_stream() {
         let (server, client) = loopback_session_pair().await;
-        let slot: Arc<tokio::sync::Mutex<Option<Arc<TunnelSession>>>> =
-            Arc::new(tokio::sync::Mutex::new(None));
-        *slot.lock().await = Some(client.clone());
+        let slot = TunnelSlot::with_session(client.clone());
         let (start_tx, mut start_rx) = mpsc::channel::<()>(1);
         let armed = AtomicBool::new(true);
 
@@ -1166,10 +1325,7 @@ mod tunnel_session_tests {
         .expect("live session must open a stream");
         let _accepted = accept_task.await.expect("accept task");
 
-        assert!(
-            slot.lock().await.is_some(),
-            "live session stays in the slot"
-        );
+        assert!(!slot.is_none().await, "live session stays in the slot");
         assert!(
             start_rx.try_recv().is_err(),
             "successful open must not signal a re-punch"
@@ -1188,9 +1344,7 @@ mod tunnel_session_tests {
     #[tokio::test]
     async fn get_tunnel_conn_cap_reached_is_busy_not_dead() {
         let (_server, client) = loopback_session_pair().await;
-        let slot: Arc<tokio::sync::Mutex<Option<Arc<TunnelSession>>>> =
-            Arc::new(tokio::sync::Mutex::new(None));
-        *slot.lock().await = Some(client.clone());
+        let slot = TunnelSlot::with_session(client.clone());
         let (start_tx, mut start_rx) = mpsc::channel::<()>(1);
         let armed = AtomicBool::new(true);
         let _ = start_rx.try_recv(); // drain any initial signal
@@ -1225,7 +1379,7 @@ mod tunnel_session_tests {
         };
         assert!(err.contains("tunnel session busy"), "got: {err}");
         assert!(
-            slot.lock()
+            slot.get()
                 .await
                 .as_ref()
                 .is_some_and(|s| Arc::ptr_eq(s, &client)),
@@ -1246,7 +1400,7 @@ mod tunnel_session_tests {
         };
         assert!(err.contains("tunnel session busy"), "got: {err}");
         assert!(
-            slot.lock()
+            slot.get()
                 .await
                 .as_ref()
                 .is_some_and(|s| Arc::ptr_eq(s, &client)),
@@ -1296,19 +1450,18 @@ mod tunnel_session_tests {
         assert!(!is_busy_open_error(""));
     }
 
-    /// open_tunnel polls (every 500ms) until a session appears in the slot;
+    /// open_tunnel wakes as soon as a session publishes into the slot;
     /// the budget bounds the wait.
     #[tokio::test]
     async fn open_tunnel_polls_until_session_appears() {
         let (server, client) = loopback_session_pair().await;
-        let slot: Arc<tokio::sync::Mutex<Option<Arc<TunnelSession>>>> =
-            Arc::new(tokio::sync::Mutex::new(None));
+        let slot = TunnelSlot::new();
         let (start_tx, _start_rx) = mpsc::channel::<()>(1);
         let armed = AtomicBool::new(true);
         let conn_cancel = CancellationToken::new();
 
         // Populate the slot + start accepting after 300ms — the first probe
-        // fails, later ones succeed.
+        // fails, then publish wakes open_tunnel immediately.
         let accept_task = tokio::spawn({
             let server = server.clone();
             async move {
@@ -1324,7 +1477,7 @@ mod tunnel_session_tests {
             let client = client.clone();
             async move {
                 tokio::time::sleep(Duration::from_millis(300)).await;
-                *slot.lock().await = Some(client);
+                let _ = slot.publish(client).await;
             }
         });
         let stream = open_tunnel(
@@ -1336,7 +1489,7 @@ mod tunnel_session_tests {
             Duration::from_secs(5),
         )
         .await
-        .expect("open_tunnel must poll until the session appears");
+        .expect("open_tunnel must wait until the session appears");
         let _accepted = accept_task.await.expect("accept task");
         drop(stream);
     }
@@ -1344,8 +1497,7 @@ mod tunnel_session_tests {
     /// open_tunnel gives up once the budget is exhausted.
     #[tokio::test]
     async fn open_tunnel_times_out_without_session() {
-        let slot: Arc<tokio::sync::Mutex<Option<Arc<TunnelSession>>>> =
-            Arc::new(tokio::sync::Mutex::new(None));
+        let slot = TunnelSlot::new();
         let (start_tx, _start_rx) = mpsc::channel::<()>(1);
         let armed = AtomicBool::new(true);
         let conn_cancel = CancellationToken::new();
@@ -1377,8 +1529,7 @@ mod tunnel_session_tests {
     /// open_tunnel aborts on cancellation even with a budget left.
     #[tokio::test]
     async fn open_tunnel_aborts_on_cancellation() {
-        let slot: Arc<tokio::sync::Mutex<Option<Arc<TunnelSession>>>> =
-            Arc::new(tokio::sync::Mutex::new(None));
+        let slot = TunnelSlot::new();
         let (start_tx, _start_rx) = mpsc::channel::<()>(1);
         let armed = AtomicBool::new(true);
         let conn_cancel = CancellationToken::new();
@@ -1412,8 +1563,7 @@ mod tunnel_session_tests {
     /// (the initial punch signal), even with an empty slot.
     #[tokio::test]
     async fn keep_tunnel_open_worker_sends_initial_punch_signal() {
-        let slot: Arc<tokio::sync::Mutex<Option<Arc<TunnelSession>>>> =
-            Arc::new(tokio::sync::Mutex::new(None));
+        let slot = TunnelSlot::new();
         let (start_tx, mut start_rx) = mpsc::channel::<()>(1);
         let (vtx, _vtx_rx) = mpsc::channel::<crate::service::VisitorRequest>(1);
         let cfg = XtcpPunchConfig {
@@ -1425,6 +1575,8 @@ mod tunnel_session_tests {
             daa: true,
             vtx,
             cancel: CancellationToken::new(),
+            #[cfg(all(feature = "quic", feature = "kcp"))]
+            dial_timeout_secs: 10,
             #[cfg(all(feature = "quic", feature = "kcp"))]
             quic_params: frp_core::quic::QuicTransportParams::default(),
         };
@@ -1447,16 +1599,13 @@ mod tunnel_session_tests {
         let _ = worker.await;
     }
 
-    /// keepTunnelOpenWorker probes the session every min_retry_interval; a
-    /// dead session fails the probe, gets cleared, and re-signals
-    /// startTunnelCh.
+    /// keepTunnelOpenWorker checks liveness every min_retry_interval; a
+    /// dead session is cleared and re-signals startTunnelCh.
     #[tokio::test]
     async fn keep_tunnel_open_worker_probes_and_resignals_on_dead_session() {
         let (_server, client) = loopback_session_pair().await;
         client.close().await;
-        let slot: Arc<tokio::sync::Mutex<Option<Arc<TunnelSession>>>> =
-            Arc::new(tokio::sync::Mutex::new(None));
-        *slot.lock().await = Some(client.clone());
+        let slot = TunnelSlot::with_session(client.clone());
         let (start_tx, mut start_rx) = mpsc::channel::<()>(1);
         let (vtx, _vtx_rx) = mpsc::channel::<crate::service::VisitorRequest>(1);
         let cfg = XtcpPunchConfig {
@@ -1468,6 +1617,8 @@ mod tunnel_session_tests {
             daa: true,
             vtx,
             cancel: CancellationToken::new(),
+            #[cfg(all(feature = "quic", feature = "kcp"))]
+            dial_timeout_secs: 10,
             #[cfg(all(feature = "quic", feature = "kcp"))]
             quic_params: frp_core::quic::QuicTransportParams::default(),
         };
@@ -1486,12 +1637,12 @@ mod tunnel_session_tests {
             .await
             .expect("initial punch signal")
             .expect("channel open");
-        // The first tick (1s) probes the dead session → cleared + re-signal.
+        // The first tick (1s) detects the dead session → cleared + re-signal.
         tokio::time::timeout(Duration::from_secs(5), start_rx.recv())
             .await
             .expect("re-punch signal after dead probe")
             .expect("channel open");
-        assert!(slot.lock().await.is_none(), "dead session must be cleared");
+        assert!(slot.is_none().await, "dead session must be cleared");
         cancel.cancel();
         let _ = worker.await;
     }
@@ -1547,6 +1698,8 @@ mod tunnel_session_tests {
                 daa: true,
                 vtx,
                 cancel,
+                #[cfg(all(feature = "quic", feature = "kcp"))]
+                dial_timeout_secs: 10,
                 #[cfg(all(feature = "quic", feature = "kcp"))]
                 quic_params: frp_core::quic::QuicTransportParams::default(),
             }
@@ -1737,5 +1890,214 @@ mod bridge_cancel_tests {
             drop(conn);
             assert!(drain.await.unwrap() > 10);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keep_tunnel_open_checks_liveness_without_opening_streams() {
+        let (mock_session, alive_flag, closed_flag, open_stream_count) = TunnelSession::mock(true);
+        let session = Arc::new(mock_session);
+        let slot = TunnelSlot::with_session(session);
+        let (start_tx, mut start_rx) = mpsc::channel::<()>(1);
+        let (vtx, _vtx_rx) = mpsc::channel::<crate::service::VisitorRequest>(1);
+        let cfg = XtcpPunchConfig {
+            visitor_name: "t".into(),
+            sn: "tunnel".into(),
+            sk: String::new(),
+            stun_server: String::new(),
+            pp: "quic".into(),
+            daa: true,
+            vtx,
+            cancel: CancellationToken::new(),
+            #[cfg(all(feature = "quic", feature = "kcp"))]
+            dial_timeout_secs: 10,
+            #[cfg(all(feature = "quic", feature = "kcp"))]
+            quic_params: frp_core::quic::QuicTransportParams::default(),
+        };
+        let cancel = CancellationToken::new();
+        let armed = Arc::new(AtomicBool::new(true));
+        let worker = tokio::spawn({
+            let slot = slot.clone();
+            let start_tx = start_tx.clone();
+            let armed = armed.clone();
+            let cancel = cancel.clone();
+            async move {
+                keep_tunnel_open_worker(cfg, slot, start_tx, &armed, cancel, 1, 8).await;
+            }
+        });
+
+        // Initial blocking punch signal.
+        start_rx.recv().await.expect("initial punch signal");
+
+        // Across 2 ticks while alive, no streams may be opened.
+        for _ in 0..2 {
+            tokio::time::advance(Duration::from_millis(1050)).await;
+            tokio::task::yield_now().await;
+            assert_eq!(
+                open_stream_count.load(Ordering::Acquire),
+                0,
+                "keep_tunnel_open_worker must not open probe streams on a live session"
+            );
+            assert!(!closed_flag.load(Ordering::Acquire));
+            assert!(start_rx.try_recv().is_err());
+        }
+
+        // Flip alive to false: next tick must retire the dead session and signal start_tx.
+        alive_flag.store(false, Ordering::Release);
+        tokio::time::advance(Duration::from_millis(1050)).await;
+        tokio::task::yield_now().await;
+
+        assert_eq!(
+            open_stream_count.load(Ordering::Acquire),
+            0,
+            "keep_tunnel_open_worker must never call open_stream even when retiring a dead session"
+        );
+        assert!(
+            closed_flag.load(Ordering::Acquire),
+            "dead session must be closed"
+        );
+        assert!(slot.is_none().await, "dead session must be cleared");
+        assert!(
+            start_rx.try_recv().is_ok(),
+            "retiring dead session must signal start_tx"
+        );
+
+        cancel.cancel();
+        worker.await.expect("worker join");
+    }
+
+    #[tokio::test]
+    async fn open_tunnel_wakes_immediately_when_session_publishes() {
+        let slot = TunnelSlot::new();
+        let (start_tx, mut start_rx) = mpsc::channel::<()>(1);
+        let armed = AtomicBool::new(true);
+        let conn_cancel = CancellationToken::new();
+
+        let (mock_session, _alive, _closed, _open_count) = TunnelSession::mock(true);
+        let published = Arc::new(mock_session);
+        tokio::spawn({
+            let slot = slot.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let _ = slot.publish(published).await;
+            }
+        });
+
+        let started = std::time::Instant::now();
+        let _stream = open_tunnel(
+            "t",
+            &slot,
+            &start_tx,
+            &armed,
+            &conn_cancel,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("open_tunnel must resolve once session publishes");
+        let elapsed = started.elapsed();
+
+        assert!(
+            start_rx.try_recv().is_ok(),
+            "initial empty slot check must poke start_tx"
+        );
+        assert!(
+            elapsed < Duration::from_millis(120),
+            "open_tunnel must wake immediately on publish instead of sleeping 500ms (elapsed {elapsed:?})"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn process_tunnel_start_events_preserves_pending_cooldown_wake_and_closes_on_cancel() {
+        let slot = TunnelSlot::new();
+        let (start_tx, start_rx) = mpsc::channel::<()>(1);
+        let armed = Arc::new(AtomicBool::new(false));
+        let cancel = CancellationToken::new();
+        let punch_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cancelled_punch_closed = Arc::new(AtomicBool::new(false));
+
+        let worker = tokio::spawn({
+            let slot = slot.clone();
+            let armed = armed.clone();
+            let cancel = cancel.clone();
+            let punch_calls = punch_calls.clone();
+            let cancelled_punch_closed = cancelled_punch_closed.clone();
+            async move {
+                process_tunnel_start_events_with(
+                    "t",
+                    slot,
+                    start_rx,
+                    &armed,
+                    cancel.clone(),
+                    Duration::from_secs(2),
+                    move || {
+                        let idx = punch_calls.fetch_add(1, Ordering::AcqRel);
+                        let cancel_inner = cancel.clone();
+                        let cancelled_punch_closed = cancelled_punch_closed.clone();
+                        async move {
+                            let (sess, _alive, closed, _opens) = TunnelSession::mock(true);
+                            if idx == 2 {
+                                // Simulate cancellation landing while punch #3 completes.
+                                cancel_inner.cancel();
+                                tokio::spawn(async move {
+                                    // Mirror closed flag out for assertion.
+                                    while !closed.load(Ordering::Acquire) {
+                                        tokio::task::yield_now().await;
+                                    }
+                                    cancelled_punch_closed.store(true, Ordering::Release);
+                                });
+                            }
+                            Ok(sess)
+                        }
+                    },
+                )
+                .await;
+            }
+        });
+
+        // 1) Trigger punch #1; it publishes session #1 and enters 2s cooldown.
+        start_tx.send(()).await.expect("trigger punch #1");
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        assert_eq!(punch_calls.load(Ordering::Acquire), 1);
+        let first_session = slot.get().await.expect("session #1 published");
+
+        // 2) Mid-cooldown (500ms < 2s), session #1 dies and retires via close_and_signal.
+        tokio::time::advance(Duration::from_millis(500)).await;
+        let _ = close_and_signal(first_session, &slot, &start_tx, &armed, "dead").await;
+        assert!(slot.is_none().await, "session #1 cleared mid-cooldown");
+
+        // Still inside 2s cooldown: punch #2 has not started yet.
+        tokio::time::advance(Duration::from_millis(500)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(punch_calls.load(Ordering::Acquire), 1);
+
+        // Once the remaining cooldown elapses, the buffered pending wake fires punch #2!
+        tokio::time::advance(Duration::from_millis(1100)).await;
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            punch_calls.load(Ordering::Acquire),
+            2,
+            "pending start_tx wake during cooldown must fire immediately after cooldown"
+        );
+        let second_session = slot.get().await.expect("session #2 published");
+
+        // 3) Advance past punch #2 cooldown, retire session #2, and trigger punch #3
+        //    which cancels right before returning Ok(new_session) -> must close new_session
+        //    without publishing it into slot.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        let _ = close_and_signal(second_session, &slot, &start_tx, &armed, "dead").await;
+        worker.await.expect("worker join");
+        tokio::task::yield_now().await;
+
+        assert_eq!(punch_calls.load(Ordering::Acquire), 3);
+        assert!(
+            cancelled_punch_closed.load(Ordering::Acquire),
+            "new_session returned after cancel.is_cancelled() must be closed immediately"
+        );
+        assert!(
+            slot.is_none().await,
+            "cancelled post-punch session must not remain in slot"
+        );
     }
 }

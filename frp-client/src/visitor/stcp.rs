@@ -137,8 +137,7 @@ pub(crate) async fn run_visitor_listener(config: VisitorListenerConfig) {
     // task (process_tunnel_start_events) and — when keep_tunnel_open is set —
     // the keepTunnelOpenWorker. The session outlives individual user
     // connections; only listener teardown cancels the background tasks.
-    let tunnel_slot: Arc<tokio::sync::Mutex<Option<Arc<TunnelSession>>>> =
-        Arc::new(tokio::sync::Mutex::new(None));
+    let tunnel_slot = TunnelSlot::new();
     // Go: `startTunnelCh: make(chan struct{})` is UNBUFFERED (visitor.go:114)
     // — a non-blocking send succeeds only while the receiver is parked in
     // select. tokio's mpsc panics on capacity 0 ("requires buffer > 0"), so
@@ -159,6 +158,8 @@ pub(crate) async fn run_visitor_listener(config: VisitorListenerConfig) {
             daa: disable_assisted_addrs,
             vtx: visitor_tx.clone(),
             cancel: listener_cancel.clone(),
+            #[cfg(all(feature = "quic", feature = "kcp"))]
+            dial_timeout_secs,
             #[cfg(all(feature = "quic", feature = "kcp"))]
             quic_params,
         };

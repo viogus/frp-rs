@@ -36,6 +36,17 @@ fn provider_punch_timeout_ms(read_timeout_ms: i32) -> u64 {
     )
 }
 
+/// Provider-side initial QUIC connection accept timeout after UDP hole punch
+/// succeeds (Go frp `#5748` / `#5710`): floored at 30s so slow NAT handshakes
+/// are not cut short by the 5s default punch timeout, while honoring larger
+/// `transport.dialServerTimeout` values.
+#[cfg(any(test, all(feature = "quic", feature = "kcp")))]
+fn xtcp_quic_accept_timeout(dial_server_timeout: i64) -> Duration {
+    const MIN_XTCP_QUIC_ACCEPT_TIMEOUT_SECS: u64 = 30;
+    let secs = (dial_server_timeout.max(0) as u64).max(MIN_XTCP_QUIC_ACCEPT_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
+
 /// Probe the second STUN target for RFC 5780 dual-server NAT classification
 /// (`OTHER-ADDRESS` / `CHANGED-ADDRESS` from the first response, or
 /// `primary_stun`), falling back once to `primary_stun` if a distinct
@@ -291,10 +302,12 @@ impl Service {
         loop {
             tokio::select! {
                 _ = wait_session_dead(&alive) => {
-                    // Control session torn down (reconnect/stop): the
-                    // detached bridge tasks are session-bound and abort via
-                    // the same flag; exit here.
+                    // Control session torn down (reconnect/stop): close the
+                    // tunnel session (transmits QUIC CONNECTION_CLOSE / drops
+                    // KCP driver + UDP socket) before returning (Go frp `#5748`
+                    // / `#5710`).
                     debug!(proxy_name = %proxy_name, "XTCP provider '{}': session ended, closing P2P accept loop", proxy_name);
+                    session.close().await;
                     return;
                 }
                 _ = proxy_token.cancelled() => {
@@ -554,25 +567,28 @@ impl Service {
         // data plane in frp-client, so the binding has no use and trips
         // `unused_variables` under `-D warnings`.
         #[cfg(all(feature = "quic", feature = "kcp"))]
-        let quic_params = {
+        let (quic_params, quic_accept_timeout) = {
             let cfg = self.cfg.read().await;
-            frp_core::quic::quic_params_from_option_values(
-                cfg.quic_options
-                    .as_ref()
-                    .map(|q| q.keepalive_period)
-                    .unwrap_or(0),
-                cfg.quic_options
-                    .as_ref()
-                    .map(|q| q.max_idle_timeout)
-                    .unwrap_or(0),
-                cfg.quic_options
-                    .as_ref()
-                    .map(|q| q.max_incoming_streams)
-                    .unwrap_or(0),
-                cfg.quic_options
-                    .as_ref()
-                    .map(|q| q.stream_receive_window)
-                    .unwrap_or(0),
+            (
+                frp_core::quic::quic_params_from_option_values(
+                    cfg.quic_options
+                        .as_ref()
+                        .map(|q| q.keepalive_period)
+                        .unwrap_or(0),
+                    cfg.quic_options
+                        .as_ref()
+                        .map(|q| q.max_idle_timeout)
+                        .unwrap_or(0),
+                    cfg.quic_options
+                        .as_ref()
+                        .map(|q| q.max_incoming_streams)
+                        .unwrap_or(0),
+                    cfg.quic_options
+                        .as_ref()
+                        .map(|q| q.stream_receive_window)
+                        .unwrap_or(0),
+                ),
+                xtcp_quic_accept_timeout(cfg.dial_server_timeout),
             )
         };
         tokio::spawn(async move {
@@ -683,15 +699,16 @@ impl Service {
                         // default is quic (Go parity: anything not "kcp")
                         #[cfg(all(feature = "quic", feature = "kcp"))]
                         {
-                            match frp_core::xtcp_session::xtcp_p2p_connect_quic_session_with_params(
+                            match frp_core::xtcp_session::xtcp_p2p_connect_quic_session_with_timeouts(
                                 socket,
                                 &candidate_addrs,
                                 &assisted_addrs,
                                 detect_behavior.as_ref(),
-                                hp_timeout,
                                 p2p_sid,
                                 p2p_key.as_ref(),
                                 true, // is_server = true (provider is QUIC server)
+                                hp_timeout,
+                                Some(quic_accept_timeout),
                                 quic_params,
                             )
                             .await
@@ -1108,6 +1125,49 @@ mod tests {
         assert_eq!(
             provider_punch_timeout_ms(i32::MAX),
             frp_core::xtcp_p2p::MAX_HOLE_PUNCH_TIMEOUT_MS
+        );
+    }
+
+    #[test]
+    fn xtcp_quic_accept_timeout_floors_at_30s_and_honors_larger_dial_timeout() {
+        assert_eq!(xtcp_quic_accept_timeout(0), Duration::from_secs(30));
+        assert_eq!(xtcp_quic_accept_timeout(-5), Duration::from_secs(30));
+        assert_eq!(xtcp_quic_accept_timeout(10), Duration::from_secs(30));
+        assert_eq!(xtcp_quic_accept_timeout(30), Duration::from_secs(30));
+        assert_eq!(xtcp_quic_accept_timeout(45), Duration::from_secs(45));
+    }
+
+    #[tokio::test]
+    async fn provider_accept_loop_closes_session_when_control_session_ends() {
+        let (session, _alive_flag, closed_flag, _open_count) =
+            crate::visitor::TunnelSession::mock(true);
+        let control_alive = Arc::new(AtomicBool::new(true));
+        let proxy_token = CancellationToken::new();
+
+        let loop_alive = control_alive.clone();
+        let task = tokio::spawn(async move {
+            Service::provider_accept_loop(
+                session,
+                Some("127.0.0.1:9".to_string()),
+                false,
+                false,
+                String::new(),
+                "xtcp-test".to_string(),
+                loop_alive,
+                proxy_token,
+            )
+            .await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        control_alive.store(false, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("provider_accept_loop must exit when control session ends")
+            .expect("provider_accept_loop panicked");
+        assert!(
+            closed_flag.load(Ordering::Acquire),
+            "provider_accept_loop must close the TunnelSession on wait_session_dead"
         );
     }
 
