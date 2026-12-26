@@ -21,25 +21,32 @@ use web_time::{Duration, Instant};
 use crate::connection::Action;
 use crate::frame::{header::Ping, Frame};
 
-const PING_INTERVAL: Duration = Duration::from_secs(10);
+pub(crate) const DEFAULT_PING_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug)]
 pub(crate) struct Rtt {
     inner: Arc<Mutex<RttInner>>,
     /// Next ping identifier, used for matching pongs.
     next_id: Arc<AtomicU32>,
+    ping_interval: Duration,
 }
 
 impl Rtt {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
+        Self::with_ping_interval(DEFAULT_PING_INTERVAL)
+    }
+
+    pub(crate) fn with_ping_interval(ping_interval: Duration) -> Self {
         Self {
             inner: Arc::new(Mutex::new(RttInner {
                 rtt: None,
                 state: RttState::Waiting {
-                    next: Instant::now(),
+                    next: Some(Instant::now()),
                 },
             })),
             next_id: Arc::new(AtomicU32::new(0)),
+            ping_interval,
         }
     }
 
@@ -48,11 +55,12 @@ impl Rtt {
 
         match state {
             RttState::AwaitingPong { .. } => return None,
-            RttState::Waiting { next } => {
+            RttState::Waiting { next: Some(next) } => {
                 if *next > Instant::now() {
                     return None;
                 }
             }
+            RttState::Waiting { next: None } => return None,
         }
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -85,7 +93,7 @@ impl Rtt {
         log::debug!("received pong {received_id}, estimated round-trip-time {rtt:?}");
 
         inner.state = RttState::Waiting {
-            next: Instant::now() + PING_INTERVAL,
+            next: sent_at.checked_add(self.ping_interval),
         };
 
         Action::None
@@ -99,9 +107,12 @@ impl Rtt {
 #[cfg(test)]
 impl quickcheck::Arbitrary for Rtt {
     fn arbitrary(g: &mut quickcheck::Gen) -> Self {
+        use quickcheck::GenRange;
+
         Self {
             inner: Arc::new(Mutex::new(RttInner::arbitrary(g))),
             next_id: Arc::new(AtomicU32::new(0)),
+            ping_interval: Duration::from_millis(g.gen_range(1..60_000u64)),
         }
     }
 }
@@ -131,7 +142,7 @@ impl quickcheck::Arbitrary for RttInner {
 #[cfg_attr(test, derive(Clone))]
 enum RttState {
     AwaitingPong { sent_at: Instant, id: u32 },
-    Waiting { next: Instant },
+    Waiting { next: Option<Instant> },
 }
 
 #[cfg(test)]
@@ -144,8 +155,39 @@ impl quickcheck::Arbitrary for RttState {
             }
         } else {
             RttState::Waiting {
-                next: Instant::now(),
+                next: Some(Instant::now()),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_ping_interval_controls_next_ping_schedule() {
+        let mut cfg = crate::Config::default();
+        assert_eq!(cfg.ping_interval(), Duration::from_secs(10));
+        cfg.set_ping_interval(Duration::from_millis(30));
+        assert_eq!(cfg.ping_interval(), Duration::from_millis(30));
+
+        let mut rtt = Rtt::with_ping_interval(cfg.ping_interval());
+        let first = rtt.next_ping().expect("initial ping is due immediately");
+        assert!(
+            rtt.next_ping().is_none(),
+            "must not send while awaiting pong"
+        );
+        let _ = rtt.handle_pong(first.id());
+
+        assert!(
+            rtt.next_ping().is_none(),
+            "second ping must wait for configured 30 ms interval"
+        );
+        std::thread::sleep(Duration::from_millis(35));
+        assert!(
+            rtt.next_ping().is_some(),
+            "second ping must fire once configured 30 ms interval elapses (not 10 s)"
+        );
     }
 }

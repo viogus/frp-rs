@@ -14,7 +14,7 @@
 
 mod cleanup;
 mod closing;
-mod rtt;
+pub(crate) mod rtt;
 mod stream;
 
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -467,7 +467,7 @@ impl<T: AsyncRead + Unpin> Active<T> {
         mode: Mode,
         body_pool: Arc<ArrayQueue<Vec<u8>>>,
     ) -> Self {
-        let id = Id::next();
+        let (id, rtt) = (Id::next(), rtt::Rtt::with_ping_interval(cfg.ping_interval));
         log::debug!("new connection: {id} ({mode:?})");
         let writer = frame::Writer::new(id, write, body_pool.clone(), cfg.split_send_size);
         let socket = frame::Reader::new(id, read, body_pool.clone()).fuse();
@@ -487,7 +487,7 @@ impl<T: AsyncRead + Unpin> Active<T> {
             pending_read_frame: None,
             pending_reset_frames: VecDeque::new(),
             new_outbound_stream_waker: None,
-            rtt: rtt::Rtt::new(),
+            rtt,
             accumulated_max_stream_windows: Default::default(),
             body_pool,
             outbound_unacked: 0,
@@ -899,7 +899,7 @@ impl<T: AsyncRead + Unpin> Active<T> {
                 );
                 return Action::Terminate(Frame::protocol_error());
             }
-            let stream = self.make_new_inbound_stream(stream_id, DEFAULT_CREDIT);
+            let mut stream = self.make_new_inbound_stream(stream_id, DEFAULT_CREDIT);
             {
                 let mut shared = stream.shared();
                 if is_finish {
@@ -916,6 +916,7 @@ impl<T: AsyncRead + Unpin> Active<T> {
                 }
                 shared.buffer.push(frame.into_body());
             }
+            stream.send_initial_window_update();
             self.streams.insert(stream_id, stream.clone_shared());
             return Action::New(stream);
         }
@@ -1016,13 +1017,14 @@ impl<T: AsyncRead + Unpin> Active<T> {
                 log::error!("{}: header contains invalid credit", self.id);
                 return Action::Terminate(Frame::protocol_error());
             };
-            let stream = self.make_new_inbound_stream(stream_id, credit);
+            let mut stream = self.make_new_inbound_stream(stream_id, credit);
 
             if is_finish {
                 stream
                     .shared()
                     .update_state(self.id, stream_id, State::RecvClosed);
             }
+            stream.send_initial_window_update();
             self.streams.insert(stream_id, stream.clone_shared());
             return Action::New(stream);
         }

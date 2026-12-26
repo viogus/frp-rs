@@ -472,6 +472,38 @@ struct ActivityRead<R> {
     state: Arc<ActivityState>,
 }
 
+/// Returns the raw read half through `reclaim_tx` when `yamux::Connection`
+/// transitions into `Closing` (which drops `Active::socket` before draining
+/// `Writer`), allowing `drain_close_on_exit` to absorb trailing peer control
+/// frames (`Pong` / initial `WindowUpdate`) after `SHUT_WR` so `close(fd)`
+/// cannot trigger an RFC 793 TCP `RST` that discards the flushed error frame.
+#[cfg(feature = "tcp-mux")]
+struct DrainOnCloseRead<R> {
+    inner: Option<R>,
+    reclaim_tx: Option<oneshot::Sender<R>>,
+}
+
+#[cfg(feature = "tcp-mux")]
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for DrainOnCloseRead<R> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        std::pin::Pin::new(this.inner.as_mut().expect("inner live until drop")).poll_read(cx, buf)
+    }
+}
+
+#[cfg(feature = "tcp-mux")]
+impl<R> Drop for DrainOnCloseRead<R> {
+    fn drop(&mut self) {
+        if let (Some(tx), Some(inner)) = (self.reclaim_tx.take(), self.inner.take()) {
+            let _ = tx.send(inner);
+        }
+    }
+}
+
 #[cfg(feature = "tcp-mux")]
 impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for ActivityRead<R> {
     fn poll_read(
@@ -611,10 +643,28 @@ fn normalized_keepalive_interval(configured: Duration) -> Duration {
 
 /// Final dead-session silence bound: `None` disables the reaper, `Some(d)`
 /// is the wall-clock silence threshold before the session is closed.
+///
+/// When `idle_dead_timeout` is `None` (`tcp_mux_keepalive_timeout == 0`, auto):
+/// - for `0 < keepalive < 10s`, match Go `fatedier/frp` `#5730`
+///   (`keepAliveInterval + KeepAliveTimeout` with `KeepAliveTimeout = keepAliveInterval`,
+///   floored at `2s`), paired with `yamux::Config::set_ping_interval(keepalive)`
+///   so healthy peers exchange PING/PONG every `keepalive`;
+/// - for `keepalive >= 10s`, keep `MIN_IDLE_DEAD_TIME.max(keepalive * 3)`
+///   (`30s` at `10s`, `90s` at `30s`).
 #[cfg(feature = "tcp-mux")]
 fn idle_dead_bound(keepalive: Duration, idle_dead_timeout: Option<Duration>) -> Option<Duration> {
     match idle_dead_timeout {
-        None => Some(MIN_IDLE_DEAD_TIME.max(keepalive.saturating_mul(MAX_IDLE_KEEPALIVE_TICKS))),
+        None => {
+            if !keepalive.is_zero() && keepalive < Duration::from_secs(10) {
+                Some(
+                    keepalive
+                        .saturating_add(keepalive)
+                        .max(Duration::from_secs(2)),
+                )
+            } else {
+                Some(MIN_IDLE_DEAD_TIME.max(keepalive.saturating_mul(MAX_IDLE_KEEPALIVE_TICKS)))
+            }
+        }
         Some(d) if d.is_zero() => None,
         Some(d) => Some(MIN_IDLE_DEAD_TIME.max(d)),
     }
@@ -740,28 +790,21 @@ fn yamux_config(tcp_mux_cfg: &TcpMuxConfig) -> Config {
     // the control layer after a cap hit. 1024 streams removes the cliff
     // for realistic workloads while keeping the OOM surface bounded.
     //
-    // yamux-rs asserts conn_window >= max_streams * 256 KiB (reserved
-    // per-stream credit) — 1024 * 256 KiB = 256 MiB. The old
-    // stream_window * 32 (192 MiB) is below that floor, so raise to
-    // 384 MiB: 256 MiB reserved + 128 MiB shared auto-tune growth
-    // budget (fixes per-stream throttling below Go's 6 MiB/stream
-    // until >=23 streams share one mux connection: each stream grown
-    // to Go's 6 MiB costs 6 MiB - 256 KiB ~= 5.75 MiB of the shared
-    // 128 MiB, so the 23rd stream is the first throttled).
+    // yamux-rs asserts conn_window >= max_streams * initial_stream_receive_window —
+    // 1024 * 512 KiB = 512 MiB (Go frp `#5685` raises initial per-stream
+    // receive window target to 512 KiB via a +256 KiB WindowUpdate delta while
+    // keeping DEFAULT_CREDIT = 256 KiB on the wire). Raise the floor to
+    // 640 MiB: 512 MiB reserved + 128 MiB shared auto-tune growth budget.
     let stream_window = tcp_mux_cfg.max_stream_window_size as usize;
     cfg.set_max_num_streams(1024);
-    cfg.set_max_connection_receive_window(Some((stream_window * 32).max(384 * 1024 * 1024)));
+    cfg.set_max_connection_receive_window(Some((stream_window * 32).max(640 * 1024 * 1024)));
+    cfg.set_initial_stream_receive_window(512 * 1024);
     // Per-stream receive-window cap (vendored yamux patch #1): without it a
-    // single stream can claim the whole shared 128 MiB growth budget (up to
-    // ~320 MiB window on a 384 MiB connection window with few streams),
+    // single stream can claim the whole shared 128 MiB growth budget,
     // while Go frp pins `MaxStreamWindowSize = 6 MiB` per stream
     // (server/proxy/config or hashicorp/yamux). The cap only limits window
-    // GROWTH (initial credit stays 256 KiB) and composes with the
-    // connection-wide budget — same pairing the XTCP tunnel session uses
-    // (xtcp_session.rs). Beyond ~22 streams the shared budget still
-    // throttles growth below 6 MiB (documented in the comment above); the
-    // cap matters for the few-stream case, which is the idle-control and
-    // low-concurrency work-conn case.
+    // GROWTH and composes with the connection-wide budget — same pairing
+    // the XTCP tunnel session uses (xtcp_session.rs).
     cfg.set_max_stream_receive_window(Some(tcp_mux_cfg.max_stream_window_size));
     // Window-growth warm-up: raise the seed RTT to 250 ms for WAN paths so a
     // fresh stream can double its receive window over the first round-trip on
@@ -789,10 +832,12 @@ fn yamux_config(tcp_mux_cfg: &TcpMuxConfig) -> Config {
     // Capped at 64 KiB (see `MAX_MUX_FRAME_PAYLOAD`): the WebSocket transport
     // cannot carry a bigger frame, and a rejected frame kills the session.
     cfg.set_split_send_size(mux_split_size(*crate::buffer_pool::BUFFER_SIZE));
-    // NOTE: yamux 0.14.0 does not expose set_keepalive_interval on Config.
-    // Keepalive is instead implemented via timeout-based poll loops in
-    // server_mux and client_mux background tasks.
-    let _ = tcp_mux_cfg.keepalive_interval;
+    // Go frp `#5730`: shrink yamux's internal PING interval to
+    // `min(10s, keepalive)` when `0 < keepalive < 10s` so healthy idle peers
+    // exchange PING/PONG inside the tightened `2 * keepalive` dead-session bound.
+    if !tcp_mux_cfg.keepalive_interval.is_zero() {
+        cfg.set_ping_interval(tcp_mux_cfg.keepalive_interval.min(Duration::from_secs(10)));
+    }
     cfg
 }
 
@@ -1105,8 +1150,12 @@ where
     let activity = Arc::new(ActivityState::default());
     let stall = Arc::new(WriteStall::default());
     let yamux_cfg = yamux_config(mux_cfg);
+    let (read_reclaim_tx, mut read_reclaim_rx) = oneshot::channel::<R>();
     let read = ActivityRead {
-        inner: read,
+        inner: DrainOnCloseRead {
+            inner: Some(read),
+            reclaim_tx: Some(read_reclaim_tx),
+        },
         state: activity.clone(),
     };
     let write = ActivityWrite {
@@ -1356,9 +1405,29 @@ where
         // Flush any already-queued pre-login error frame (e.g., LoginResp
         // error, NewVisitorConnResp, or StartWorkConn rejection) + yamux
         // GoAway before dropping `conn` on immediate pre-login teardown.
+        // Briefly drain trailing peer frames (e.g., Pong / WindowUpdate) after
+        // SHUT_WR so closing the socket never emits an RFC 793 TCP RST that
+        // wipes the error response from the peer's receive buffer.
         if drain_close_on_exit {
             let _ = tokio::time::timeout(Duration::from_secs(5), poll_fn(|cx| conn.poll_close(cx)))
                 .await;
+            drop(conn);
+            if let Ok(mut lingering_read) = read_reclaim_rx.try_recv() {
+                let _ = tokio::time::timeout(Duration::from_millis(100), async {
+                    let mut discard = [0u8; 256];
+                    while let Ok(n) =
+                        tokio::io::AsyncReadExt::read(&mut lingering_read, &mut discard).await
+                    {
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                })
+                .await;
+            }
+        } else {
+            drop(read_reclaim_rx);
+            drop(conn);
         }
     });
 
@@ -1772,13 +1841,42 @@ mod tests {
     #[test]
     fn idle_dead_bound_auto_disabled_explicit_floor() {
         let keepalive = Duration::from_secs(30);
-        // Auto: 3 × keepalive, floored at MIN_IDLE_DEAD_TIME.
+        // Auto (>= 10s): 3 × keepalive, floored at MIN_IDLE_DEAD_TIME.
         assert_eq!(
             idle_dead_bound(keepalive, None),
             Some(MIN_IDLE_DEAD_TIME.max(keepalive.saturating_mul(MAX_IDLE_KEEPALIVE_TICKS)))
         );
+        assert_eq!(
+            idle_dead_bound(Duration::from_secs(10), None),
+            Some(Duration::from_secs(30))
+        );
+        // Auto (< 10s, Go #5730): (ka + ka).max(2s).
+        assert_eq!(
+            idle_dead_bound(Duration::from_millis(500), None),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            idle_dead_bound(Duration::from_secs(1), None),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            idle_dead_bound(Duration::from_secs(2), None),
+            Some(Duration::from_secs(4))
+        );
+        assert_eq!(
+            idle_dead_bound(Duration::from_secs(5), None),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(
+            idle_dead_bound(Duration::from_secs(9), None),
+            Some(Duration::from_secs(18))
+        );
         // Disabled: reaper off, never close on idle.
         assert_eq!(idle_dead_bound(keepalive, Some(Duration::ZERO)), None);
+        assert_eq!(
+            idle_dead_bound(Duration::from_secs(2), Some(Duration::ZERO)),
+            None
+        );
         // Explicit bound above the floor: honored as-is.
         assert_eq!(
             idle_dead_bound(keepalive, Some(Duration::from_secs(3600))),
@@ -2617,5 +2715,583 @@ mod tests {
             closed_count, accepted,
             "every accepted stream's handler must drain"
         );
+    }
+
+    /// Fill `stream` via `poll_write` while letting the background connection
+    /// driver drain queued frames until flow-control credit (`send_window == 0`)
+    /// stalls further writes, returning the exact byte count accepted.
+    async fn write_until_window_exhausted(stream: &mut Stream, chunk: &[u8]) -> usize {
+        use futures_util::AsyncWrite as _;
+
+        let mut total = 0usize;
+        loop {
+            let step = tokio::time::timeout(
+                Duration::from_millis(80),
+                poll_fn(|cx| std::pin::Pin::new(&mut *stream).poll_write(cx, chunk)),
+            )
+            .await;
+            match step {
+                Ok(Ok(0)) => panic!("unexpected WriteZero while probing send_window"),
+                Ok(Ok(n)) => total += n,
+                Ok(Err(e)) => panic!("unexpected write error: {e}"),
+                Err(_elapsed) => return total,
+            }
+        }
+    }
+
+    /// Go frp `#5685`: `DEFAULT_CREDIT` stays `256 KiB` on the wire, while a
+    /// `512 KiB`-initial yamux endpoint (`yamux_config`) starts `send_window`
+    /// at `256 KiB`, emits a `+256 KiB` `WindowUpdate` delta on stream
+    /// open/accept so a stock `256 KiB` peer can burst `512 KiB` without
+    /// stalling at `256 KiB` (and without false BDP doubling past `512 KiB`),
+    /// and never sends `> 256 KiB` to the stock peer before receiving a
+    /// `WindowUpdate`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn initial_stream_window_512k_emits_256k_window_update_delta_and_interops_with_256k_peer()
+    {
+        use futures_util::AsyncWrite as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        assert_eq!(
+            yamux::DEFAULT_CREDIT,
+            256 * 1024,
+            "wire DEFAULT_CREDIT must remain 256 KiB for Go v0.72.1 yamux interop"
+        );
+        assert_eq!(
+            yamux_config(&TcpMuxConfig::default()).initial_stream_receive_window(),
+            512 * 1024,
+            "tcp-mux streams must configure a 512 KiB initial stream receive window"
+        );
+
+        // 1. Raw wire-shape verification on outbound open (both write-first and read-first)
+        //    and inbound accept (ACK).
+        {
+            // Outbound write-first open: emits Data(SYN) + WindowUpdate(+256 KiB) in one burst.
+            let (client_io, mut raw_peer) = tokio::io::duplex(64 * 1024);
+            let mut cconn = Connection::new(
+                client_io.compat(),
+                yamux_config(&TcpMuxConfig::default()),
+                Mode::Client,
+            );
+            let mut outbound = poll_fn(|cx| cconn.poll_new_outbound(cx))
+                .await
+                .expect("open outbound stream");
+            let _ = poll_fn(|cx| std::pin::Pin::new(&mut outbound).poll_write(cx, &[]))
+                .await
+                .expect("0-byte SYN open");
+            let _ = poll_fn(|cx| Poll::Ready(cconn.poll_next_inbound(cx))).await;
+
+            let mut saw_syn = false;
+            let mut saw_wu = false;
+            for _ in 0..3 {
+                let mut hdr = [0u8; 12];
+                tokio::time::timeout(Duration::from_secs(1), raw_peer.read_exact(&mut hdr))
+                    .await
+                    .expect("expected initial ping + Data(SYN) + WindowUpdate(+256 KiB)")
+                    .expect("read header");
+                assert_eq!(hdr[0], 0, "yamux v0");
+                let flags = u16::from_be_bytes([hdr[2], hdr[3]]);
+                let sid = u32::from_be_bytes(hdr[4..8].try_into().unwrap());
+                let len = u32::from_be_bytes(hdr[8..12].try_into().unwrap());
+                if hdr[1] == 0 && sid == 1 {
+                    assert_eq!(flags, 1, "first outbound Data frame must carry SYN");
+                    assert_eq!(len, 0);
+                    saw_syn = true;
+                } else if hdr[1] == 1 && sid == 1 {
+                    assert_eq!(flags, 0);
+                    assert_eq!(len, 256 * 1024, "must emit +256 KiB delta");
+                    saw_wu = true;
+                }
+            }
+            assert!(
+                saw_syn && saw_wu,
+                "512 KiB client must emit SYN + +256 KiB WindowUpdate on stream open"
+            );
+        }
+        {
+            // Outbound read-first open: emits WindowUpdate(SYN, +256 KiB).
+            let (client_io, mut raw_peer) = tokio::io::duplex(64 * 1024);
+            let mut cconn = Connection::new(
+                client_io.compat(),
+                yamux_config(&TcpMuxConfig::default()),
+                Mode::Client,
+            );
+            let mut outbound = poll_fn(|cx| cconn.poll_new_outbound(cx))
+                .await
+                .expect("open outbound stream");
+            let mut probe = [0u8; 1];
+            let _ = poll_fn(|cx| {
+                Poll::Ready(futures_util::AsyncRead::poll_read(
+                    std::pin::Pin::new(&mut outbound),
+                    cx,
+                    &mut probe,
+                ))
+            })
+            .await;
+            let _ = poll_fn(|cx| Poll::Ready(cconn.poll_next_inbound(cx))).await;
+
+            let mut saw_syn_wu = false;
+            for _ in 0..2 {
+                let mut hdr = [0u8; 12];
+                tokio::time::timeout(Duration::from_secs(1), raw_peer.read_exact(&mut hdr))
+                    .await
+                    .expect("expected initial ping + WindowUpdate(SYN) on read-first open")
+                    .expect("read header");
+                if hdr[1] == 1 {
+                    let flags = u16::from_be_bytes([hdr[2], hdr[3]]);
+                    let sid = u32::from_be_bytes(hdr[4..8].try_into().unwrap());
+                    let delta = u32::from_be_bytes(hdr[8..12].try_into().unwrap());
+                    assert_eq!(flags, 1, "read-first WindowUpdate must carry SYN");
+                    assert_eq!(sid, 1);
+                    assert_eq!(delta, 256 * 1024, "must emit +256 KiB delta");
+                    saw_syn_wu = true;
+                }
+            }
+            assert!(
+                saw_syn_wu,
+                "512 KiB read-first outbound stream must emit +256 KiB WindowUpdate(SYN)"
+            );
+        }
+        {
+            let (server_io, mut raw_peer) = tokio::io::duplex(64 * 1024);
+            let mut sconn = Connection::new(
+                server_io.compat(),
+                yamux_config(&TcpMuxConfig::default()),
+                Mode::Server,
+            );
+            // Peer sends a raw 12-byte Data+SYN frame for stream 1 with 0-byte body.
+            let mut syn_hdr = [0u8; 12];
+            syn_hdr[3] = 1; // SYN
+            syn_hdr[4..8].copy_from_slice(&1u32.to_be_bytes());
+            raw_peer.write_all(&syn_hdr).await.expect("write raw SYN");
+
+            let _inbound = poll_fn(|cx| sconn.poll_next_inbound(cx))
+                .await
+                .expect("inbound stream")
+                .expect("accept stream");
+            let _ = poll_fn(|cx| Poll::Ready(sconn.poll_next_inbound(cx))).await;
+
+            let mut saw_ack_wu = false;
+            for _ in 0..2 {
+                let mut hdr = [0u8; 12];
+                tokio::time::timeout(Duration::from_secs(1), raw_peer.read_exact(&mut hdr))
+                    .await
+                    .expect("expected initial ping + WindowUpdate(ACK) on stream accept")
+                    .expect("read header");
+                assert_eq!(hdr[0], 0, "yamux v0");
+                if hdr[1] == 1 {
+                    let flags = u16::from_be_bytes([hdr[2], hdr[3]]);
+                    let sid = u32::from_be_bytes(hdr[4..8].try_into().unwrap());
+                    let delta = u32::from_be_bytes(hdr[8..12].try_into().unwrap());
+                    assert_eq!(flags, 2, "inbound initial WindowUpdate must carry ACK");
+                    assert_eq!(sid, 1);
+                    assert_eq!(delta, 256 * 1024, "must emit +256 KiB delta");
+                    saw_ack_wu = true;
+                }
+            }
+            assert!(
+                saw_ack_wu,
+                "512 KiB server must emit +256 KiB WindowUpdate(ACK) on stream accept"
+            );
+        }
+
+        // 2. Interop Direction A: 512 KiB client opens -> stock 256 KiB server accepts.
+        // Use a 2 MiB duplex so transport buffer never bottlenecks; only yamux
+        // flow-control windows govern write completion vs stall.
+        {
+            let (client_io, server_io) = tokio::io::duplex(2 * 1024 * 1024);
+            let mut conn_512k = Connection::new(
+                client_io.compat(),
+                yamux_config(&TcpMuxConfig::default()),
+                Mode::Client,
+            );
+            let mut conn_256k =
+                Connection::new(server_io.compat(), Config::default(), Mode::Server);
+
+            let (open_tx, mut open_rx) = tokio::sync::oneshot::channel::<Stream>();
+            let mut open_tx = Some(open_tx);
+            let client_driver = tokio::spawn(async move {
+                if let Some(tx) = open_tx.take() {
+                    let s = poll_fn(|cx| conn_512k.poll_new_outbound(cx))
+                        .await
+                        .expect("512k outbound open");
+                    let _ = tx.send(s);
+                }
+                while let Some(Ok(_)) = poll_fn(|cx| conn_512k.poll_next_inbound(cx)).await {}
+            });
+            let (accept_tx, mut accept_rx) = tokio::sync::mpsc::channel::<Stream>(4);
+            let server_driver = tokio::spawn(async move {
+                while let Some(Ok(s)) = poll_fn(|cx| conn_256k.poll_next_inbound(cx)).await {
+                    if accept_tx.send(s).await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let mut client_stream_512k = tokio::time::timeout(Duration::from_secs(2), &mut open_rx)
+                .await
+                .expect("client open timeout")
+                .expect("client stream");
+            // Open on the wire with a 0-byte write (consumes 0 bytes of stock peer's
+            // receive window while emitting SYN + +256 KiB WindowUpdate).
+            poll_fn(|cx| std::pin::Pin::new(&mut client_stream_512k).poll_write(cx, &[]))
+                .await
+                .expect("0-byte SYN open");
+            client_stream_512k.flush().await.expect("flush SYN open");
+
+            let mut server_stream_256k =
+                tokio::time::timeout(Duration::from_secs(2), accept_rx.recv())
+                    .await
+                    .expect("stock 256k server must accept stream")
+                    .expect("server stream");
+
+            // Stock 256 KiB server sends 512 KiB in one burst WITHOUT 512 KiB client reading!
+            let payload_512k: Vec<u8> = (0..(512 * 1024)).map(|i| (i % 251) as u8).collect();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                server_stream_256k
+                    .write_all(&payload_512k)
+                    .await
+                    .expect("write 512 KiB");
+                server_stream_256k.flush().await.expect("flush 512 KiB");
+            })
+            .await
+            .expect("stock 256 KiB peer must send 512 KiB burst without stalling at 256 KiB");
+
+            // Byte 512 KiB + 1 MUST stall (no false BDP doubling before reader drains!).
+            assert_eq!(
+                write_until_window_exhausted(&mut server_stream_256k, &[0xaa; 1024]).await,
+                0,
+                "initial window must be exactly 512 KiB without false BDP doubling"
+            );
+
+            // Meanwhile, 512 KiB client starts send_window at 256 KiB and NEVER sends
+            // > 256 KiB to stock 256 KiB server before server reads.
+            let chunk = vec![0x5a; 16 * 1024];
+            let sent_to_stock = write_until_window_exhausted(&mut client_stream_512k, &chunk).await;
+            assert_eq!(
+                sent_to_stock,
+                256 * 1024,
+                "512 KiB side must start send_window at 256 KiB and stall at 256 KiB against unread stock peer"
+            );
+
+            // Drain both directions and verify byte-exact delivery.
+            let mut got_512k = vec![0u8; 512 * 1024];
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                client_stream_512k.read_exact(&mut got_512k),
+            )
+            .await
+            .expect("read 512k timeout")
+            .expect("read 512k");
+            assert_eq!(got_512k, payload_512k);
+
+            let mut got_256k = vec![0u8; 256 * 1024];
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                server_stream_256k.read_exact(&mut got_256k),
+            )
+            .await
+            .expect("read 256k timeout")
+            .expect("read 256k");
+            assert!(got_256k.iter().all(|&b| b == 0x5a));
+
+            drop(client_stream_512k);
+            drop(server_stream_256k);
+            client_driver.abort();
+            server_driver.abort();
+        }
+
+        // 3. Interop Direction B: stock 256 KiB client opens -> 512 KiB server accepts.
+        {
+            let (client_io, server_io) = tokio::io::duplex(2 * 1024 * 1024);
+            let mut conn_256k =
+                Connection::new(client_io.compat(), Config::default(), Mode::Client);
+            let mut conn_512k = Connection::new(
+                server_io.compat(),
+                yamux_config(&TcpMuxConfig::default()),
+                Mode::Server,
+            );
+
+            let (open_tx, mut open_rx) = tokio::sync::oneshot::channel::<Stream>();
+            let mut open_tx = Some(open_tx);
+            let client_driver = tokio::spawn(async move {
+                if let Some(tx) = open_tx.take() {
+                    let s = poll_fn(|cx| conn_256k.poll_new_outbound(cx))
+                        .await
+                        .expect("stock 256k outbound open");
+                    let _ = tx.send(s);
+                }
+                while let Some(Ok(_)) = poll_fn(|cx| conn_256k.poll_next_inbound(cx)).await {}
+            });
+            let (accept_tx, mut accept_rx) = tokio::sync::mpsc::channel::<Stream>(4);
+            let server_driver = tokio::spawn(async move {
+                while let Some(Ok(s)) = poll_fn(|cx| conn_512k.poll_next_inbound(cx)).await {
+                    if accept_tx.send(s).await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let mut client_stream_256k = tokio::time::timeout(Duration::from_secs(2), &mut open_rx)
+                .await
+                .expect("stock client open timeout")
+                .expect("stock client stream");
+
+            // Stock 256 KiB client bursts 512 KiB immediately (first Data frame carries SYN;
+            // 512 KiB server accepts and emits +256 KiB WindowUpdate(ACK) WITHOUT server app reading!).
+            let payload_512k: Vec<u8> = (0..(512 * 1024)).map(|i| ((i * 3) % 251) as u8).collect();
+            let burst_res = tokio::time::timeout(Duration::from_secs(2), async {
+                client_stream_256k
+                    .write_all(&payload_512k)
+                    .await
+                    .expect("write 512 KiB");
+                client_stream_256k.flush().await.expect("flush 512 KiB");
+            })
+            .await;
+            let mut server_stream_512k =
+                tokio::time::timeout(Duration::from_secs(2), accept_rx.recv())
+                    .await
+                    .expect("512k server accept timeout")
+                    .expect("512k server stream");
+            burst_res.expect(
+                "stock 256 KiB client must send 512 KiB burst to 512 KiB server without stalling at 256 KiB",
+            );
+
+            assert_eq!(
+                write_until_window_exhausted(&mut client_stream_256k, &[0xbb; 1024]).await,
+                0,
+                "accepted stream initial window must be exactly 512 KiB without false BDP doubling"
+            );
+
+            let chunk = vec![0x3c; 16 * 1024];
+            let sent_to_stock = write_until_window_exhausted(&mut server_stream_512k, &chunk).await;
+            assert_eq!(
+                sent_to_stock,
+                256 * 1024,
+                "512 KiB server must start send_window at 256 KiB against stock 256 KiB client"
+            );
+
+            let mut got_512k = vec![0u8; 512 * 1024];
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                server_stream_512k.read_exact(&mut got_512k),
+            )
+            .await
+            .expect("server read 512k timeout")
+            .expect("server read 512k");
+            assert_eq!(got_512k, payload_512k);
+
+            let mut got_256k = vec![0u8; 256 * 1024];
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                client_stream_256k.read_exact(&mut got_256k),
+            )
+            .await
+            .expect("client read 256k timeout")
+            .expect("client read 256k");
+            assert!(got_256k.iter().all(|&b| b == 0x3c));
+
+            drop(client_stream_256k);
+            drop(server_stream_512k);
+            client_driver.abort();
+            server_driver.abort();
+        }
+    }
+
+    /// Go frp `#5730`: with `keepalive_interval = 1s` (`< 10s`) and
+    /// `tcp_mux_keepalive_timeout = 0` (auto), `ping_interval` scales down to
+    /// `1s` so a healthy idle pair survives past `3.5s` (`> 2s` auto dead
+    /// bound), while a blackholed peer is detected and closed in `< 3.5s`
+    /// instead of waiting `30s`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn short_keepalive_interval_scales_ping_and_detects_blackhole_fast_while_keeping_idle_alive(
+    ) {
+        /// Duplex wrapper that, once `blackholed` is set, silently swallows
+        /// outbound writes (so `write_stall_watchdog` does not fire) and blocks
+        /// inbound reads forever (no EOF, simulating a silent NAT blackhole).
+        struct BlackholeIo {
+            inner: tokio::io::DuplexStream,
+            blackholed: Arc<AtomicBool>,
+        }
+
+        impl tokio::io::AsyncRead for BlackholeIo {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if self.blackholed.load(Ordering::Acquire) {
+                    return Poll::Pending;
+                }
+                std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+
+        impl tokio::io::AsyncWrite for BlackholeIo {
+            fn poll_write(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                if self.blackholed.load(Ordering::Acquire) {
+                    return Poll::Ready(Ok(buf.len()));
+                }
+                std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+
+            fn poll_flush(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if self.blackholed.load(Ordering::Acquire) {
+                    return Poll::Ready(Ok(()));
+                }
+                std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if self.blackholed.load(Ordering::Acquire) {
+                    return Poll::Ready(Ok(()));
+                }
+                std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let short_cfg = TcpMuxConfig {
+            keepalive_interval: Duration::from_secs(1),
+            idle_dead_timeout: idle_dead_timeout_from_secs(0),
+            ..Default::default()
+        };
+        assert_eq!(
+            yamux_config(&short_cfg).ping_interval(),
+            Duration::from_secs(1),
+            "keepalive < 10s must scale yamux ping_interval down to keepalive"
+        );
+        assert_eq!(
+            yamux_config(&TcpMuxConfig::default()).ping_interval(),
+            Duration::from_secs(10),
+            "keepalive >= 10s must cap yamux ping_interval at 10s"
+        );
+
+        // Run healthy idle leg and blackhole detection leg in parallel (~3.5s wall-clock).
+        let healthy_cfg = short_cfg.clone();
+        let healthy_leg = async move {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let cfg_c = healthy_cfg.clone();
+            let client_init = tokio::spawn(async move {
+                let (mut ctl, session) = client_mux(client_io, &cfg_c).await?;
+                tokio::io::AsyncWriteExt::write_all(&mut ctl, b"h").await?;
+                tokio::io::AsyncWriteExt::flush(&mut ctl).await?;
+                Ok::<_, crate::Error>((ctl, session))
+            });
+            let (mut srv_ctl, mut incoming) = server_mux(
+                server_io,
+                &healthy_cfg,
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .expect("healthy server_mux");
+            let mut one = [0u8; 1];
+            tokio::io::AsyncReadExt::read_exact(&mut srv_ctl, &mut one)
+                .await
+                .expect("read handshake byte");
+            assert_eq!(&one, b"h");
+            let (_cli_ctl, session) = client_init
+                .await
+                .expect("healthy client task")
+                .expect("healthy client_mux");
+
+            // Sit completely idle across 3.5s (> 2s auto dead-bound): PING/PONG
+            // scaled to 1s must keep both sides alive.
+            tokio::time::sleep(Duration::from_millis(3500)).await;
+            assert!(
+                !session.is_closed(),
+                "healthy idle client session must survive 3.5s with 1s keepalive (ping_interval scaled to 1s)"
+            );
+
+            let mut cli_work = tokio::time::timeout(Duration::from_secs(1), session.open_stream())
+                .await
+                .expect("open_stream after 3.5s idle")
+                .expect("healthy session must open stream after 3.5s idle");
+            tokio::io::AsyncWriteExt::write_all(&mut cli_work, b"alive")
+                .await
+                .expect("write work");
+            tokio::io::AsyncWriteExt::flush(&mut cli_work)
+                .await
+                .expect("flush work");
+
+            let mut srv_work = tokio::time::timeout(Duration::from_secs(1), incoming.recv())
+                .await
+                .expect("server recv after 3.5s idle")
+                .expect("healthy server acceptor must stay alive across 3.5s idle");
+            let mut msg = [0u8; 5];
+            tokio::io::AsyncReadExt::read_exact(&mut srv_work, &mut msg)
+                .await
+                .expect("server read work");
+            assert_eq!(&msg, b"alive");
+        };
+
+        let blackhole_leg = async move {
+            let (raw_c, raw_s) = tokio::io::duplex(64 * 1024);
+            let blackholed = Arc::new(AtomicBool::new(false));
+            let client_io = BlackholeIo {
+                inner: raw_c,
+                blackholed: blackholed.clone(),
+            };
+            let server_io = BlackholeIo {
+                inner: raw_s,
+                blackholed: blackholed.clone(),
+            };
+            let cfg_c = short_cfg.clone();
+            let client_init = tokio::spawn(async move {
+                let (mut ctl, session) = client_mux(client_io, &cfg_c).await?;
+                tokio::io::AsyncWriteExt::write_all(&mut ctl, b"b").await?;
+                tokio::io::AsyncWriteExt::flush(&mut ctl).await?;
+                Ok::<_, crate::Error>((ctl, session))
+            });
+            let (mut srv_ctl, mut incoming) = server_mux(
+                server_io,
+                &short_cfg,
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .expect("blackhole server_mux");
+            let mut one = [0u8; 1];
+            tokio::io::AsyncReadExt::read_exact(&mut srv_ctl, &mut one)
+                .await
+                .expect("read blackhole handshake byte");
+            assert_eq!(&one, b"b");
+            let (_cli_ctl, session) = client_init
+                .await
+                .expect("blackhole client task")
+                .expect("blackhole client_mux");
+
+            // Flip link into total blackhole and assert detection + teardown in < 3.5s.
+            blackholed.store(true, Ordering::Release);
+            let started = std::time::Instant::now();
+            let (_, srv_next) = tokio::time::timeout(Duration::from_millis(3450), async {
+                tokio::join!(session.closed(), incoming.recv())
+            })
+            .await
+            .expect("blackholed peer with 1s keepalive must close within < 3.5s (not 30s)");
+            assert!(
+                srv_next.is_none(),
+                "blackholed server acceptor must close within < 3.5s"
+            );
+            assert!(
+                session.is_closed(),
+                "blackholed client session must close within < 3.5s"
+            );
+            assert!(
+                started.elapsed() < Duration::from_millis(3500),
+                "blackhole detection took {:?} (expected < 3.5s)",
+                started.elapsed()
+            );
+        };
+
+        tokio::join!(healthy_leg, blackhole_leg);
     }
 }

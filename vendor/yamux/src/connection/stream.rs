@@ -452,6 +452,7 @@ impl AsyncWrite for Stream {
         self.sender
             .start_send(cmd)
             .map_err(|_| self.write_zero_err())?;
+        self.send_initial_window_update();
         Poll::Ready(Ok(n))
     }
 
@@ -483,6 +484,41 @@ impl AsyncWrite for Stream {
         self.shared()
             .update_state(self.conn, self.id, State::SendClosed);
         Poll::Ready(Ok(()))
+    }
+}
+
+impl Stream {
+    /// Queue the initial `WindowUpdate` delta frame (`initial_stream_receive_window - DEFAULT_CREDIT`)
+    /// on stream open or accept when `initial_stream_receive_window > DEFAULT_CREDIT`.
+    pub(crate) fn send_initial_window_update(&mut self) {
+        if self.config.initial_stream_receive_window <= DEFAULT_CREDIT {
+            return;
+        }
+        {
+            let shared = self.shared.lock();
+            if !shared.state.can_read() || !shared.has_pending_initial_window_update() {
+                return;
+            }
+        }
+        let waker = futures::task::noop_waker_ref();
+        let mut cx = Context::from_waker(waker);
+        if !matches!(
+            self.window_update_sender.poll_ready(&mut cx),
+            Poll::Ready(Ok(()))
+        ) {
+            return;
+        }
+        let Some(credit) = self.shared.lock().next_window_update() else {
+            return;
+        };
+        let mut frame = Frame::window_update(self.id, credit).right();
+        self.add_flag(frame.header_mut());
+        if frame.header().flags().contains(ACK) {
+            self.shared()
+                .update_state(self.conn, self.id, State::Open { acknowledged: true });
+        }
+        let cmd = StreamCommand::SendFrame(frame);
+        let _ = self.window_update_sender.start_send(cmd);
     }
 }
 
@@ -558,6 +594,10 @@ impl Shared {
         );
 
         current // Return the previous stream state for informational purposes.
+    }
+
+    pub(crate) fn has_pending_initial_window_update(&self) -> bool {
+        self.flow_controller.has_pending_initial_window_update()
     }
 
     pub(crate) fn next_window_update(&mut self) -> Option<u32> {
