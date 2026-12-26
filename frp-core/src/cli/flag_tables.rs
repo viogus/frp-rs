@@ -489,7 +489,7 @@ macro_rules! proxy_flag_specs {
                     /// StringSlice, narrowed to the same grammar). Go registers
                     /// the same domain pair here as on http/https (`custom_domain`
                     /// `-d`, `sd`); frp-rs's server already routes on them
-                    /// (`frp-server/src/control/proxy_ops/vhost.rs:33`).
+                    /// (`frp-server/src/control/proxy_ops/vhost.rs:35`).
                     custom_domains: Option<String>,
                     opt_str, "custom-domain", ["custom-domains", "custom_domain"], Some('d'), "DOMAINS"
                 ),

@@ -6,7 +6,7 @@
 //! The whole file needs `http-proxy`: every test configures
 //! `ServerConfig::http_plugins` and asserts a hook fired (or that its
 //! mutation took effect), while the `#[cfg(not(feature = "http-proxy"))]`
-//! stub at frp-server/src/plugin/mod.rs:8-34 makes `notify` return
+//! stub at frp-server/src/plugin/mod.rs:17-55 makes `notify` return
 //! `Ok(None)`, `record_login_user` a no-op and `user_info` return `None`.
 //! Measured in that configuration: 22 of the file's 23 tests fail
 //! (`cargo test -p frp-server --no-default-features --test http_plugin` ->
@@ -297,8 +297,8 @@ async fn test_plugin_reject_rejects_login() {
 /// gate is the only thing standing between the hook and a throttled attempt.
 /// Measured: moving the gate call from `frp-server/src/control/login.rs:302`
 /// to after the plugin block, and independently to after the run_id-validation
-/// block (`:440`), both red the count assertion below with `left: 6, right: 5`
-/// — run_id validation sits after the plugin hook (`:386`), so the second
+/// block (`:448`), both red the count assertion below with `left: 6, right: 5`
+/// — run_id validation sits after the plugin hook (`:388`), so the second
 /// placement re-opens the hook too. Any mutation campaign over `login.rs` must
 /// therefore include `--test http_plugin` in its lane set; a campaign that runs
 /// only `--lib` plus the `login_*` lanes records both mutants as SURVIVED, which

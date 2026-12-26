@@ -199,7 +199,7 @@ Add a field only for a genuinely new knob, and then follow the house rules:
   ignored* by Go frp — the config is accepted and the setting is dropped. This is
   the single most expensive compatibility bug class in this repository.
 - The client plugin config struct is separate: `PluginConfig` at
-  `frp-core/src/config/server.rs:1518`.
+  `frp-core/src/config/server.rs:1557`.
 
 **The type name itself is validated by an allow-list, and this is the first wall.**
 `fn validate_proxy_configs` (`frp-core/src/config/loader.rs:1339`) checks
@@ -269,7 +269,7 @@ your type only if you are also adding an `frpc <type>` subcommand, which the
 minimal path does not.
 
 **There is no server-side allow-list, and that is a trap in the opposite
-direction.** `validate_new_proxy` (`frp-server/src/control/proxy_ops/validate.rs:38`)
+direction.** `validate_new_proxy` (`frp-server/src/control/proxy_ops/validate.rs:70`)
 checks port range, name length/control characters and domain conflicts — it does
 **not** check `proxy_type`. So a Rust-only type registers successfully
 Rust↔Rust and can never be emitted by Go frpc. If the point of your type is
@@ -282,7 +282,7 @@ it is a deliberate Rust-only extension, say so explicitly in the PR and in
 The registration call chain is:
 
 ```
-handle_new_proxy            frp-server/src/control/proxy_ops/mod.rs:131
+handle_new_proxy            frp-server/src/control/proxy_ops/mod.rs:198
   └─ build_proxy_info       frp-server/src/control/proxy_ops/registry.rs:48
   └─ register_proxy_entry   frp-server/src/control/proxy_ops/registry.rs:296
        ├─ register_sk_index frp-server/src/control/proxy_ops/registry.rs:132   (stcp/xtcp/sudp only)
@@ -295,7 +295,7 @@ registry (`remove` at `frp-server/src/proxy.rs:511`).
 
 **Where the port is actually reserved.** `allocate_proxy_port`
 (`frp-server/src/control/proxy_ops/ports.rs:100`), called from `handle_new_proxy` at
-`frp-server/src/control/proxy_ops/mod.rs:391`, is the allocator — and it takes
+`frp-server/src/control/proxy_ops/mod.rs:423`, is the allocator — and it takes
 `consumes_port` as an argument:
 
 ```rust
@@ -330,13 +330,13 @@ optional:
 | 2 | `frp-server/src/control/proxy_ops/registry.rs:323` | `let replaceable = matches!(...)` | Whether re-registering the same name replaces or is rejected |
 | 3 | `frp-server/src/control/proxy_ops/registry.rs:354` | the replaced-entry release condition | Releasing the **old** entry's port slot when a replacement lands |
 | 4 | `frp-server/src/control/proxy_ops/registry.rs:379` | the `client_ports_used` increment (`*c += 1`, under the guard at `:373`) | Go's `portsUsedNum`; what `max_ports_per_client` counts |
-| 5 | `frp-server/src/control/proxy_ops/mod.rs:226` | `let consumes_port = matches!(...)` in `handle_new_proxy` | The admission check for `max_ports_per_client` |
+| 5 | `frp-server/src/control/proxy_ops/mod.rs:258` | `let consumes_port = matches!(...)` in `handle_new_proxy` | The admission check for `max_ports_per_client` |
 | 6 | `frp-server/src/control/proxy_ops/listener.rs:379` | the `tcp` listener branch of `setup_proxy_listeners` | Binds the per-proxy listener. **Load-bearing — see 2.4** |
 
 Do not pattern-match this table blindly; decide by asking what your type *is*.
 The neighbouring types show the branches that exist: `register_sk_index`
 (`frp-server/src/control/proxy_ops/registry.rs:132`) is for the secret-key routing of
-`stcp`/`xtcp`/`sudp`; `VhostManager` (`frp-server/src/vhost/router.rs:347`) for
+`stcp`/`xtcp`/`sudp`; `VhostManager` (`frp-server/src/vhost/router.rs:351`) for
 `http`/`https` domain routing; `TcpMuxManager` (`frp-server/src/tcpmux.rs:46`)
 for `tcpmux`. A type that routes by domain or by secret key belongs in the
 corresponding predicate; a type with a real remote port belongs in the port
@@ -350,21 +350,21 @@ the group, so missing one releases them while a sibling is still live:
 - the replacement release in `free_replaced_port`
   (`frp-server/src/control/proxy_ops/ports.rs:541`);
 - the join check in `handle_new_proxy`
-  (`frp-server/src/control/proxy_ops/mod.rs:310-311`);
-- the `unregister_control` sweep (`frp-server/src/control/proxy_ops/teardown.rs:179-180`);
+  (`frp-server/src/control/proxy_ops/mod.rs:342-343`);
+- the `unregister_control` sweep (`frp-server/src/control/proxy_ops/teardown.rs:180-181`);
 - the close handler `handle_close_proxy`, both its membership check
-  (`frp-server/src/control/proxy.rs:79-80`) and its port snapshot
-  (`frp-server/src/control/proxy.rs:108-109`);
+  (`frp-server/src/control/proxy.rs:197-198`) and its port snapshot
+  (`frp-server/src/control/proxy.rs:226-227`);
 - the dashboard delete path, `cleanup_deleted_proxy_port`
   (`frp-server/src/dashboard.rs:1224-1225`);
 - the TCP-group load-balance filter in the pool dispatch path
-  (`frp-server/src/control/pool.rs:959`, in `handle_proxy_user_conn`).
+  (`frp-server/src/control/pool.rs:1094`, in `handle_proxy_user_conn`).
 
 Those are the **tcp**-group sites; HTTP/HTTPS and TCPMux group members route
 through their own, separate predicates. The `kind_https` line at
-`frp-server/src/control/proxy.rs:156` is inside the HTTP-group branch
-(`is_http_group_member`, `frp-server/src/control/proxy.rs:85`) and is **not** a
-tcp-group site; the TCPMux equivalent is `frp-server/src/control/proxy.rs:96`.
+`frp-server/src/control/proxy.rs:274` is inside the HTTP-group branch
+(`is_http_group_member`, `frp-server/src/control/proxy.rs:203`) and is **not** a
+tcp-group site; the TCPMux equivalent is `frp-server/src/control/proxy.rs:214`.
 
 **How much of that the round-trip test actually pins: one site.** Reverting site
 6 alone makes the test fail; reverting all five accounting sites (1–5) together
@@ -429,7 +429,7 @@ peer branches. It has three *type* branches, a group branch, and a fall-through:
 - the `} else {` fall-through (`frp-server/src/control/proxy_ops/listener.rs:425`) —
   everything else, including `http` and `https`. There is no per-proxy listener:
   the shared VHost listener routes by host/domain
-  (`frp-server/src/vhost/router.rs:347`).
+  (`frp-server/src/vhost/router.rs:351`).
 
 Note the asymmetry: `http`/`https` are *not* a branch of their own, they fall
 through. A type that forgets to add itself lands here rather than hitting an `else`
@@ -467,10 +467,10 @@ green registration and a dead port.** The only guard is the end-to-end test in
 reaches the control handler as `InternalMsg::ProxyUserConn`, the existing path
 pops a work connection, sends `StartWorkConn`, and pumps bytes.
 `assign_work_to_proxy` (`frp-server/src/control/bridge/assign.rs:147`) prepares the
-assignment and `run_work_bridge` (`frp-server/src/control/bridge.rs:373`) selects
+assignment and `run_work_bridge` (`frp-server/src/control/bridge.rs:365`) selects
 plain vs encrypted/compressed. Add code there only if your type rewrites the
 stream (host headers, protocol framing). On the client side, registration builds
-the wire message in `create_new_proxy_msg` (`frp-client/src/proxy.rs:94`) and the
+the wire message in `create_new_proxy_msg` (`frp-client/src/proxy.rs:93`) and the
 work-connection side lives in `frp-client/src/work_conn.rs`.
 
 **One client-side detail that will cost you an hour if nobody says it.** Build a
@@ -2440,7 +2440,7 @@ set per **struct** (`PROXY_KNOWN_KEYS` and friends in
 
 - **Strict mode does not refuse everywhere: it walks only the tables it has a
   key list for.** `section_known_keys`
-  (`frp-core/src/config/strict.rs:558`) has nine arms, plus the top level
+  (`frp-core/src/config/strict.rs:560`) has nine arms, plus the top level
   `check_strict` is entered with and, since the array recursion, the proxy /
   visitor / client-plugin / visitor-plugin / http-plugin element sets. Each
   walked position is listed here with a capitalised key measured as refused at

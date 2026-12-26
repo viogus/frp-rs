@@ -386,14 +386,14 @@ The port's one terminal state, `ConnectionState::Closed`, returns
 polling a closed connection would indeed spin. There are **four** live poll
 sites under `tcp-mux`, and all four treat that as terminal:
 
-- the server acceptor (`frp-core/src/mux.rs:1208` is its `select!`; terminal at
-  `:1347`/`:1351`) — `break` on `Some(Err(e))`/`None`, with a persistent
+- the server acceptor (`frp-core/src/mux.rs:1259` is its `select!`; terminal at
+  `:1398`/`:1402`) — `break` on `Some(Err(e))`/`None`, with a persistent
   `keepalive_timer.tick()` branch;
-- the client driver (`frp-core/src/mux.rs:1625`/`:1630`) — same, inside a
+- the client driver (`frp-core/src/mux.rs:1696`/`:1701`) — same, inside a
   `select!` whose other branch is a synchronous single poll (never parks);
 - the XTCP P2P driver (`frp-core/src/xtcp_p2p.rs:1205`/`:1211`) — tick-bounded;
-- the XTCP tunnel driver (`frp-core/src/xtcp_session.rs:848`/`:1001`, terminal at
-  `:1083`/`:1087`) — timeout-bounded.
+- the XTCP tunnel driver (`frp-core/src/xtcp_session.rs:856`/`:1009`, terminal at
+  `:1091`/`:1095`) — timeout-bounded.
 
 So a `Ready`-forever terminal state has no caller that can keep polling it.
 
@@ -405,7 +405,7 @@ So a `Ready`-forever terminal state has no caller that can keep polling it.
 and, when the transport is not writable, falls through to `return Poll::Pending`
 (`vendor/yamux/src/connection.rs:606`) after the socket registered its waker. The crate itself still has **no
 write deadline** — `grep -rn "write_timeout\|WriteTimeout\|write deadline"
-vendor/yamux/src/` is empty and `Config` (`vendor/yamux/src/lib.rs:100-116`) has
+vendor/yamux/src/` is empty and `Config` (`vendor/yamux/src/lib.rs:102-128`) has
 no timeout field — and it is deliberately runtime-agnostic, so a timer cannot
 live there without a new dependency.
 

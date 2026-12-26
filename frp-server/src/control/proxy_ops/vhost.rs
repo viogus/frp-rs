@@ -467,7 +467,7 @@ pub(super) async fn register_https_vhost(
 }
 
 #[cfg(test)]
-mod tests {
+mod proxy_ops_vhost_tests {
     use super::*;
     use frp_core::msg::FrpMessage;
     use frp_core::protocol::read_msg_v1;
