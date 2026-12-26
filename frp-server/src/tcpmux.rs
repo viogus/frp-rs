@@ -512,7 +512,7 @@ pub async fn run_tcpmux_listener(
 
             // Parse Proxy-Authorization ONCE (audit round 7, F5): the same
             // credentials feed the route-by-user lookup below, the auth
-            // check after the 200, and — for passthrough mode — nothing
+            // check before the 200, and — for passthrough mode — nothing
             // else (passthrough forwards the head RAW). Two parse sites
             // could not diverge in practice (request_text is immutable), but
             // a single parse keeps the routing user and the checked
@@ -541,15 +541,26 @@ pub async fn run_tcpmux_listener(
                 }
             };
 
-            // Go successHook-before-checkAuth order (vhost.go handle
-            // 192-209): the 200 OK is written on the route BEFORE the
-            // Proxy-Authorization check — an unauthorized client receives
-            // "200 OK" then the 407, both on the same conn, before close
-            // (probe vs Go v0.71.0). Reason phrase is Go's canonical
-            // "200 OK" (http.go OkResponse) — the old "200 Connection
-            // Established" diverged. Passthrough mode sends NO 200 at all
-            // (httpconnect.go sendConnectResponse: `if muxer.passthrough {
-            // return nil }`).
+            // Check Proxy-Authorization BEFORE writing the 200 OK
+            // (Go frp dev, commit 435405bc / #5664: vhost.go handle moved
+            // checkAuth ahead of successHook — the old successHook-first
+            // order sent "200 OK" then 407 on the same conn, so an
+            // unauthorized client saw a 200 before the reject). Auth is
+            // enforced whenever either http_user or http_pwd is non-empty
+            // (so a password-only proxy with empty http_user is never
+            // unauthenticated; pre-existing #5654 gate). 407 body =
+            // Go ProxyUnauthorizedResponse (util/http/http.go): realm
+            // "Restricted", NOT "frp". An unauthorized client now receives
+            // ONLY the 407, then close.
+            //
+            // On the authorized path the 200 OK is written on the route
+            // AFTER the check. Reason phrase is Go's canonical "200 OK"
+            // (http.go OkResponse) — the old "200 Connection Established"
+            // diverged. Passthrough mode sends NO 200 at all (httpconnect.go
+            // sendConnectResponse: `if muxer.passthrough { return nil }`).
+            //
+            // Order fix (upstream 435405bc) is covered by the tcpmux e2e
+            // pins: an auth failure answers a bare 407 with no 200.
             //
             // Wire bytes match Go Response.Write on a raw conn (no
             // http.Server layer, no Date). Both Go frp responses written on
@@ -584,24 +595,9 @@ pub async fn run_tcpmux_listener(
             // improvement, not parity: Go returns the RAW conn there and
             // abandons the tee buffer, dropping pipelined tunnel data
             // behind the CONNECT.
-            let passthrough = state.tcp_mux_passthrough;
-            if !passthrough {
-                if let Err(e) = stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-                    .await
-                {
-                    debug!(peer = %peer, error = %e, "TCPMux: failed to write 200 to {}: {}", peer, e);
-                    return;
-                }
-            }
-
-            // Check Proxy-Authorization if configured — AFTER the 200 in
-            // non-passthrough mode (Go v0.72.1 order; the successHook write
-            // above ran first). Aligning with Go frp v0.72.1 #5654: enforce
-            // auth whenever either http_user or http_pwd is non-empty (so a
-            // password-only proxy with empty http_user is never unauthenticated).
-            // 407 body = Go ProxyUnauthorizedResponse (util/http/http.go):
-            // realm "Restricted", NOT "frp".
+            // Check Proxy-Authorization if configured — BEFORE the 200
+            // (Go frp commit 435405bc): unauthorized clients get only the
+            // 407, never a successHook 200 first.
             if !route.http_user.is_empty() || !route.http_pwd.is_empty() {
                 let auth_ok = proxy_auth
                     .as_ref()
@@ -621,6 +617,17 @@ pub async fn run_tcpmux_listener(
                     {
                         tracing::debug!(error = %e, peer = %peer, "failed to write HTTP error response");
                     }
+                    return;
+                }
+            }
+
+            let passthrough = state.tcp_mux_passthrough;
+            if !passthrough {
+                if let Err(e) = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                {
+                    debug!(peer = %peer, error = %e, "TCPMux: failed to write 200 to {}: {}", peer, e);
                     return;
                 }
             }

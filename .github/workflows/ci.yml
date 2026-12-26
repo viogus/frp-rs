@@ -1772,7 +1772,7 @@ jobs:
           guard_subject=scripts/tests/pathline-cite-guard.sh
           guard_subject_pin=fab581a500a64cf2dfe4f65272da18ecbacd0eee76b778528b47f1eb44fdad45
           guard_data_file=scripts/tests/pathline-cite-expectations.txt
-          guard_data_pin=1da75409f74060fe84201558b25244d701f84e538ad365b77d6f3ac6f28c81b6
+          guard_data_pin=5635a8948571841771db96e2f932932c95349ff1db7adcbda9d0838fad4f5c7f
           guard_exact=118
           guard_floor=118
           guard_canary='witness M1: one-line insert reddened notes.md:1'
@@ -2231,7 +2231,7 @@ jobs:
       # frpc/tests/cli_inputs.rs under `--features admin` — "Run frpc's CLI-input
       # tests with the admin feature". The `admin` flag changes the linked
       # client: the child binds its `[webServer]` and announces it
-      # (`frp-client/src/service/session.rs:1451`), which is what made the pre-fix
+      # (`frp-client/src/service/session.rs:1454`), which is what made the pre-fix
       # assertion in `a_config_file_named_after_a_subcommand_stays_a_config_file`
       # a false positive. Re-derived on this tree with
       # `cargo test -p frpc --features admin --test cli_inputs -- --list`.
@@ -2629,7 +2629,7 @@ jobs:
           sed -e 's/\x1b\[[0-9;]*m//g' "$log" > "$log.plain"
           cargo test -p frp-server --no-default-features --features dashboard --lib --color never -- --list 2>&1 | sed -e 's/\x1b\[[0-9;]*m//g' > "$list"
           n=$(grep -E -c '^[^ ].*: test$' "$list" || true)
-          n_expected=398
+          n_expected=413
           status=0
           [ "$run_status" = "0" ] || status=1
           grep -q "test result: ok. $n_expected passed; 0 failed" "$log.plain" || status=1
@@ -3557,7 +3557,7 @@ jobs:
         # `a_config_file_named_after_a_subcommand_stays_a_config_file` was
         # invisible in this configuration. That hid a red: it read run mode's own
         # admin bind line (`frpc admin server starting on 127.0.0.1:<port>`,
-        # `frp-client/src/service/session.rs:1451`) as a dial of the config's
+        # `frp-client/src/service/session.rs:1454`) as a dial of the config's
         # `[webServer]` port.
         #
         # Scoped to the one target that needs the flag rather than the whole
@@ -4933,7 +4933,7 @@ jobs:
           set -o pipefail
           status=0
           guard_file=scripts/tests/health-step-log-privacy.sh
-          guard_pin=303f7dccfc8d25f2e96fd61fc13329ca1c6d87f8f390e55ac29cacbeab8e7333
+          guard_pin=b99086fea41a3559b81efafef5737292c4ebbc13c2cbfc0c05a05224dc4e6c9f
           guard_exact=114
           guard_floor=114
           log=/tmp/frp-health-step-log-privacy.$$.log

@@ -517,6 +517,65 @@ pub async fn dial_quic(
     .await
 }
 
+/// Compute an optional deadline from `dial_timeout_secs`.
+///
+/// Mirrors Go frp `#5706`: `None` or `Some(0)` means no application-level
+/// dial deadline (keep quinn's transport timers); overflowing values degrade
+/// to `None` rather than panicking under `panic = "abort"`.
+fn quic_dial_deadline(dial_timeout_secs: Option<u64>) -> Option<tokio::time::Instant> {
+    dial_timeout_secs.filter(|&secs| secs > 0).and_then(|secs| {
+        tokio::time::Instant::now().checked_add(std::time::Duration::from_secs(secs))
+    })
+}
+
+/// Bind a single-stack wildcard UDP socket matching `remote`'s family.
+///
+/// Go frp #5670: dialing QUIC from a dual-stack wildcard socket fails when the
+/// kernel picks the wrong family. `IPV6_V6ONLY` MUST be set before `bind(2)`;
+/// setting it afterwards fails with `EINVAL` on macOS, Linux, BSD, and Windows.
+fn bind_single_stack_quic_udp(remote: SocketAddr) -> io::Result<std::net::UdpSocket> {
+    if remote.is_ipv6() {
+        let raw = socket2::Socket::new(
+            socket2::Domain::IPV6,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )?;
+        if !matches!(raw.only_v6(), Ok(true)) {
+            raw.set_only_v6(true)?;
+        }
+        let bind_v6 = SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0);
+        raw.bind(&bind_v6.into())?;
+        Ok(raw.into())
+    } else {
+        std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))
+    }
+}
+
+/// Normalize `server_name` for `quinn::Endpoint::connect` (`rustls::ServerName`):
+/// 1. Strip `[` `]` ONLY when the bracketed content contains `:` (IPv6 literal),
+///    so malformed DNS names like `"[example.com]"` are never laundered.
+/// 2. Strip RFC 4007 `%zone` suffix on link-local IPv6 literals (matching Go
+///    `crypto/tls` `hostnameInSNI`), because `rustls::ServerName` accepts bare
+///    IPv6 literals (`fe80::1`) and omits the TLS SNI extension, whereas it
+///    rejects `%zone`.
+fn normalize_quic_sni(server_name: &str) -> &str {
+    let unbracketed = match server_name
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+    {
+        Some(inner) if inner.contains(':') => inner,
+        _ => server_name,
+    };
+    match unbracketed.split_once('%') {
+        Some((ip_part, zone))
+            if !zone.is_empty() && ip_part.parse::<std::net::Ipv6Addr>().is_ok() =>
+        {
+            ip_part
+        }
+        _ => unbracketed,
+    }
+}
+
 /// Dial a QUIC connection to a remote peer with custom transport parameters
 /// and optional client certificate (mTLS).
 #[allow(clippy::too_many_arguments)]
@@ -531,19 +590,32 @@ pub async fn dial_quic_with_params(
     use_system_ca: bool,
     skip_verify: bool,
 ) -> io::Result<(QuicStream, QuicConnection)> {
-    let connection = dial_quic_connection_with_params(
+    let deadline = quic_dial_deadline(dial_timeout_secs);
+    let connection = dial_quic_connection_until(
         addr,
         server_name,
         ca_file,
         cert_file,
         key_file,
         params,
-        dial_timeout_secs,
+        deadline,
         use_system_ca,
         skip_verify,
     )
     .await?;
-    let stream = connection.open_bi().await?;
+    let stream = match deadline {
+        Some(dl) => match tokio::time::timeout_at(dl, connection.open_bi()).await {
+            Ok(res) => res?,
+            Err(_) => {
+                connection.close(b"dial timeout");
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("QUIC stream open timeout to {addr}"),
+                ));
+            }
+        },
+        None => connection.open_bi().await?,
+    };
     Ok((stream, connection))
 }
 
@@ -561,67 +633,110 @@ pub async fn dial_quic_connection_with_params(
     use_system_ca: bool,
     skip_verify: bool,
 ) -> io::Result<QuicConnection> {
+    let deadline = quic_dial_deadline(dial_timeout_secs);
+    dial_quic_connection_until(
+        addr,
+        server_name,
+        ca_file,
+        cert_file,
+        key_file,
+        params,
+        deadline,
+        use_system_ca,
+        skip_verify,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dial_quic_connection_until(
+    addr: &str,
+    server_name: &str,
+    ca_file: Option<&str>,
+    cert_file: Option<&str>,
+    key_file: Option<&str>,
+    params: QuicTransportParams,
+    deadline: Option<tokio::time::Instant>,
+    use_system_ca: bool,
+    skip_verify: bool,
+) -> io::Result<QuicConnection> {
     // Go frp compat: server_addr may be a hostname, not just an IP
     // (Go transport/quic.go resolves via net.ResolveUDPAddr). QUIC is UDP, so
     // like KCP it gets no second attempt: the address is the one
     // `addrList.forResolve` returns — IPv4 preferred unless the string is a
     // bracketed IPv6 literal (`net/ipsock.go:79-107`) — not the resolver's
     // first entry.
-    let remote: SocketAddr = match addr.parse() {
-        Ok(a) => a,
-        Err(_) => {
-            let peers = crate::transport::resolve::resolve_peers(addr)
-                .await
-                .map_err(|e| io::Error::other(format!("QUIC resolve {addr}: {e}")))?;
-            crate::transport::resolve::pick_for_resolve(&peers, addr.contains('['))
-        }
-    };
+    // Resolve and handshake under ONE dial budget: a blackholed DNS server
+    // must not outlive `dial_timeout_secs` any more than a blackholed QUIC
+    // peer (Go frp #5670 resolves with a cancellable dial context before
+    // binding).
+    let assemble = async {
+        let parsed_remote: SocketAddr = match addr.parse() {
+            Ok(a) => a,
+            Err(_) => {
+                let peers = crate::transport::resolve::resolve_peers(addr)
+                    .await
+                    .map_err(|e| io::Error::other(format!("QUIC resolve {addr}: {e}")))?;
+                crate::transport::resolve::pick_for_resolve(&peers, addr.contains('['))
+            }
+        };
+        // Normalize IPv4-mapped IPv6 (`[::ffff:a.b.c.d]:port`) to native IPv4
+        // so single-stack socket selection matches Go #5670 `listenSingleStackUDP`
+        // (`if udpAddr.IP.To4() != nil { return net.ListenUDP("udp4", ...) }`).
+        let remote = match parsed_remote {
+            SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+                Some(v4) => SocketAddr::new(std::net::IpAddr::V4(v4), v6.port()),
+                None => SocketAddr::V6(v6),
+            },
+            SocketAddr::V4(v4) => SocketAddr::V4(v4),
+        };
 
-    let quic_tls =
-        cached_quic_client_tls_config(ca_file, cert_file, key_file, skip_verify, use_system_ca)?;
+        let quic_tls = cached_quic_client_tls_config(
+            ca_file,
+            cert_file,
+            key_file,
+            skip_verify,
+            use_system_ca,
+        )?;
 
-    let mut client_config = quinn::ClientConfig::new(quic_tls);
-    client_config.transport_config(Arc::new(build_quic_transport_config(&params)));
+        let mut client_config = quinn::ClientConfig::new(quic_tls);
+        client_config.transport_config(Arc::new(build_quic_transport_config(&params)));
 
-    // Bind to the correct address family for the remote peer (IPv4 or IPv6).
-    let bind_addr = if remote.is_ipv6() {
-        "[::]:0"
-    } else {
-        "0.0.0.0:0"
-    };
-    let socket = std::net::UdpSocket::bind(bind_addr)?;
-    configure_quic_udp_socket(&socket);
-    let mut endpoint = quinn::Endpoint::new(
-        quinn::EndpointConfig::default(),
-        None,
-        socket,
-        Arc::new(quinn::TokioRuntime),
-    )
-    .map_err(|e| io::Error::other(format!("quinn endpoint: {e}")))?;
-    endpoint.set_default_client_config(client_config);
+        let socket = bind_single_stack_quic_udp(remote)?;
+        configure_quic_udp_socket(&socket);
+        let mut endpoint = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .map_err(|e| io::Error::other(format!("quinn endpoint: {e}")))?;
+        endpoint.set_default_client_config(client_config);
 
-    let connecting = endpoint
-        .connect(remote, server_name)
-        .map_err(|e| io::Error::other(format!("quinn connect: {e}")))?;
-
-    // Bound the handshake like TCP dials (dial_server_timeout): on a
-    // blackholed server quinn's idle timeout (~30s) would otherwise hang the
-    // dial well past the 10s TCP bound. quinn's own handshake timers are
-    // untouched; only the pathological case is bounded.
-    let conn = match dial_timeout_secs {
-        Some(secs) => tokio::time::timeout(std::time::Duration::from_secs(secs), connecting)
+        let sni = normalize_quic_sni(server_name);
+        let connecting = endpoint
+            .connect(remote, sni)
+            .map_err(|e| io::Error::other(format!("quinn connect: {e}")))?;
+        let conn = connecting
             .await
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("QUIC dial timeout to {addr}"),
-                )
-            })?,
-        None => connecting.await,
+            .map_err(|e| io::Error::other(format!("quinn connecting: {e}")))?;
+        Ok::<QuicConnection, io::Error>(QuicConnection { conn })
     };
-    let conn = conn.map_err(|e| io::Error::other(format!("quinn connecting: {e}")))?;
 
-    Ok(QuicConnection { conn })
+    // Bound the entire resolve + handshake like TCP dials
+    // (dial_server_timeout): on a blackholed server quinn's idle timeout
+    // (~30s) would otherwise hang the dial well past the 10s TCP bound.
+    // quinn's own handshake timers are untouched; only the pathological case
+    // is bounded.
+    match deadline {
+        Some(dl) => tokio::time::timeout_at(dl, assemble).await.map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("QUIC dial timeout to {addr}"),
+            )
+        })?,
+        None => assemble.await,
+    }
 }
 
 /// Dial a QUIC connection on an existing UDP socket (XTCP QUIC data plane).
@@ -1485,5 +1600,311 @@ mod tests {
             .expect("accept task timeout")
             .expect("join")
             .expect("accept ok");
+    }
+
+    #[tokio::test]
+    async fn dial_quic_ipv6_loopback_binds_single_stack_v6only_and_transfers() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let bind_v6: SocketAddr = "[::1]:0".parse().unwrap();
+        let tls_cfg = crate::transport::generate_self_signed_tls_config().expect("tls cfg");
+        let listener = match QuicListener::new_with_tls_config(
+            bind_v6,
+            tls_cfg,
+            QuicTransportParams::default(),
+        ) {
+            Ok(l) => l,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::AddrNotAvailable | io::ErrorKind::Unsupported
+                ) =>
+            {
+                return;
+            }
+            Err(e) => panic!("bind IPv6 QUIC listener: {e}"),
+        };
+        let server_addr = listener.local_addr().expect("listener addr");
+        let probe_v6 = bind_single_stack_quic_udp(server_addr).expect("bind v6 single-stack");
+        assert!(
+            socket2::SockRef::from(&probe_v6)
+                .only_v6()
+                .expect("only_v6"),
+            "IPv6 QUIC client UDP socket must have IPV6_V6ONLY enabled"
+        );
+        drop(probe_v6);
+
+        let server_task = tokio::spawn(async move {
+            let conn = listener.accept().await?;
+            let mut stream = conn.accept_bi_owned().await?;
+            let mut buf = [0u8; 4];
+            stream.read_exact(&mut buf).await?;
+            assert_eq!(&buf, b"ping");
+            stream.write_all(b"pong").await?;
+            stream.flush().await?;
+            stream.shutdown().await?;
+            Ok::<_, io::Error>(conn)
+        });
+
+        // Pass bracketed "[::1]" as server_name to cover frpc configs where
+        // server_addr = "[::1]" and tls_server_name is unset.
+        let (mut client_stream, _client_conn) = dial_quic_with_params(
+            &server_addr.to_string(),
+            "[::1]",
+            None,
+            None,
+            None,
+            QuicTransportParams::default(),
+            Some(5),
+            false,
+            true,
+        )
+        .await
+        .expect("IPv6 QUIC dial must succeed with pre-bind IPV6_V6ONLY and bracketed SNI");
+
+        client_stream.write_all(b"ping").await.expect("write ping");
+        let mut reply = [0u8; 4];
+        client_stream
+            .read_exact(&mut reply)
+            .await
+            .expect("read pong");
+        assert_eq!(&reply, b"pong");
+
+        let _keep = tokio::time::timeout(Duration::from_secs(3), server_task)
+            .await
+            .expect("server timeout")
+            .expect("server join")
+            .expect("server ok");
+    }
+
+    #[tokio::test]
+    async fn dial_quic_ipv4_mapped_ipv6_normalizes_to_ipv4_single_stack() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let bind_v4: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let tls_cfg = crate::transport::generate_self_signed_tls_config().expect("tls cfg");
+        let listener =
+            QuicListener::new_with_tls_config(bind_v4, tls_cfg, QuicTransportParams::default())
+                .expect("bind IPv4 QUIC listener");
+        let port = listener.local_addr().expect("listener addr").port();
+
+        let server_task = tokio::spawn(async move {
+            let conn = listener.accept().await?;
+            let mut stream = conn.accept_bi_owned().await?;
+            let mut buf = [0u8; 2];
+            stream.read_exact(&mut buf).await?;
+            stream.write_all(&buf).await?;
+            stream.flush().await?;
+            stream.shutdown().await?;
+            Ok::<_, io::Error>(conn)
+        });
+
+        let mapped_addr = format!("[::ffff:127.0.0.1]:{port}");
+        let (mut client_stream, _client_conn) = dial_quic_with_params(
+            &mapped_addr,
+            "localhost",
+            None,
+            None,
+            None,
+            QuicTransportParams::default(),
+            Some(5),
+            false,
+            true,
+        )
+        .await
+        .expect("IPv4-mapped IPv6 QUIC target must dial via IPv4 single-stack socket");
+
+        client_stream.write_all(b"ok").await.expect("write ok");
+        let mut reply = [0u8; 2];
+        client_stream.read_exact(&mut reply).await.expect("read ok");
+        assert_eq!(&reply, b"ok");
+
+        let _keep = tokio::time::timeout(Duration::from_secs(3), server_task)
+            .await
+            .expect("server timeout")
+            .expect("server join")
+            .expect("server ok");
+    }
+
+    #[tokio::test]
+    async fn dial_quic_with_params_times_out_when_first_stream_is_blocked_by_zero_peer_credit() {
+        use std::time::Duration;
+
+        let mut tls_cfg = crate::transport::generate_self_signed_tls_config().expect("tls cfg");
+        tls_cfg.alpn_protocols = vec![b"frp".to_vec()];
+        let quic_tls =
+            quinn::crypto::rustls::QuicServerConfig::try_from(tls_cfg).expect("QUIC server TLS");
+        let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_tls));
+        let mut transport = quinn::TransportConfig::default();
+        transport.max_concurrent_bidi_streams(0u32.into());
+        transport.keep_alive_interval(Some(Duration::from_secs(1)));
+        server_config.transport_config(Arc::new(transport));
+
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind udp");
+        let server_addr = socket.local_addr().expect("local addr");
+        let endpoint = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(server_config),
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .expect("server endpoint");
+
+        let accept_task = tokio::spawn(async move {
+            let incoming = endpoint.accept().await.expect("incoming");
+            let conn = incoming.await.expect("accept conn");
+            conn.closed().await
+        });
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(3),
+            dial_quic_with_params(
+                &server_addr.to_string(),
+                "localhost",
+                None,
+                None,
+                None,
+                QuicTransportParams::default(),
+                Some(1),
+                false,
+                true,
+            ),
+        )
+        .await
+        .expect(
+            "dial_quic_with_params must honor 1s dial_timeout_secs on open_bi instead of hanging",
+        );
+
+        let err = match res {
+            Ok(_) => panic!("expected TimedOut when peer advertises 0 bidi streams"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "got: {err}");
+        let close_err = tokio::time::timeout(Duration::from_secs(2), accept_task)
+            .await
+            .expect("server observe close timeout")
+            .expect("accept join");
+        match close_err {
+            quinn::ConnectionError::ApplicationClosed(ac) => {
+                assert_eq!(ac.reason.as_ref(), b"dial timeout");
+            }
+            other => panic!("expected ApplicationClosed(\"dial timeout\"), got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn dial_quic_zero_timeout_disables_deadline_instead_of_immediate_timeout() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let bind_v4: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let tls_cfg = crate::transport::generate_self_signed_tls_config().expect("tls cfg");
+        let listener =
+            QuicListener::new_with_tls_config(bind_v4, tls_cfg, QuicTransportParams::default())
+                .expect("bind QUIC listener");
+        let addr = listener.local_addr().expect("listener addr");
+
+        let server_task = tokio::spawn(async move {
+            let conn = listener.accept().await?;
+            let mut stream = conn.accept_bi_owned().await?;
+            let mut buf = [0u8; 2];
+            stream.read_exact(&mut buf).await?;
+            stream.write_all(&buf).await?;
+            stream.flush().await?;
+            stream.shutdown().await?;
+            Ok::<_, io::Error>(conn)
+        });
+
+        let (mut stream, _conn) = dial_quic_with_params(
+            &addr.to_string(),
+            "localhost",
+            None,
+            None,
+            None,
+            QuicTransportParams::default(),
+            Some(0),
+            false,
+            true,
+        )
+        .await
+        .expect("Some(0) dial timeout must disable timeout (Go parity) rather than fail in 0ms");
+
+        stream.write_all(b"hi").await.expect("write");
+        let mut out = [0u8; 2];
+        stream.read_exact(&mut out).await.expect("read");
+        assert_eq!(&out, b"hi");
+        let _keep = tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("server timeout")
+            .expect("join")
+            .expect("ok");
+    }
+
+    #[tokio::test]
+    async fn dial_quic_accepts_ipv6_zone_sni_and_rejects_bracketed_dns_sni() {
+        let bind_v6: SocketAddr = "[::1]:0".parse().unwrap();
+        let tls_cfg = crate::transport::generate_self_signed_tls_config().expect("tls cfg");
+        let listener = match QuicListener::new_with_tls_config(
+            bind_v6,
+            tls_cfg,
+            QuicTransportParams::default(),
+        ) {
+            Ok(l) => l,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::AddrNotAvailable | io::ErrorKind::Unsupported
+                ) =>
+            {
+                return;
+            }
+            Err(e) => panic!("bind IPv6 QUIC listener: {e}"),
+        };
+        let server_addr = listener.local_addr().expect("listener addr");
+
+        let accept_task = tokio::spawn(async move {
+            let conn = listener.accept().await?;
+            let _stream = conn.accept_bi_owned().await?;
+            Ok::<_, io::Error>(conn)
+        });
+
+        // Default server_name derived from a zoned IPv6 server_addr (`[fe80::1%lo0]`)
+        // must strip `%zone` for rustls ServerName instead of failing pre-flight.
+        let (_stream, conn) = dial_quic_with_params(
+            &server_addr.to_string(),
+            "[fe80::1%lo0]",
+            None,
+            None,
+            None,
+            QuicTransportParams::default(),
+            Some(5),
+            false,
+            true,
+        )
+        .await
+        .expect("zoned IPv6 server_name must strip %zone and succeed");
+        conn.close(b"done");
+        let _ = accept_task.await;
+
+        // Conversely, a bracketed non-IPv6 hostname `[example.com]` must NOT be
+        // laundered into `example.com`.
+        let bad = dial_quic_with_params(
+            &server_addr.to_string(),
+            "[example.com]",
+            None,
+            None,
+            None,
+            QuicTransportParams::default(),
+            Some(1),
+            false,
+            true,
+        )
+        .await;
+        assert!(
+            bad.is_err(),
+            "bracketed DNS name [example.com] must fail invalid server name validation"
+        );
     }
 }

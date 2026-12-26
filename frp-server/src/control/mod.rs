@@ -268,6 +268,101 @@ pub(super) async fn write_req_work_conn<W: AsyncWriteExt + Unpin>(
         Err(_elapsed) => Err(frp_core::Error::Protocol("control write timed out".into())),
     }
 }
+/// Guard around the encrypted control write half (`CipherStream` / `AeadStream`).
+///
+/// Any failed write/flush (`Err` or `WriteZero`) or timeout-cancelled mid-frame
+/// poll (`in_progress` still true when control returns to the loop top) marks
+/// the writer unusable so `handle_control_inner` tears down the session even if
+/// an individual message handler ignored the write result.
+struct ControlWriter<W> {
+    inner: W,
+    in_progress: bool,
+    tainted: bool,
+}
+
+impl<W> ControlWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            in_progress: false,
+            tainted: false,
+        }
+    }
+
+    fn is_unusable(&self) -> bool {
+        self.tainted || self.in_progress
+    }
+}
+
+impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for ControlWriter<W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.tainted {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "encrypted control writer tainted",
+            )));
+        }
+        match Pin::new(&mut self.inner).poll_write(cx, buf) {
+            std::task::Poll::Pending => {
+                self.in_progress = true;
+                std::task::Poll::Pending
+            }
+            std::task::Poll::Ready(Ok(0)) if !buf.is_empty() => {
+                self.in_progress = false;
+                self.tainted = true;
+                std::task::Poll::Ready(Ok(0))
+            }
+            std::task::Poll::Ready(Ok(n)) => {
+                self.in_progress = false;
+                std::task::Poll::Ready(Ok(n))
+            }
+            std::task::Poll::Ready(Err(e)) => {
+                self.in_progress = false;
+                self.tainted = true;
+                std::task::Poll::Ready(Err(e))
+            }
+        }
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.tainted {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "encrypted control writer tainted",
+            )));
+        }
+        match Pin::new(&mut self.inner).poll_flush(cx) {
+            std::task::Poll::Pending => {
+                self.in_progress = true;
+                std::task::Poll::Pending
+            }
+            std::task::Poll::Ready(Ok(())) => {
+                self.in_progress = false;
+                std::task::Poll::Ready(Ok(()))
+            }
+            std::task::Poll::Ready(Err(e)) => {
+                self.in_progress = false;
+                self.tainted = true;
+                std::task::Poll::Ready(Err(e))
+            }
+        }
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 use frp_core::transport::IoStream;
 
 use crate::service::AppState;
@@ -307,6 +402,17 @@ pub(crate) struct ControlState {
     pub pending_udp: VecDeque<(String, Instant)>,
     /// (sid, proxy_name, created_at) triples queued while waiting for a work connection.
     pub pending_nat_hole_sids: VecDeque<(String, String, Instant)>,
+    /// Number of in-flight work-connection requests (Go frp
+    /// `activeWorkConnRequests`): every entry in pending_requests /
+    /// pending_udp / pending_nat_hole_sids owns one, as does the initial
+    /// login batch while it is being written. The idle refill check only
+    /// runs while this is zero.
+    pub active_work_conn_requests: usize,
+    /// Earliest instant the idle work-conn refill check may fire (Go frp
+    /// `refillAfter`). Set by the initial batch, by replacements on pool
+    /// hits, and by failed/expired requests; successful misses alone never
+    /// push it into the future. None = no refill scheduled.
+    pub refill_after: Option<Instant>,
     pub listener_handles: std::collections::HashMap<String, tokio::task::JoinHandle<()>>,
     pub udp_sockets: std::collections::HashMap<String, std::sync::Arc<tokio::net::UdpSocket>>,
     pub last_ping: Instant,
@@ -335,7 +441,12 @@ pub(crate) struct ControlContext {
     pub run_id: String,
     /// Monotonically increasing control generation ID for this connection.
     pub control_id: u64,
+    /// Hard pool capacity (requested `pool_count` + `WORK_POOL_EXTRA`).
     pub pool_cap: usize,
+    /// Client-requested pool size after `max_pool_count` capping (Go frp
+    /// `poolCount`): the target level for pool-hit replacement and idle
+    /// refill. `pool_cap` is `pool_count + WORK_POOL_EXTRA` in production.
+    pub pool_count: usize,
     pub internal_tx: tokio::sync::mpsc::Sender<crate::state::InternalMsg>,
     pub peer: Option<std::net::SocketAddr>,
     /// Authorization identity used for proxy ownership and visitor access.
@@ -346,8 +457,8 @@ pub(crate) struct ControlContext {
     /// `"binary-v1"` or empty (JSON fallback). Go frp v0.71.0
     /// `udpPacketCodec` from the ServerHello handshake.
     pub udp_packet_codec: String,
-    /// Keeps the per-run_id lifecycle mutex entry alive for this control
-    /// session and reclaims it after cleanup.
+    /// Per-run_id lifecycle mutex entry kept for this control
+    /// session and reclaimed after cleanup.
     pub(crate) _run_mu_guard: crate::state::RunMuGuard,
 }
 
@@ -436,7 +547,7 @@ pub(crate) async fn handle_control_inner<S>(
     // monomorphization (saves ~30KB per copy in release binary).
     let stream: Box<dyn frp_core::cipher_stream::AsyncReadWriteUnpin> = Box::new(stream);
     // 1. Authenticate and set up per-client state (login.rs)
-    let (mut ctx, mut ctl, _internal_tx, mut internal_rx, reader, mut writer, mut incoming, raw) =
+    let (mut ctx, mut ctl, _internal_tx, mut internal_rx, reader, writer, mut incoming, raw) =
         match login::authenticate(
             stream,
             &login,
@@ -454,6 +565,7 @@ pub(crate) async fn handle_control_inner<S>(
             Ok(tuple) => tuple,
             Err(()) => return,
         };
+    let mut writer = ControlWriter::new(writer);
 
     // The control read half is shared with the persisted read future via an
     // async Mutex: the future holds the guard only while a frame is being
@@ -538,6 +650,13 @@ pub(crate) async fn handle_control_inner<S>(
     let mut pending_timer = Box::pin(tokio::time::sleep_until(
         tokio::time::Instant::now() + PENDING_TIMER_IDLE,
     ));
+    // Idle work-conn refill timer (Go frp refillTimer): fires at most once
+    // per `refill_after` deadline and only while no work-conn request is
+    // outstanding and the pool is below the client-requested size.
+    let mut armed_refill_deadline: Option<tokio::time::Instant> = None;
+    let mut refill_timer = Box::pin(tokio::time::sleep_until(
+        tokio::time::Instant::now() + PENDING_TIMER_IDLE,
+    ));
 
     // Bounded concurrent yamux first-frame handshakes driven in-place via
     // `FuturesUnordered`: zero `tokio::spawn`, zero semaphore CAS, and zero
@@ -550,6 +669,15 @@ pub(crate) async fn handle_control_inner<S>(
     let mut yamux_handshakes: FuturesUnordered<YamuxHandshakeFut> = FuturesUnordered::new();
 
     loop {
+        if writer.is_unusable() {
+            warn!(
+                peer = ?peer,
+                run_id = %run_id,
+                "Control writer failed or timed out mid-frame; closing session"
+            );
+            break;
+        }
+
         // Superseded by a newer login (same run_id) whose Shutdown message
         // could not be delivered through a full channel (round-7 review
         // finding): exit as soon as the loop is free so cleanup — proxy
@@ -563,6 +691,9 @@ pub(crate) async fn handle_control_inner<S>(
         // Expire stale pending requests
         while let Some(req) = ctl.pending_requests.pop_front() {
             if req.created_at.elapsed() >= pool::pending_request_timeout(state.user_conn_timeout) {
+                // Expired = failed request; gives the refill check a fresh
+                // deadline (Go finishWorkConnRequest(expectReply=true)).
+                pool::finish_work_conn_request(&ctx, &mut ctl, true);
                 pool_stats
                     .pending_requests
                     .store(ctl.pending_requests.len() as i64, Ordering::Relaxed);
@@ -576,6 +707,7 @@ pub(crate) async fn handle_control_inner<S>(
         // Expire stale pending_udp entries
         while let Some((proxy_name, ts)) = ctl.pending_udp.pop_front() {
             if ts.elapsed() >= pool::pending_request_timeout(state.user_conn_timeout) {
+                pool::finish_work_conn_request(&ctx, &mut ctl, true);
                 debug!(%proxy_name, timeout = ?pool::pending_request_timeout(state.user_conn_timeout), "Pending UDP request for proxy '{}' timed out after {:?}", proxy_name, pool::pending_request_timeout(state.user_conn_timeout));
             } else {
                 ctl.pending_udp.push_front((proxy_name, ts));
@@ -587,10 +719,13 @@ pub(crate) async fn handle_control_inner<S>(
         // previously they only expired inside handle_new_work_conn when a
         // work conn arrived, so a provider that never delivers work conns
         // let the queue grow unbounded. Same pattern as pending_requests.
-        pool::expire_pending_nat_hole_sids(
+        let expired_sids = pool::expire_pending_nat_hole_sids(
             &mut ctl.pending_nat_hole_sids,
             pool::pending_request_timeout(state.user_conn_timeout),
         );
+        for _ in 0..expired_sids {
+            pool::finish_work_conn_request(&ctx, &mut ctl, true);
+        }
 
         // NOTE: pooled work-conn idle expiry was removed (audit D2-3):
         // `state.pool.idle_timeout` is always Duration::ZERO (never wired
@@ -665,10 +800,28 @@ pub(crate) async fn handle_control_inner<S>(
             });
         }
 
+        let refill_deadline = pool::refill_deadline(&ctx, &ctl);
+        if refill_deadline != armed_refill_deadline || refill_timer.is_elapsed() {
+            armed_refill_deadline = refill_deadline;
+            refill_timer.as_mut().reset(match refill_deadline {
+                Some(deadline) => deadline,
+                None => tokio::time::Instant::now() + PENDING_TIMER_IDLE,
+            });
+        }
+
         tokio::select! {
             // Wake when the earliest pending request expires (loop-top
             // cleanup handles the actual expiry).
             _ = &mut pending_timer => {}
+
+            // Idle work-conn refill check (Go frp checkWorkConnPool): a
+            // silent client dial failure has no reply, so top the pool back
+            // up once after `user_conn_timeout` when idle and below target.
+            _ = &mut refill_timer => {
+                if pool::check_work_conn_pool(&ctx, &mut ctl, &mut writer).await.is_err() {
+                    break;
+                }
+            }
 
             // Heartbeat watchdog: an idle control connection must not hold
             // its conn_semaphore permit / task / fd forever. The check above
@@ -1897,5 +2050,52 @@ mod idle_reap_tests {
             "mid-frame stall must still be reaped at CONTROL_IDLE_TIMEOUT even after a competing select arm wins a round"
         );
         control_task.await.expect("control task exits");
+    }
+
+    #[tokio::test]
+    async fn control_writer_taints_on_error_or_cancelled_pending_write() {
+        struct PendingThenNever;
+        impl tokio::io::AsyncWrite for PendingThenNever {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Pending
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Pending
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut stalled = ControlWriter::new(PendingThenNever);
+        assert!(!stalled.is_unusable());
+        let _ = tokio::time::timeout(
+            Duration::from_millis(10),
+            stalled.write_all(&REQ_WORK_CONN_V1_FRAME),
+        )
+        .await;
+        assert!(
+            stalled.is_unusable(),
+            "cancelled mid-frame poll_write must leave ControlWriter unusable"
+        );
+
+        let (a, b) = tokio::io::duplex(64);
+        drop(b);
+        let mut broken = ControlWriter::new(a);
+        let _ = broken.write_all(b"hi").await;
+        assert!(
+            broken.is_unusable(),
+            "write error must mark ControlWriter tainted even if caller ignored Result"
+        );
     }
 }

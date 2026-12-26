@@ -118,6 +118,103 @@ pub(crate) fn expire_pending_nat_hole_sids(
 /// Max work connections to pool beyond what the client requested (Go frp: poolCount + 10).
 pub(crate) const WORK_POOL_EXTRA: usize = 10;
 
+// ---- Work-conn request accounting / idle refill (Go frp #5662) ----
+
+/// Idle refill delay, or `None` when refill is disabled (`pool_count == 0`).
+/// When `user_conn_timeout == 0` (unset), uses the 10s default matching Go
+/// `ServerConfig.Complete()` (`EmptyOr(0, 10)`) and [`pending_request_timeout`].
+fn refill_delay(ctx: &ControlContext) -> Option<Duration> {
+    if ctx.pool_count == 0 {
+        return None;
+    }
+    Some(pending_request_timeout(ctx.state.user_conn_timeout))
+}
+
+/// Record a completed work-conn request: drop one active request token and
+/// arm/refresh the idle refill deadline. `expect_reply` is true for the
+/// initial batch, pool-hit replacements, and failed/expired requests — a
+/// successful miss alone must not keep pushing the deadline into the future.
+pub(crate) fn finish_work_conn_request(
+    ctx: &ControlContext,
+    ctl: &mut ControlState,
+    expect_reply: bool,
+) {
+    ctl.active_work_conn_requests = ctl.active_work_conn_requests.saturating_sub(1);
+    note_refill(ctx, ctl, expect_reply);
+}
+
+/// Deadline update only (no active-token change), used by pool-hit
+/// replacement accounting where the request starts and finishes inline.
+pub(crate) fn note_refill(ctx: &ControlContext, ctl: &mut ControlState, expect_reply: bool) {
+    let Some(delay) = refill_delay(ctx) else {
+        return;
+    };
+    if expect_reply || ctl.refill_after.is_none() {
+        ctl.refill_after = Instant::now().checked_add(delay);
+    }
+}
+
+/// Deadline for the idle refill wake arm, or `None` when the check must not
+/// run (requests outstanding, refill disabled/unset, or pool already at or
+/// above the requested size).
+pub(crate) fn refill_deadline(ctx: &ControlContext, ctl: &ControlState) -> Option<Instant> {
+    if ctl.active_work_conn_requests != 0
+        || refill_delay(ctx).is_none()
+        || ctl.work_pool.len() >= ctx.pool_count
+    {
+        return None;
+    }
+    ctl.refill_after
+}
+
+/// Idle work-conn refill check (Go checkWorkConnPool): on a silent client
+/// dial failure there is no reply, so once idle below target after the
+/// deadline, ask for the missing connections — bounded by
+/// `WORK_POOL_EXTRA` so a late original batch cannot overfill the pool.
+/// Never retries on its own without new request activity.
+pub(crate) async fn check_work_conn_pool<W>(
+    ctx: &ControlContext,
+    ctl: &mut ControlState,
+    writer: &mut W,
+) -> Result<(), ()>
+where
+    W: AsyncWriteExt + Unpin,
+{
+    if ctl.active_work_conn_requests != 0 {
+        return Ok(());
+    }
+    let Some(after) = ctl.refill_after else {
+        return Ok(());
+    };
+    if after > Instant::now() {
+        return Ok(());
+    }
+    ctl.refill_after = None;
+    if ctx.pool_count == 0 || ctl.work_pool.len() >= ctx.pool_count {
+        return Ok(());
+    }
+    let missing = (ctx.pool_count - ctl.work_pool.len()).min(WORK_POOL_EXTRA);
+    debug!(
+        run_id = %ctx.run_id,
+        missing = missing,
+        pool_size = ctl.work_pool.len(),
+        pool_count = ctx.pool_count,
+        "Refilling idle work connection pool"
+    );
+    ctl.active_work_conn_requests += 1;
+    for _ in 0..missing {
+        if let Err(e) = super::write_req_work_conn(writer, ctx.v2).await {
+            warn!(error = %e, "Failed to send ReqWorkConn for idle pool refill: {}", e);
+            // A failed or timed-out write on CipherStream / AeadStream leaves
+            // the encrypted control framing mid-chunk; tear down the session.
+            ctl.active_work_conn_requests = ctl.active_work_conn_requests.saturating_sub(1);
+            return Err(());
+        }
+    }
+    ctl.active_work_conn_requests = ctl.active_work_conn_requests.saturating_sub(1);
+    Ok(())
+}
+
 // ---- Types ----
 
 /// A pooled work connection. (Idle expiry was removed 2026-08-09 — audit
@@ -196,22 +293,29 @@ pub(crate) struct PendingRequest {
 /// dead-pooled-conn cycles (client closes a conn after pooling; the
 /// replenish ReqWorkConn races it) grew `pending_requests` unboundedly —
 /// a slow accumulation under churn, but unbounded all the same.
-fn push_pending_request(pending_requests: &mut VecDeque<PendingRequest>, req: PendingRequest) {
+fn push_pending_request(
+    pending_requests: &mut VecDeque<PendingRequest>,
+    req: PendingRequest,
+) -> Option<PendingRequest> {
     pending_requests.push_back(req);
     if pending_requests.len() > MAX_PENDING_REQUESTS {
         tracing::warn!(
             pending = %pending_requests.len(),
             "pending_requests queue full (>{MAX_PENDING_REQUESTS}), dropping oldest"
         );
-        pending_requests.pop_front();
+        return pending_requests.pop_front();
     }
+    None
 }
 
 /// Re-insert a retried `PendingRequest` in ascending `created_at` order so the
 /// queue's front-only expiry sweep (`control/mod.rs`), `pending_timer`, FIFO
 /// fairness, and oldest-eviction stay strictly monotonic even when a dead
 /// pooled work conn returns an older request behind newer arrivals.
-fn reinsert_pending_request(pending_requests: &mut VecDeque<PendingRequest>, req: PendingRequest) {
+fn reinsert_pending_request(
+    pending_requests: &mut VecDeque<PendingRequest>,
+    req: PendingRequest,
+) -> Option<PendingRequest> {
     let pos = pending_requests
         .iter()
         .position(|existing| existing.created_at > req.created_at)
@@ -222,17 +326,17 @@ fn reinsert_pending_request(pending_requests: &mut VecDeque<PendingRequest>, req
             pending = %pending_requests.len(),
             "pending_requests queue full (>{MAX_PENDING_REQUESTS}), dropping oldest"
         );
-        pending_requests.pop_front();
+        return pending_requests.pop_front();
     }
+    None
 }
 
 /// Assign `req` to a pooled work connection if one is available (pool hit),
 /// otherwise record a miss, send `ReqWorkConn`, and queue the request.
 /// Returns `Err(())` if the `ReqWorkConn` write failed — caller must break.
 pub(crate) async fn assign_or_queue<W>(
-    work_pool: &mut VecDeque<PoolEntry>,
-    pending_requests: &mut VecDeque<PendingRequest>,
     ctx: &ControlContext,
+    ctl: &mut ControlState,
     writer: &mut W,
     req: PendingRequest,
     bridge_cancel: tokio_util::sync::CancellationToken,
@@ -241,20 +345,27 @@ pub(crate) async fn assign_or_queue<W>(
 where
     W: AsyncWriteExt + Unpin,
 {
-    if let Some(entry) = work_pool.pop_front() {
+    if let Some(entry) = ctl.work_pool.pop_front() {
         if req.retry_count == 0 {
             ctx.state.pool.hits.fetch_add(1, Ordering::Relaxed);
         }
         ctx.pool_stats
             .pool_size
-            .store(work_pool.len() as i64, Ordering::Relaxed);
-        // Proactive replenish: tell client to send replacement work conn.
-        // Matches Go frp v0.70 GetWorkConn which always sends ReqWorkConn
-        // after consuming from the pool channel (server/control.go:264).
-        if let Err(e) = super::write_req_work_conn(writer, ctx.v2).await {
-            warn!(error = %e, "Failed to send ReqWorkConn for pool replenish: {}", e);
-            return Err(());
+            .store(ctl.work_pool.len() as i64, Ordering::Relaxed);
+        // Replace a consumed spare only when the pool is below the
+        // client-requested size; let surplus late arrivals drain
+        // (Go frp #5662 GetWorkConn).
+        let replace = ctl.work_pool.len() < ctx.pool_count;
+        if replace {
+            if let Err(e) = super::write_req_work_conn(writer, ctx.v2).await {
+                // A failed or timed-out control write taints CipherStream /
+                // AeadStream framing; terminate the session rather than
+                // reusing a corrupted encrypted writer.
+                warn!(error = %e, "Failed to send ReqWorkConn for pool replenish: {}", e);
+                return Err(());
+            }
         }
+        note_refill(ctx, ctl, replace);
         // Offload StartWorkConn + flush + bridge off the control loop so a
         // stalled work conn never head-of-line blocks control frames. If the
         // pooled work conn turns out to be dead, the spawned task sends `req`
@@ -277,14 +388,22 @@ where
         );
     } else {
         ctx.state.pool.misses.fetch_add(1, Ordering::Relaxed);
+        // A miss requests its own work conn; asking again on success would
+        // create one extra spare per concurrent miss (Go frp #5662). The
+        // pending entry owns one active-request token until served/expired.
+        ctl.active_work_conn_requests += 1;
         if let Err(e) = super::write_req_work_conn(writer, ctx.v2).await {
             warn!(error = %e, "Failed to send ReqWorkConn: {}", e);
+            ctl.active_work_conn_requests = ctl.active_work_conn_requests.saturating_sub(1);
             return Err(());
         }
-        push_pending_request(pending_requests, req);
+        if push_pending_request(&mut ctl.pending_requests, req).is_some() {
+            // Evicted oldest entry never got its work conn: failure-like.
+            finish_work_conn_request(ctx, ctl, true);
+        }
         ctx.pool_stats
             .pending_requests
-            .store(pending_requests.len() as i64, Ordering::Relaxed);
+            .store(ctl.pending_requests.len() as i64, Ordering::Relaxed);
     }
     Ok(())
 }
@@ -294,8 +413,8 @@ where
 ///
 /// If a replacement work connection has already arrived in `ctl.work_pool`
 /// (and retry budget remains), dispatch immediately so the request is not
-/// stranded behind an idle pooled conn; otherwise re-enqueue into
-/// `ctl.pending_requests` for the in-flight replenish `ReqWorkConn`.
+/// stranded behind an idle pooled conn; otherwise request a fresh work conn
+/// and re-enqueue into `ctl.pending_requests`.
 pub(crate) async fn handle_retry_pending_request<W>(
     ctx: &ControlContext,
     ctl: &mut ControlState,
@@ -320,22 +439,30 @@ where
             retry_count = req.retry_count,
             "Pooled work conn died before StartWorkConn; retrying with next pooled work conn"
         );
-        assign_or_queue(
-            &mut ctl.work_pool,
-            &mut ctl.pending_requests,
-            ctx,
-            writer,
-            req,
-            ctl.bridge_cancel.clone(),
-            Some(ctl.retry_tx.clone()),
-        )
-        .await
+        let bridge_cancel = ctl.bridge_cancel.clone();
+        let retry_tx = ctl.retry_tx.clone();
+        assign_or_queue(ctx, ctl, writer, req, bridge_cancel, Some(retry_tx)).await
     } else {
         warn!(
             proxy_name = %req.proxy_name,
-            "Pooled work conn died before StartWorkConn; re-enqueueing request for replacement"
+            "Pooled work conn died before StartWorkConn; requesting fresh work conn and re-enqueueing"
         );
-        reinsert_pending_request(&mut ctl.pending_requests, req);
+        // Always emit a dedicated ReqWorkConn for the re-enqueued request:
+        // any replenish ReqWorkConn sent during the earlier pool pop replaced
+        // the destroyed pool slot (and may already have arrived into
+        // `work_pool` or been consumed by another request), so relying on it
+        // breaks the F >= Q in-flight invariant and can strand this request
+        // until user_conn_timeout. Since one pooled connection died,
+        // ΔQ = +1 and ΔF = +1 keeps E = P + F - Q non-increasing.
+        ctl.active_work_conn_requests += 1;
+        if let Err(e) = super::write_req_work_conn(writer, ctx.v2).await {
+            warn!(error = %e, "Failed to send ReqWorkConn for retried pending request: {}", e);
+            ctl.active_work_conn_requests = ctl.active_work_conn_requests.saturating_sub(1);
+            return Err(());
+        }
+        if reinsert_pending_request(&mut ctl.pending_requests, req).is_some() {
+            finish_work_conn_request(ctx, ctl, true);
+        }
         ctx.pool_stats
             .pending_requests
             .store(ctl.pending_requests.len() as i64, Ordering::Relaxed);
@@ -360,7 +487,7 @@ pub(crate) struct NatHoleWorkConnParams<'a> {
 ///
 /// NOTE: Go frp v0.70.1 server only writes NatHoleSid on the work connection
 /// (no StartWorkConn). See /tmp/frp-source/server/proxy/xtcp.go:88-92.
-/// The Rust frpc currently expects StartWorkConn first (frp-client/src/work_conn.rs:806),
+/// The Rust frpc currently expects StartWorkConn first (frp-client/src/work_conn.rs:830),
 /// so Go frps → Rust frpc XTCP is NOT compatible for the provider side.
 /// Rust frps sends both StartWorkConn (Rust frpc compat) + NatHoleSid
 /// (Go frpc compat) to support both.
@@ -463,13 +590,17 @@ pub(crate) async fn handle_new_work_conn<W: AsyncWriteExt + Unpin>(
     // Expire stale pending NatHoleSid entries first (shared helper — the
     // control loop-top also expires them so the queue cannot grow while no
     // work conns arrive).
-    expire_pending_nat_hole_sids(
+    let expired_sids = expire_pending_nat_hole_sids(
         &mut ctl.pending_nat_hole_sids,
         pending_request_timeout(ctx.state.user_conn_timeout),
     );
+    for _ in 0..expired_sids {
+        finish_work_conn_request(ctx, ctl, true);
+    }
     // Check NatHoleSid delivery first (Go frp XTCP compat).
     // Pending sids take priority — they unblock waiting visitors.
     if let Some((sid, proxy_name, _ts)) = ctl.pending_nat_hole_sids.pop_front() {
+        finish_work_conn_request(ctx, ctl, false);
         debug!(sid = %sid, proxy_name = %proxy_name, "Delivering pending NatHoleSid {} for {} to provider", sid, proxy_name);
         // Look up proxy flags for StartWorkConn (encryption/compression propagation)
         let (use_enc, use_comp, sk) = ctx
@@ -496,8 +627,9 @@ pub(crate) async fn handle_new_work_conn<W: AsyncWriteExt + Unpin>(
     } else {
         // Expire stale pending UDP requests first
         while let Some((pn, ts)) = ctl.pending_udp.pop_front() {
-            if ts.elapsed() > pending_request_timeout(ctx.state.user_conn_timeout) {
+            if ts.elapsed() >= pending_request_timeout(ctx.state.user_conn_timeout) {
                 debug!(proxy_name = %pn, "Pending UDP work conn for '{}' timed out", pn);
+                finish_work_conn_request(ctx, ctl, true);
             } else {
                 ctl.pending_udp.push_front((pn, ts));
                 break;
@@ -505,6 +637,7 @@ pub(crate) async fn handle_new_work_conn<W: AsyncWriteExt + Unpin>(
         }
         // Check if a UDP proxy needs this work connection
         if let Some((proxy_name, _)) = ctl.pending_udp.pop_front() {
+            finish_work_conn_request(ctx, ctl, false);
             info!(proxy_name = %proxy_name, "Assigning work conn to UDP proxy '{}'", proxy_name);
             let info = ctx.state.proxy_manager.get(&proxy_name).await;
             let local_addr = info
@@ -547,8 +680,10 @@ pub(crate) async fn handle_new_work_conn<W: AsyncWriteExt + Unpin>(
         } else {
             // Drain expired TCP requests
             while let Some(req) = ctl.pending_requests.front() {
-                if req.created_at.elapsed() > pending_request_timeout(ctx.state.user_conn_timeout) {
+                if req.created_at.elapsed() >= pending_request_timeout(ctx.state.user_conn_timeout)
+                {
                     ctl.pending_requests.pop_front();
+                    finish_work_conn_request(ctx, ctl, true);
                     ctx.pool_stats
                         .pending_requests
                         .store(ctl.pending_requests.len() as i64, Ordering::Relaxed);
@@ -557,6 +692,7 @@ pub(crate) async fn handle_new_work_conn<W: AsyncWriteExt + Unpin>(
                 }
             }
             if let Some(req) = ctl.pending_requests.pop_front() {
+                finish_work_conn_request(ctx, ctl, false);
                 if req.retry_count == 0 {
                     ctx.state.pool.hits.fetch_add(1, Ordering::Relaxed);
                 }
@@ -694,9 +830,8 @@ pub(crate) async fn handle_visitor_conn<W: AsyncWriteExt + Unpin>(
     // Visitor-segment UDPPacket codec was determined at accept time (Go
     // frp v0.71.0 admitVisitorByRunID) and carried in the InternalMsg.
     assign_or_queue(
-        &mut ctl.work_pool,
-        &mut ctl.pending_requests,
         ctx,
+        ctl,
         writer,
         PendingRequest {
             proxy_name,
@@ -972,9 +1107,8 @@ pub(crate) async fn handle_proxy_user_conn<W: AsyncWriteExt + Unpin>(
         },
     };
     assign_or_queue(
-        &mut ctl.work_pool,
-        &mut ctl.pending_requests,
         ctx,
+        ctl,
         writer,
         PendingRequest {
             proxy_name: target_proxy,
@@ -1027,8 +1161,11 @@ pub(crate) async fn handle_udp_work_conn<W: AsyncWriteExt + Unpin>(
         return Ok(());
     }
     debug!(proxy_name = %proxy_name, "UDP proxy '{}' needs work connection", proxy_name);
+    // This request owns one active-request token until served / expired.
+    ctl.active_work_conn_requests += 1;
     if let Err(e) = super::write_req_work_conn(writer, ctx.v2).await {
         warn!(error = %e, "Failed to send ReqWorkConn for UDP: {}", e);
+        ctl.active_work_conn_requests = ctl.active_work_conn_requests.saturating_sub(1);
         return Err(());
     }
     ctl.pending_udp.push_back((proxy_name, Instant::now()));
@@ -1041,7 +1178,9 @@ pub(crate) async fn handle_udp_work_conn<W: AsyncWriteExt + Unpin>(
             pending = %ctl.pending_udp.len(),
             "pending_udp queue full (>{MAX_PENDING_REQUESTS}), dropping oldest"
         );
-        ctl.pending_udp.pop_front();
+        if ctl.pending_udp.pop_front().is_some() {
+            finish_work_conn_request(ctx, ctl, true);
+        }
     }
     Ok(())
 }
@@ -1196,6 +1335,7 @@ mod tests {
             run_id: run_id.to_string(),
             control_id: 1,
             pool_cap: 10,
+            pool_count: 10,
             internal_tx,
             peer: None,
             authenticated_user: String::new(),
@@ -1213,6 +1353,8 @@ mod tests {
             pending_requests: VecDeque::new(),
             pending_udp: VecDeque::new(),
             pending_nat_hole_sids: VecDeque::new(),
+            active_work_conn_requests: 0,
+            refill_after: None,
             listener_handles: HashMap::new(),
             udp_sockets: HashMap::new(),
             last_ping: Instant::now(),
@@ -1258,14 +1400,14 @@ mod tests {
         ctl.work_pool.push_back(PoolEntry { conn: broken_io() });
         let mut writer = Vec::new();
 
+        let retry_tx_clone = ctl.retry_tx.clone();
         let res = assign_or_queue(
-            &mut ctl.work_pool,
-            &mut ctl.pending_requests,
             &ctx,
+            &mut ctl,
             &mut writer,
             test_req("p1"),
             tokio_util::sync::CancellationToken::new(),
-            Some(ctl.retry_tx.clone()),
+            Some(retry_tx_clone),
         )
         .await;
         assert!(res.is_ok(), "assign_or_queue must not fail the control");
@@ -1304,14 +1446,14 @@ mod tests {
         });
         let mut writer = Vec::new();
 
+        let retry_tx_clone = ctl.retry_tx.clone();
         assign_or_queue(
-            &mut ctl.work_pool,
-            &mut ctl.pending_requests,
             &ctx,
+            &mut ctl,
             &mut writer,
             test_req("p-flush"),
             tokio_util::sync::CancellationToken::new(),
-            Some(ctl.retry_tx.clone()),
+            Some(retry_tx_clone),
         )
         .await
         .expect("assign_or_queue must not fail the control");
@@ -1500,6 +1642,10 @@ mod tests {
             ctl.pending_udp.len(),
             MAX_PENDING_REQUESTS,
             "pending_udp must be capped at MAX_PENDING_REQUESTS"
+        );
+        assert_eq!(
+            ctl.active_work_conn_requests, MAX_PENDING_REQUESTS,
+            "evicted pending_udp entries must release their active_work_conn_requests token"
         );
         // Oldest entry was evicted: the front survivor is udp-proxy-50.
         assert_eq!(ctl.pending_udp[0].0, "udp-proxy-50");
@@ -1881,16 +2027,16 @@ mod tests {
         let cancel = tokio_util::sync::CancellationToken::new();
 
         let started = std::time::Instant::now();
+        let retry_tx_clone = ctl.retry_tx.clone();
         let res = tokio::time::timeout(
             Duration::from_millis(500),
             assign_or_queue(
-                &mut ctl.work_pool,
-                &mut ctl.pending_requests,
                 &ctx,
+                &mut ctl,
                 &mut writer,
                 test_req("p-stalled"),
                 cancel.clone(),
-                Some(ctl.retry_tx.clone()),
+                Some(retry_tx_clone),
             ),
         )
         .await
@@ -2051,6 +2197,559 @@ mod tests {
         assert_eq!(
             ctl.reject_sem.available_permits(),
             MAX_CONCURRENT_POOL_REJECTIONS
+        );
+    }
+
+    fn count_req_work_conns(buf: &[u8]) -> usize {
+        buf.windows(super::super::REQ_WORK_CONN_V1_FRAME.len())
+            .filter(|w| *w == super::super::REQ_WORK_CONN_V1_FRAME.as_slice())
+            .count()
+    }
+
+    /// Go frp #5662: a pool hit replenishes only while the pool is below the
+    /// client-requested size, so surplus (late) work connections drain.
+    #[tokio::test]
+    async fn pool_hit_replenishes_only_below_requested_size() {
+        let state = test_state();
+        let (mut ctx, mut ctl) = test_context(&state, "run-replenish");
+        ctx.pool_count = 2;
+        ctx.pool_cap = 2 + WORK_POOL_EXTRA;
+        let mut writer = Vec::new();
+
+        // Below requested size (1 < 2): consuming sends one replacement.
+        ctl.work_pool.push_back(PoolEntry { conn: broken_io() });
+        assign_or_queue(
+            &ctx,
+            &mut ctl,
+            &mut writer,
+            test_req("p1"),
+            tokio_util::sync::CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(count_req_work_conns(&writer), 1);
+
+        // Exact boundary (popped 2 -> 1 < 2): consuming MUST still replenish.
+        writer.clear();
+        for _ in 0..2 {
+            ctl.work_pool.push_back(PoolEntry { conn: broken_io() });
+        }
+        assign_or_queue(
+            &ctx,
+            &mut ctl,
+            &mut writer,
+            test_req("p-exact-below"),
+            tokio_util::sync::CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ctl.work_pool.len(), 1);
+        assert_eq!(
+            count_req_work_conns(&writer),
+            1,
+            "pool dropping to pool_count - 1 must request 1 replacement"
+        );
+
+        // At requested size after pop (3 -> 2 >= 2): consuming must NOT replenish.
+        writer.clear();
+        ctl.work_pool.clear();
+        for _ in 0..3 {
+            ctl.work_pool.push_back(PoolEntry { conn: broken_io() });
+        }
+        assign_or_queue(
+            &ctx,
+            &mut ctl,
+            &mut writer,
+            test_req("p2"),
+            tokio_util::sync::CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ctl.work_pool.len(), 2);
+        assert_eq!(
+            count_req_work_conns(&writer),
+            0,
+            "surplus pooled work conns must drain without replenishment"
+        );
+        assert!(
+            refill_deadline(&ctx, &ctl).is_none(),
+            "pool at requested size needs no idle refill"
+        );
+    }
+
+    /// Go frp #5662: a pool miss asks for exactly one work conn (previously
+    /// it asked once, then again after the next conn arrived).
+    #[tokio::test]
+    async fn miss_requests_one_work_conn() {
+        let state = test_state();
+        let (mut ctx, mut ctl) = test_context(&state, "run-miss");
+        ctx.pool_count = 2;
+        ctx.pool_cap = 2 + WORK_POOL_EXTRA;
+        let mut writer = Vec::new();
+
+        assign_or_queue(
+            &ctx,
+            &mut ctl,
+            &mut writer,
+            test_req("p1"),
+            tokio_util::sync::CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ctl.pending_requests.len(), 1);
+        assert_eq!(ctl.active_work_conn_requests, 1);
+        assert_eq!(count_req_work_conns(&writer), 1);
+
+        // Serving the pending request releases the token, and the work conn
+        // does not trigger another ReqWorkConn.
+        handle_new_work_conn(&mut ctx, &mut ctl, &mut writer, broken_io())
+            .await
+            .unwrap();
+        assert!(ctl.pending_requests.is_empty());
+        assert_eq!(ctl.active_work_conn_requests, 0);
+        assert_eq!(count_req_work_conns(&writer), 1);
+    }
+
+    /// Go frp #5662: after the initial batch a client whose work-conn dials
+    /// fail silently gets one idle top-up of the missing connections once
+    /// `user_conn_timeout` passes, bounded by `WORK_POOL_EXTRA`.
+    #[tokio::test]
+    async fn idle_refill_requests_missing_up_to_cap() {
+        let state = test_state();
+        let (mut ctx, mut ctl) = test_context(&state, "run-refill");
+        ctx.pool_count = 20;
+        ctx.pool_cap = 20 + WORK_POOL_EXTRA;
+        assert!(
+            refill_delay(&ctx).is_some(),
+            "test_state user_conn_timeout must be > 0"
+        );
+        let mut writer = Vec::new();
+
+        // An outstanding request suppresses refill while still pending.
+        ctl.active_work_conn_requests = 1;
+        ctl.refill_after = Some(Instant::now() - Duration::from_secs(1));
+        assert!(refill_deadline(&ctx, &ctl).is_none());
+        check_work_conn_pool(&ctx, &mut ctl, &mut writer)
+            .await
+            .unwrap();
+        assert!(writer.is_empty());
+        assert!(ctl.refill_after.is_some());
+
+        // Idle + deadline passed: request min(missing, WORK_POOL_EXTRA)=10.
+        ctl.active_work_conn_requests = 0;
+        assert!(refill_deadline(&ctx, &ctl).is_some());
+        check_work_conn_pool(&ctx, &mut ctl, &mut writer)
+            .await
+            .unwrap();
+        assert_eq!(count_req_work_conns(&writer), WORK_POOL_EXTRA);
+        assert!(ctl.refill_after.is_none());
+
+        // Partial gap below WORK_POOL_EXTRA (pool_count=4, len=1 -> missing=3):
+        // pin the exact subtraction `pool_count - work_pool.len()`.
+        writer.clear();
+        ctx.pool_count = 4;
+        ctx.pool_cap = 4 + WORK_POOL_EXTRA;
+        ctl.work_pool.clear();
+        ctl.work_pool.push_back(PoolEntry { conn: broken_io() });
+        ctl.refill_after = Some(Instant::now() - Duration::from_secs(1));
+        check_work_conn_pool(&ctx, &mut ctl, &mut writer)
+            .await
+            .unwrap();
+        assert_eq!(count_req_work_conns(&writer), 3);
+
+        // Before the deadline nothing is sent.
+        writer.clear();
+        ctl.refill_after = Some(Instant::now() + Duration::from_secs(60));
+        check_work_conn_pool(&ctx, &mut ctl, &mut writer)
+            .await
+            .unwrap();
+        assert!(writer.is_empty());
+    }
+
+    /// Go frp TestWorkConnRefillAfterLostReply invariant: a finish without an
+    /// expected reply must not push an existing refill deadline forward.
+    #[tokio::test]
+    async fn finish_without_reply_preserves_refill_deadline() {
+        let state = test_state();
+        let (ctx, mut ctl) = test_context(&state, "run-preserve");
+        let original = Instant::now() + Duration::from_secs(5);
+        ctl.refill_after = Some(original);
+        ctl.active_work_conn_requests = 2;
+        finish_work_conn_request(&ctx, &mut ctl, false);
+        assert_eq!(ctl.active_work_conn_requests, 1);
+        assert_eq!(ctl.refill_after, Some(original));
+    }
+
+    /// Any retry re-enqueue (pool empty or retry budget exhausted) must emit
+    /// its own ReqWorkConn so the queued entry never starves waiting for an
+    /// already-delivered or non-existent pool replenish.
+    #[tokio::test]
+    async fn retry_without_pending_replenish_requests_work_conn() {
+        let state = test_state();
+        let (mut ctx, mut ctl) = test_context(&state, "run-retry-req");
+        ctx.pool_count = 2;
+        ctx.pool_cap = 2 + WORK_POOL_EXTRA;
+        let mut writer = Vec::new();
+        let mut req = test_req("p-retry");
+        req.retry_count = 1;
+        handle_retry_pending_request(&ctx, &mut ctl, &mut writer, req)
+            .await
+            .unwrap();
+        assert_eq!(ctl.pending_requests.len(), 1);
+        assert_eq!(ctl.active_work_conn_requests, 1);
+        assert_eq!(
+            count_req_work_conns(&writer),
+            1,
+            "retry must request the replacement work conn it is waiting for"
+        );
+    }
+
+    /// Go frp TestWorkConnBurst: pool 2 + N concurrent misses ask for
+    /// exactly pool + N work conns; late arrivals restore the pool to target.
+    #[tokio::test]
+    async fn burst_requests_exactly_pool_plus_misses() {
+        let state = test_state();
+        let (mut ctx, mut ctl) = test_context(&state, "run-burst");
+        ctx.pool_count = 2;
+        ctx.pool_cap = 2 + WORK_POOL_EXTRA;
+        for _ in 0..2 {
+            ctl.work_pool.push_back(PoolEntry { conn: broken_io() });
+        }
+        let mut writer = Vec::new();
+        for _ in 0..2 {
+            assign_or_queue(
+                &ctx,
+                &mut ctl,
+                &mut writer,
+                test_req("hit"),
+                tokio_util::sync::CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        for _ in 0..5 {
+            assign_or_queue(
+                &ctx,
+                &mut ctl,
+                &mut writer,
+                test_req("miss"),
+                tokio_util::sync::CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(count_req_work_conns(&writer), 7);
+        assert_eq!(ctl.pending_requests.len(), 5);
+        assert_eq!(ctl.active_work_conn_requests, 5);
+        for _ in 0..7 {
+            handle_new_work_conn(&mut ctx, &mut ctl, &mut writer, broken_io())
+                .await
+                .unwrap();
+        }
+        assert!(ctl.pending_requests.is_empty());
+        assert_eq!(ctl.work_pool.len(), 2);
+        assert_eq!(ctl.active_work_conn_requests, 0);
+        assert_eq!(count_req_work_conns(&writer), 7);
+    }
+
+    struct FailingControlWriter;
+
+    impl tokio::io::AsyncWrite for FailingControlWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "control stream broken",
+            )))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "control stream broken",
+            )))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn pool_hit_replenish_write_error_fails_control_session() {
+        let state = test_state();
+        let (mut ctx, mut ctl) = test_context(&state, "run-hit-write-err");
+        ctx.pool_count = 2;
+        ctx.pool_cap = 2 + WORK_POOL_EXTRA;
+        ctl.work_pool.push_back(PoolEntry { conn: broken_io() });
+        let mut writer = FailingControlWriter;
+
+        let res = assign_or_queue(
+            &ctx,
+            &mut ctl,
+            &mut writer,
+            test_req("p-hit-err"),
+            tokio_util::sync::CancellationToken::new(),
+            None,
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "a failed replenish write taints the encrypted control writer and must terminate the session"
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_refill_write_error_fails_control_session_and_restores_counter() {
+        let state = test_state();
+        let (mut ctx, mut ctl) = test_context(&state, "run-refill-write-err");
+        ctx.pool_count = 3;
+        ctx.pool_cap = 3 + WORK_POOL_EXTRA;
+        ctl.refill_after = Some(Instant::now() - Duration::from_secs(1));
+        let mut writer = FailingControlWriter;
+
+        let res = check_work_conn_pool(&ctx, &mut ctl, &mut writer).await;
+        assert!(
+            res.is_err(),
+            "a failed idle-refill write taints the encrypted control writer and must return Err(())"
+        );
+        assert_eq!(ctl.active_work_conn_requests, 0);
+    }
+
+    async fn tcp_pair_io() -> (IoStream, tokio::net::TcpStream) {
+        let ln = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = ln.local_addr().unwrap();
+        let client = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let (server, _) = ln.accept().await.expect("accept");
+        (IoStream::Tcp(server), client)
+    }
+
+    fn test_state_with_timeout(user_conn_timeout: u64) -> Arc<crate::state::AppState> {
+        let cfg = frp_core::config::ServerConfig::default();
+        Arc::new(crate::state::AppState::new(
+            frp_core::auth::AuthConfig::with_token("test-token"),
+            "127.0.0.1".into(),
+            frp_core::encryption::derive_key("test-token"),
+            vec![frp_core::config::PortsRange {
+                start: 1,
+                end: u16::MAX,
+                single: 0,
+            }],
+            String::new(),
+            true,
+            30,
+            None,
+            7200,
+            0,
+            0,
+            90,
+            1500,
+            false,
+            None,
+            0,
+            60,
+            user_conn_timeout,
+            false,
+            String::new(),
+            Arc::new(crate::plugin::HttpPluginManager::new(Vec::new())),
+            0,
+            0,
+            0,
+            168,
+            true,
+            0,
+            0,
+            frp_core::config::ServerConfigSnapshot::from_config(&cfg),
+        ))
+    }
+
+    #[tokio::test]
+    async fn retry_exhausted_with_arrived_pool_conn_dispatches_instead_of_stranding() {
+        let state = test_state();
+        let (mut ctx, mut ctl) = test_context(&state, "run-retry-cap-pool");
+        ctx.pool_count = 3;
+        ctx.pool_cap = 3 + WORK_POOL_EXTRA;
+        // Even when work_pool is non-empty (either remaining stale conns from
+        // the same batch or replacements that arrived ahead of retry_rx), once
+        // MAX_POOL_WORK_CONN_RETRIES is exhausted re-enqueueing into
+        // pending_requests MUST request a fresh work conn so an arriving
+        // NewWorkConn wakes and serves the queued request rather than stranding
+        // it with 0 in-flight requests.
+        let (work_server, _work_client) = tcp_pair_io().await;
+        ctl.work_pool.push_back(PoolEntry { conn: work_server });
+
+        let mut writer = Vec::new();
+        let mut req = test_req("p-exhausted");
+        req.retry_count = MAX_POOL_WORK_CONN_RETRIES;
+
+        handle_retry_pending_request(&ctx, &mut ctl, &mut writer, req)
+            .await
+            .unwrap();
+
+        assert_eq!(ctl.pending_requests.len(), 1);
+        assert_eq!(ctl.active_work_conn_requests, 1);
+        assert_eq!(
+            count_req_work_conns(&writer),
+            1,
+            "exhausted pool retry must emit a fresh ReqWorkConn so pending_requests cannot hang 10s"
+        );
+
+        let (fresh_server, mut fresh_client) = tcp_pair_io().await;
+        handle_new_work_conn(&mut ctx, &mut ctl, &mut writer, fresh_server)
+            .await
+            .unwrap();
+        assert!(ctl.pending_requests.is_empty());
+        assert_eq!(ctl.active_work_conn_requests, 0);
+        let msg = frp_core::protocol::read_msg_v1(&mut fresh_client)
+            .await
+            .expect("freshly delivered NewWorkConn must immediately serve the queued request");
+        assert!(matches!(msg, frp_core::msg::FrpMessage::StartWorkConn(_)));
+    }
+
+    #[tokio::test]
+    async fn concurrent_dead_pooled_conns_never_strand_delayed_retry_without_req_work_conn() {
+        let state = test_state();
+        let (mut ctx, mut ctl) = test_context(&state, "run-concurrent-dead");
+        ctx.pool_count = 1;
+        ctx.pool_cap = 1 + WORK_POOL_EXTRA;
+        let mut writer = Vec::new();
+
+        // t=0: work_pool has dead1 (stalls on flush). req1 pops dead1 (sends ReqWorkConn #1)
+        // and stalls for 2s in a spawned StartWorkConn flush task.
+        let stalled_work =
+            IoStream::from(Box::new(FlushStalledWorkTransport) as Box<dyn Transport>);
+        ctl.work_pool.push_back(PoolEntry { conn: stalled_work });
+        let cancel = ctl.bridge_cancel.clone();
+        let retry_tx1 = ctl.retry_tx.clone();
+        assign_or_queue(
+            &ctx,
+            &mut ctl,
+            &mut writer,
+            test_req("req1"),
+            cancel.clone(),
+            Some(retry_tx1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(count_req_work_conns(&writer), 1);
+
+        // t=0.05s: client responds to ReqWorkConn #1 with dead2, which enters work_pool.
+        handle_new_work_conn(&mut ctx, &mut ctl, &mut writer, broken_io())
+            .await
+            .unwrap();
+        assert_eq!(ctl.work_pool.len(), 1);
+
+        // t=0.10s: req2 pops dead2 (sends ReqWorkConn #2), fails immediately,
+        // and re-enqueues into pending_requests.
+        let retry_tx2 = ctl.retry_tx.clone();
+        assign_or_queue(
+            &ctx,
+            &mut ctl,
+            &mut writer,
+            test_req("req2"),
+            cancel,
+            Some(retry_tx2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(count_req_work_conns(&writer), 2);
+        let retried_req2 = tokio::time::timeout(Duration::from_secs(1), ctl.retry_rx.recv())
+            .await
+            .expect("req2 must fail immediately")
+            .expect("req2 retry msg");
+        handle_retry_pending_request(&ctx, &mut ctl, &mut writer, *retried_req2)
+            .await
+            .unwrap();
+
+        // Client delivers healthy conn for ReqWorkConn #2, serving req2.
+        let (healthy2_s, _healthy2_c) = tcp_pair_io().await;
+        handle_new_work_conn(&mut ctx, &mut ctl, &mut writer, healthy2_s)
+            .await
+            .unwrap();
+        assert!(ctl.pending_requests.is_empty());
+        assert!(ctl.work_pool.is_empty());
+
+        // Now req1's stalled write fails and returns via retry_rx while
+        // work_pool is empty and 0 ReqWorkConns are in flight on the wire!
+        let before_req1_retry = count_req_work_conns(&writer);
+        let retried_req1 = tokio::time::timeout(Duration::from_secs(4), ctl.retry_rx.recv())
+            .await
+            .expect("req1 stalled flush must return via retry_rx")
+            .expect("req1 retry msg");
+        handle_retry_pending_request(&ctx, &mut ctl, &mut writer, *retried_req1)
+            .await
+            .unwrap();
+
+        assert_eq!(ctl.pending_requests.len(), 1);
+        assert_eq!(
+            count_req_work_conns(&writer),
+            before_req1_retry + 1,
+            "req1 re-enqueue must emit a fresh ReqWorkConn instead of starving with 0 in-flight requests"
+        );
+    }
+
+    #[tokio::test]
+    async fn huge_user_conn_timeout_does_not_overflow_instant_and_zero_uses_default() {
+        let state_huge = test_state_with_timeout(u64::MAX);
+        let (mut ctx_huge, mut ctl_huge) = test_context(&state_huge, "run-huge-timeout");
+        ctx_huge.pool_count = 2;
+        // Must degrade gracefully to None rather than panicking on Instant + Duration::MAX.
+        note_refill(&ctx_huge, &mut ctl_huge, true);
+        assert!(ctl_huge.refill_after.is_none());
+
+        let state_zero = test_state_with_timeout(0);
+        let (mut ctx_zero, mut ctl_zero) = test_context(&state_zero, "run-zero-timeout");
+        ctx_zero.pool_count = 2;
+        assert_eq!(
+            refill_delay(&ctx_zero),
+            Some(DEFAULT_PENDING_REQUEST_TIMEOUT),
+            "user_conn_timeout == 0 means unset (10s default, matching Go EmptyOr and pending_request_timeout)"
+        );
+        note_refill(&ctx_zero, &mut ctl_zero, true);
+        assert!(ctl_zero.refill_after.is_some());
+    }
+
+    #[tokio::test]
+    async fn miss_enqueue_does_not_anchor_refill_deadline_before_completion() {
+        let state = test_state();
+        let (mut ctx, mut ctl) = test_context(&state, "run-miss-anchor");
+        ctx.pool_count = 2;
+        ctx.pool_cap = 2 + WORK_POOL_EXTRA;
+        ctl.refill_after = None;
+        let mut writer = Vec::new();
+
+        assign_or_queue(
+            &ctx,
+            &mut ctl,
+            &mut writer,
+            test_req("p-miss"),
+            tokio_util::sync::CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            ctl.refill_after.is_none(),
+            "enqueuing a miss must not anchor refill_after before the request finishes"
+        );
+
+        handle_new_work_conn(&mut ctx, &mut ctl, &mut writer, broken_io())
+            .await
+            .unwrap();
+        assert!(
+            ctl.refill_after.is_some(),
+            "completing the miss arms refill_after at completion time"
         );
     }
 }

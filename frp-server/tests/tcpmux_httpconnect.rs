@@ -60,10 +60,9 @@ fn tcpmux_proxy(name: &str, domains: Vec<String>, local: &str) -> NewProxy {
 ///
 /// It stops after the FIRST response, but returns **every byte a read
 /// happened to deliver**. That is only sound where the server sends exactly
-/// one response: on the tcpmux reject path the server writes the successHook
-/// `200` and then the `407` as two `write_all` calls on one conn (Go
-/// successHook-before-checkAuth order), and whether the second one rides
-/// along in the first read is a scheduling accident. Use
+/// one response: on the tcpmux reject path the server writes ONLY the `407`
+/// and then closes (checkAuth runs before the successHook `200` — Go frp
+/// commit 435405bc / #5664), so a single response is the whole reply. Use
 /// [`send_connect_reject`] there, which reads to EOF — the server closes
 /// after the `407`, so EOF is the reliable end-of-response marker.
 async fn read_full_response(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
@@ -155,17 +154,13 @@ async fn send_connect(tcpmux_addr: SocketAddr, request: &[u8]) -> (tokio::net::T
     (client, String::from_utf8_lossy(&response).into_owned())
 }
 
-/// Send one CONNECT whose answer is the reject pair — in non-passthrough mode
-/// the matched route's successHook `200 OK` and then the fail-closed `407`, in
-/// passthrough mode the `407` alone (`tcpmux.rs` skips the 200 there) — and
-/// read until the server closes.
+/// Send one CONNECT whose answer is the bare `407` reject — in both
+/// passthrough and non-passthrough mode (checkAuth runs BEFORE the
+/// successHook `200` since Go frp commit 435405bc, so no 200 is ever sent
+/// on an auth failure) — and read until the server closes.
 ///
-/// Reading one response instead would make the outcome depend on how the two
-/// writes were segmented: measured on macOS arm64, the whole 4-test target
-/// failed 19 of 144 single-process and concurrent runs pre-fix, every failure
-/// with exactly `"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"` and no `407`
-/// in the buffer. The sibling `tcpmux.rs` auth test reads to EOF for the same
-/// pair.
+/// Reading to EOF confirms both the complete `407` response and immediate
+/// server-side connection teardown with zero trailing bytes.
 async fn send_connect_reject(
     tcpmux_addr: SocketAddr,
     request: &[u8],
@@ -395,9 +390,9 @@ async fn test_tcpmux_connect_pipelined_payload_byte_exact() {
 /// must fail auth. With no route_by_http_user configured the proxy registers
 /// under the "" all-users bucket (Go getExactOrAllUsersLocked), so the parse
 /// failure still MATCHES the route and then fails the per-proxy http_user
-/// check. The response is Go successHook-before-checkAuth order (vhost.go
-/// handle): the matched route's 200 OK lands first, THEN the fail-closed
-/// 407 Proxy-Authenticate, then close — never a tunnel, never a bypass.
+/// check. Since Go frp commit 435405bc / #5664 checkAuth runs before the
+/// successHook, so the response is a SINGLE 407 Proxy-Authenticate with NO
+/// preceding 200, then close — never a tunnel, never a bypass.
 /// The 404 lookup-miss arm is covered by the route_by_http_user variant in
 /// the route_user dashboard/control tests. Trailing OWS on the header line
 /// is still stripped first (readMIMEHeader parity) → accepted.
@@ -438,12 +433,9 @@ async fn test_tcpmux_proxy_auth_interior_space_rejected_407() {
     assert!(response.starts_with("HTTP/1.1 200"), "got: {response:?}");
 
     // Double space after "Basic ": base64 decode must fail like Go
-    // StdEncoding → the route's http_user check fails → 407 (fail-closed),
-    // but AFTER the matched route's successHook 200 (Go write-order —
-    // vhost.go handle: successHook runs before checkAuth). Assert both
-    // statuses on the same conn, in Go order. Read to EOF, not one response:
-    // the two writes are separately segmented, so a single-response read
-    // sees only the 200 whenever they land in different reads.
+    // StdEncoding → the route's http_user check fails → bare 407
+    // (fail-closed), with NO preceding 200 (Go commit 435405bc: checkAuth
+    // runs before the successHook). Read to EOF.
     let (_, response) = send_connect_reject(
         tcpmux_addr,
         b"CONNECT auth-strict.example.com:443 HTTP/1.1\r\n\
@@ -452,11 +444,13 @@ async fn test_tcpmux_proxy_auth_interior_space_rejected_407() {
           \r\n",
     )
     .await;
-    let ok_pos = response.find("HTTP/1.1 200 OK");
-    let auth_pos = response.find("HTTP/1.1 407 Proxy Authentication Required");
     assert!(
-        ok_pos.is_some_and(|p| auth_pos.is_some_and(|a| p < a)),
-        "double-space credentials must be rejected: 200 (successHook) then 407, got: {response:?}"
+        response.starts_with("HTTP/1.1 407 Proxy Authentication Required"),
+        "double-space credentials must be rejected with 407, got: {response:?}"
+    );
+    assert!(
+        !response.contains("HTTP/1.1 200 OK"),
+        "no 200 successHook may precede the 407, got: {response:?}"
     );
 
     // Trailing OWS on the header line: stripped before auth parsing

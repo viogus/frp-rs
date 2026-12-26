@@ -1,15 +1,13 @@
-//! Round-8 work-conn pool replenishment regression: every pooled work conn
-//! consumed by a proxy user connection must trigger a fresh ReqWorkConn on
-//! the control channel (pool.rs assign_or_queue), so the client can refill
-//! the pool. A server that pops without replenishing would silently strand
-//! the pool at zero and serialize every new user connection behind a
-//! control round-trip (user conn → ReqWorkConn → client dial → NewWorkConn
-//! → StartWorkConn) instead of dispatching from the warm pool.
+//! Round-8 / Go frp #5662 work-conn pool replenishment regression: consuming
+//! a pooled work conn triggers a fresh ReqWorkConn on the control channel
+//! whenever the remaining pool drops below the client-requested `pool_count`
+//! (`pool.rs` `assign_or_queue`), while surplus pooled connections above
+//! `pool_count` drain without requesting replacements.
 //!
 //! Flow under test (tcp_mux ON — work conns are yamux streams):
-//!   yamux login (pool_count 0) → 2 NewWorkConn streams pooled
-//!   → user conn 1 → StartWorkConn on stream 1 + ReqWorkConn replenish
-//!   → user conn 2 → StartWorkConn on stream 2 + second ReqWorkConn
+//!   yamux login (pool_count 2) → 2 NewWorkConn streams pooled
+//!   → user conn 1 → StartWorkConn on stream 1 + ReqWorkConn replenish (1 < 2)
+//!   → user conn 2 → StartWorkConn on stream 2 + second ReqWorkConn (0 < 2)
 //!   → fresh work stream answers the replenish → user conn 3 dispatches on
 //!     the replenished conn.
 
@@ -27,14 +25,13 @@ use frp_core::mux;
 use frp_core::protocol::{read_msg_v1, write_msg_v1};
 use frp_core::transport::IoStream;
 
-/// Log in over a yamux control stream (V1, tcp_mux ON): dial, wrap in
-/// yamux, open the control stream, send Login, read LoginResp. Returns the
-/// encrypted control stream, the yamux session (for opening work streams),
-/// and the run_id. Drains the single post-login pre-warm ReqWorkConn
-/// (the server prewarms exactly `pool_count` — the login below uses 1, the
-/// production frpc default; Go control.go:690 has no lower floor, round-8
-/// F3), so the control stream is silent afterwards.
-async fn yamux_login(addr: SocketAddr) -> (IoStream, mux::YamuxSession, String) {
+/// Log in over a yamux control stream (V1, tcp_mux ON) with `pool_count` and
+/// drain the `pool_count` post-login pre-warm `ReqWorkConn` frames so the
+/// control stream starts silent.
+async fn yamux_login_with_pool(
+    addr: SocketAddr,
+    pool_count: i32,
+) -> (IoStream, mux::YamuxSession, String) {
     let tcp = tokio::net::TcpStream::connect(addr)
         .await
         .expect("connect to server");
@@ -56,7 +53,7 @@ async fn yamux_login(addr: SocketAddr) -> (IoStream, mux::YamuxSession, String) 
         user: None,
         run_id: None,
         client_id: None,
-        pool_count: Some(1),
+        pool_count: Some(pool_count),
         timestamp: Some(ts),
         privilege_key: Some(key),
         metas: None,
@@ -76,21 +73,22 @@ async fn yamux_login(addr: SocketAddr) -> (IoStream, mux::YamuxSession, String) 
     };
 
     // V1 wraps the control stream in AES-128-CFB after LoginResp (matching
-    // the server); the pre-warm ReqWorkConn arrives through the encrypted
-    // writer, so drain it here.
+    // the server); drain all `pool_count` pre-warm ReqWorkConn frames here.
     let mut control = control
         .into_encrypted(encryption::derive_key(TEST_TOKEN))
         .expect("wrap control in encryption");
-    let warm = tokio::time::timeout(Duration::from_secs(2), read_msg_v1(&mut control))
-        .await
-        .expect("pre-warm ReqWorkConn must arrive after LoginResp")
-        .expect("read pre-warm ReqWorkConn");
-    match warm {
-        FrpMessage::ReqWorkConn(_) => {}
-        other => panic!(
-            "expected pre-warm ReqWorkConn after login, got type {}",
-            other.v1_type_byte(),
-        ),
+    for _ in 0..pool_count.max(0) {
+        let warm = tokio::time::timeout(Duration::from_secs(2), read_msg_v1(&mut control))
+            .await
+            .expect("pre-warm ReqWorkConn must arrive after LoginResp")
+            .expect("read pre-warm ReqWorkConn");
+        match warm {
+            FrpMessage::ReqWorkConn(_) => {}
+            other => panic!(
+                "expected pre-warm ReqWorkConn after login, got type {}",
+                other.v1_type_byte(),
+            ),
+        }
     }
     (control, session, run_id)
 }
@@ -157,7 +155,7 @@ async fn test_pool_replenish_on_consumption() {
     let addr: SocketAddr = format!("127.0.0.1:{bind_port}").parse().unwrap();
     let proxy_addr: SocketAddr = format!("127.0.0.1:{proxy_port}").parse().unwrap();
 
-    let (mut control, session, run_id) = yamux_login(addr).await;
+    let (mut control, session, run_id) = yamux_login_with_pool(addr, 2).await;
 
     // Register a tcp proxy on proxy_port.
     let np = FrpMessage::NewProxy(Box::new(msg::NewProxy {
@@ -202,20 +200,19 @@ async fn test_pool_replenish_on_consumption() {
         other => panic!("expected NewProxyResp, got {:?}", other.v1_type_byte()),
     }
 
-    // Pool TWO work conns (pool_cap = max(1, 0) + WORK_POOL_EXTRA(10) = 11,
-    // so both are kept). FIFO: stream 1 is the first pop.
+    // Pool TWO work conns matching pool_count = 2. FIFO: stream 1 is the first pop.
     let mut work1 = open_work_stream(&session, &run_id).await;
     let mut work2 = open_work_stream(&session, &run_id).await;
 
-    // User conn 1 consumes pool entry 1: StartWorkConn on work1, and the
-    // replenish ReqWorkConn on the control channel.
+    // User conn 1 consumes pool entry 1 (remaining 1 < 2): StartWorkConn on
+    // work1, and the replenish ReqWorkConn on the control channel.
     let _user1 = tokio::net::TcpStream::connect(proxy_addr)
         .await
         .expect("user conn 1");
     expect_start_work_conn(&mut work1, "work1").await;
     expect_req_work_conn(&mut control).await;
 
-    // User conn 2 consumes pool entry 2: same pair on work2 + control.
+    // User conn 2 consumes pool entry 2 (remaining 0 < 2): same pair on work2 + control.
     let _user2 = tokio::net::TcpStream::connect(proxy_addr)
         .await
         .expect("user conn 2");
@@ -224,13 +221,131 @@ async fn test_pool_replenish_on_consumption() {
 
     // The replenished pool must be USABLE: answer the second ReqWorkConn
     // with a fresh work conn; a third user connection dispatches on it.
-    // (If the replenish ReqWorkConn had never been sent, the server would
-    // request a work conn through the pending-requests path instead — the
-    // StartWorkConn would still arrive, so this final assertion proves the
-    // replenished conn found a warm pool rather than only proving routing.)
     let mut work3 = open_work_stream(&session, &run_id).await;
     let _user3 = tokio::net::TcpStream::connect(proxy_addr)
         .await
         .expect("user conn 3");
     expect_start_work_conn(&mut work3, "work3 (replenished)").await;
+}
+
+/// Go frp #5662: when late arrivals push `work_pool.len()` above `pool_count`
+/// (up to `pool_count + WORK_POOL_EXTRA`), consuming a surplus entry drains it
+/// back toward `pool_count` WITHOUT requesting a replacement; once the pool
+/// drops below `pool_count`, consuming replenishes again.
+#[tokio::test]
+async fn test_pool_surplus_drains_without_replenish() {
+    let bind_port = allocate_port();
+    let proxy_port = allocate_port();
+    let cfg = ServerConfig {
+        bind_addr: "127.0.0.1".into(),
+        bind_port,
+        auth: test_auth_cfg(),
+        ..Default::default()
+    };
+    let (_handle, _) = start_test_server_tcpmux_on(cfg).await;
+    let addr: SocketAddr = format!("127.0.0.1:{bind_port}").parse().unwrap();
+    let proxy_addr: SocketAddr = format!("127.0.0.1:{proxy_port}").parse().unwrap();
+
+    let (mut control, session, run_id) = yamux_login_with_pool(addr, 1).await;
+
+    let np = FrpMessage::NewProxy(Box::new(msg::NewProxy {
+        proxy_name: "pool-surplus".into(),
+        proxy_type: "tcp".into(),
+        local_str: Some("127.0.0.1:1".into()),
+        remote_port: Some(proxy_port.into()),
+        sk: None,
+        use_encryption: None,
+        use_compression: None,
+        group: None,
+        group_key: None,
+        custom_domains: None,
+        subdomain: None,
+        locations: None,
+        http_user: None,
+        http_pwd: None,
+        host_header_rewrite: None,
+        headers: None,
+        response_headers: None,
+        route_by_http_user: None,
+        allow_users: None,
+        bandwidth_limit: None,
+        bandwidth_limit_mode: None,
+        annotations: None,
+        metas: None,
+        multiplexer: None,
+        virtual_net: None,
+        proxy_protocol_version: None,
+        advertise_subnet: None,
+        vnet_ip: None,
+        vnet_netmask: None,
+        vnet_mtu: None,
+    }));
+    write_msg_v1(&mut control, &np)
+        .await
+        .expect("send NewProxy");
+    match read_msg_v1(&mut control).await.expect("NewProxyResp") {
+        FrpMessage::NewProxyResp(r) => assert!(r.error.is_none(), "{:?}", r.error),
+        other => panic!("expected NewProxyResp, got {:?}", other.v1_type_byte()),
+    }
+
+    // Pool TWO work conns for a client with pool_count = 1 (1 surplus conn).
+    let mut work1 = open_work_stream(&session, &run_id).await;
+    let mut work2 = open_work_stream(&session, &run_id).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // First user conn pops work1, leaving 1 >= pool_count(1): NO ReqWorkConn!
+    let _user1 = tokio::net::TcpStream::connect(proxy_addr)
+        .await
+        .expect("user conn 1");
+    expect_start_work_conn(&mut work1, "work1").await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), read_msg_v1(&mut control))
+            .await
+            .is_err(),
+        "draining surplus work conn (2 -> 1 == pool_count) must not send ReqWorkConn"
+    );
+
+    // Second user conn pops work2, leaving 0 < pool_count(1): sends ReqWorkConn!
+    let _user2 = tokio::net::TcpStream::connect(proxy_addr)
+        .await
+        .expect("user conn 2");
+    expect_start_work_conn(&mut work2, "work2").await;
+    expect_req_work_conn(&mut control).await;
+}
+
+/// Go frp #5662 (`TestWorkConnRefillAfterLostReply`): when a client's initial
+/// pre-warm dials silently fail (no reply), the real `handle_control` loop's
+/// `refill_timer` wakes once after `user_conn_timeout` while idle and emits
+/// strictly the missing `pool_count - work_pool.len()` requests — and never
+/// retries a second time without new request activity.
+#[tokio::test]
+async fn test_idle_pool_refill_after_silent_client_dial_loss() {
+    let bind_port = allocate_port();
+    let cfg = ServerConfig {
+        bind_addr: "127.0.0.1".into(),
+        bind_port,
+        user_conn_timeout: 2,
+        auth: test_auth_cfg(),
+        ..Default::default()
+    };
+    let (_handle, _) = start_test_server_tcpmux_on(cfg).await;
+    let addr: SocketAddr = format!("127.0.0.1:{bind_port}").parse().unwrap();
+
+    // Request pool_count = 3; drain all 3 initial pre-warm ReqWorkConn frames,
+    // then deliver ONLY 1 work connection (simulating 2 silent dial failures).
+    let (mut control, session, run_id) = yamux_login_with_pool(addr, 3).await;
+    let _work1 = open_work_stream(&session, &run_id).await;
+
+    // After user_conn_timeout = 2s, refill_timer must emit exactly 2
+    // ReqWorkConn frames (missing = 3 - 1 = 2).
+    expect_req_work_conn(&mut control).await;
+    expect_req_work_conn(&mut control).await;
+
+    // No 3rd ReqWorkConn and no second idle retry wave without new activity.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(2400), read_msg_v1(&mut control))
+            .await
+            .is_err(),
+        "idle refill must request only missing (3 - 1 = 2) work conns once and stay silent"
+    );
 }
