@@ -272,9 +272,9 @@ pub(crate) async fn run_visitor_listener(config: VisitorListenerConfig) {
 
                 // XTCP: the listener's session slot + re-punch signal, shared
                 // with the background tasks above (Go v0.71 persistent tunnel).
-                // `start_armed` is the parked-gate: signals only reach the
-                // receiver while it is parked in recv (Go unbuffered
-                // startTunnelCh semantics).
+                // `start_armed` is `true` at startup, while parked, and during
+                // post-punch cooldown (Go `#5714`), dropping to `false` only
+                // while a hole punch is actively in flight.
                 let tunnel_slot = tunnel_slot.clone();
                 let start_tx = start_tx.clone();
                 let start_armed = start_armed.clone();

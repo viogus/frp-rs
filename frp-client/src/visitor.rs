@@ -672,18 +672,19 @@ async fn process_tunnel_start_events_with<F, Fut>(
 /// On a dead session: close it, clear the slot (only if it still holds THIS
 /// session — a re-punch may have swapped in a fresh one while we were
 /// failing) and signal `startTunnelCh` (non-blocking) so the re-punch task
-/// runs. The signal fires on EVERY error path — empty slot included (Go:
-/// getTunnelConn sends the non-blocking startTunnelCh after any OpenConn
-/// failure) — gated on the receiver being parked (`armed`): Go's unbuffered
-/// channel drops the signal when the receiver is busy punching/sleeping, so
-/// the gate keeps the cap-1 channel empty and drops those signals too.
+/// runs. The signal fires on EVERY non-busy error path — empty slot included
+/// (Go: `getTunnelConn` sends the non-blocking `startTunnelCh` after any
+/// `OpenConn` failure) — gated on `armed`: `armed` is `true` at startup,
+/// while parked, and during post-punch cooldown (buffering at most one
+/// pending wake in the cap-1 channel across cooldown, Go `#5714`), and
+/// `false` only while a hole punch is actively in flight.
 ///
-/// `close_on_timeout`: the caller's verdict on the BUSY case. `open_tunnel`
-/// (500ms user probes) passes false — the session is healthy, just busy,
-/// and the probe is retried. `keep_tunnel_open_worker` (30s liveness probe)
-/// passes true — 30s without service means the session is effectively dead
-/// and must be re-punched (Go's worker closes + re-punches on any probe
-/// failure too).
+/// `close_on_timeout`: the caller's verdict on the BUSY timeout case.
+/// `open_tunnel` (500ms user-connection attempts) passes `false` — the
+/// session is healthy, just busy, so the attempt is retried without tearing
+/// down in-flight bridges (`keep_tunnel_open_worker` checks `session.is_alive()`
+/// directly without opening probe streams per Go `#5713`); callers/tests that
+/// want an `open_stream` timeout treated as session death pass `true`.
 async fn get_tunnel_conn(
     slot: &Arc<TunnelSlot>,
     start_tx: &mpsc::Sender<()>,
@@ -752,7 +753,7 @@ fn is_session_capacity_error(e: &str) -> bool {
 /// Close + clear the session and signal a re-punch (Go getTunnelConn error
 /// path). The slot is cleared only if it still holds THIS session, so a
 /// fresh session swapped in by a re-punch is not churned by a stale failure;
-/// the signal is gated on the receiver being parked (`armed`).
+/// the signal is gated on `armed` (`true` unless a punch is already in flight).
 async fn close_and_signal(
     session: Arc<TunnelSession>,
     slot: &Arc<TunnelSlot>,

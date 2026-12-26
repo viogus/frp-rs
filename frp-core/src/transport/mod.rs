@@ -1908,7 +1908,7 @@ async fn dial_server_non_quic(
     // bracketed IPv6 literal. Go tests the *string* for `[`, not the resolved
     // family, so the check is made on `addr` here too.
     let bracketed_literal = addr.contains('[');
-    #[cfg_attr(not(any(feature = "kcp", feature = "quic")), allow(unused_variables))]
+    #[cfg_attr(not(feature = "kcp"), allow(unused_variables))]
     let udp_peer = resolve::pick_for_resolve(&peers, bracketed_literal);
     let peer = peers[0];
 
