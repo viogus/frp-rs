@@ -2223,3 +2223,201 @@ async fn test_http_plugin_hooks_cancel_on_control_or_proxy_close_and_close_proxy
         "cancelled NewWorkConn must close work4 socket promptly, got: {work_eof:?}"
     );
 }
+
+/// Regression for pipelined `NewProxy` bursts > 64 proxies + queued `CloseProxy` pruning:
+/// 1. `frpc` pipelines all `NewProxy` frames back-to-back at startup/reload before
+///    reading `NewProxyResp`. Pipelining 80 `NewProxy` frames with a `NewProxy` HTTP
+///    plugin enabled must succeed for all 80 proxies while capping concurrent HTTP
+///    plugin requests at `<= 64`.
+/// 2. A queued `NewProxy` (> 64th in flight) cancelled by `CloseProxy` before reaching
+///    an active HTTP slot is pruned without calling the plugin or registering a zombie proxy.
+#[tokio::test]
+async fn test_http_plugin_pipelined_80_new_proxies_and_queued_close_proxy() {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncWriteExt;
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let hold_release = Arc::new(tokio::sync::Notify::new());
+    let held_64 = Arc::new(tokio::sync::Notify::new());
+    let held_count = Arc::new(AtomicUsize::new(0));
+    let seen_names = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+    let active_srv = active.clone();
+    let peak_srv = peak.clone();
+    let hold_rel_srv = hold_release.clone();
+    let held_64_srv = held_64.clone();
+    let held_cnt_srv = held_count.clone();
+    let seen_srv = seen_names.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let plugin_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let active = active_srv.clone();
+            let peak = peak_srv.clone();
+            let hold_rel = hold_rel_srv.clone();
+            let held_64 = held_64_srv.clone();
+            let held_cnt = held_cnt_srv.clone();
+            let seen = seen_srv.clone();
+            tokio::spawn(async move {
+                while let Some(body) = read_raw_http_json_request(&mut sock).await {
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(cur, Ordering::SeqCst);
+
+                    let name = body["content"]["proxy_name"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    seen.lock().unwrap().push(name.clone());
+
+                    if name.starts_with("hold-") {
+                        let waiter = hold_rel.notified();
+                        if held_cnt.fetch_add(1, Ordering::SeqCst) + 1 == 64 {
+                            held_64.notify_one();
+                        }
+                        waiter.await;
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    let ok_json = b"{\"reject\":false,\"unchange\":true}";
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                        ok_json.len()
+                    );
+                    if sock.write_all(hdr.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    if sock.write_all(ok_json).await.is_err() {
+                        break;
+                    }
+                    let _ = sock.flush().await;
+                }
+            });
+        }
+    });
+
+    let mut pcfg = plugin_cfg(plugin_port, vec!["NewProxy"], false);
+    pcfg.timeout = 15;
+    let cfg = ServerConfig {
+        bind_addr: "127.0.0.1".into(),
+        bind_port: allocate_port(),
+        allow_port_start: 35000,
+        allow_port_end: 45000,
+        auth: test_auth_cfg(),
+        http_plugins: vec![pcfg],
+        ..Default::default()
+    };
+    let addr: SocketAddr = format!("127.0.0.1:{}", cfg.bind_port).parse().unwrap();
+    let (_handle, _) = start_test_server(cfg).await;
+
+    // ── Part 1: Pipeline 80 NewProxy frames back-to-back before reading responses ──
+    let (mut ctl, login) = login_with_test_token(addr).await.expect("login");
+    assert!(login.error.is_none());
+
+    const PIPELINED: usize = 80;
+    for i in 0..PIPELINED {
+        let mut np = full_new_proxy(&format!("pipe-{i}"), 0);
+        np.group = None;
+        np.group_key = None;
+        write_msg_v1(&mut ctl, &FrpMessage::NewProxy(Box::new(np)))
+            .await
+            .expect("pipeline NewProxy");
+    }
+
+    let mut succeeded = HashSet::with_capacity(PIPELINED);
+    for _ in 0..PIPELINED {
+        let frame = tokio::time::timeout(Duration::from_secs(10), read_msg_v1(&mut ctl))
+            .await
+            .expect("timed out reading pipelined NewProxyResp")
+            .expect("read NewProxyResp");
+        match frame {
+            FrpMessage::NewProxyResp(resp) => {
+                assert!(
+                    resp.error.is_none(),
+                    "pipelined proxy '{}' must not be rejected under >64 burst: {:?}",
+                    resp.proxy_name,
+                    resp.error
+                );
+                succeeded.insert(resp.proxy_name);
+            }
+            other => panic!("expected NewProxyResp, got {:?}", other.v1_type_byte()),
+        }
+    }
+    assert_eq!(succeeded.len(), PIPELINED, "all 80 proxies must register");
+    let observed_peak = peak.load(Ordering::SeqCst);
+    assert!(
+        observed_peak <= 64,
+        "HTTP plugin concurrency must stay capped at 64, observed peak {observed_peak}"
+    );
+    drop(ctl);
+
+    // ── Part 2: 65th queued NewProxy cancelled by CloseProxy before reaching HTTP slot ──
+    let (mut ctl2, login2) = login_with_test_token(addr).await.expect("ctl2 login");
+    assert!(login2.error.is_none());
+    let wait_64 = held_64.notified();
+    for i in 0..64 {
+        let mut np = full_new_proxy(&format!("hold-{i}"), 0);
+        np.group = None;
+        np.group_key = None;
+        write_msg_v1(&mut ctl2, &FrpMessage::NewProxy(Box::new(np)))
+            .await
+            .expect("send hold NewProxy");
+    }
+    tokio::time::timeout(Duration::from_secs(5), wait_64)
+        .await
+        .expect("64 hold NewProxy requests must be in flight");
+
+    let pruned_port = allocate_port();
+    let mut np_queued = full_new_proxy("queued-then-closed", pruned_port as i32);
+    np_queued.group = None;
+    np_queued.group_key = None;
+    write_msg_v1(&mut ctl2, &FrpMessage::NewProxy(Box::new(np_queued)))
+        .await
+        .expect("send 65th queued NewProxy");
+    write_msg_v1(
+        &mut ctl2,
+        &FrpMessage::CloseProxy(msg::CloseProxy {
+            proxy_name: "queued-then-closed".into(),
+        }),
+    )
+    .await
+    .expect("send CloseProxy for queued-then-closed");
+
+    // Give the control loop a brief moment to read both frames while 64 hooks are held,
+    // then release all 64 held hooks.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    hold_release.notify_waiters();
+
+    for _ in 0..64 {
+        let frame = tokio::time::timeout(Duration::from_secs(5), read_msg_v1(&mut ctl2))
+            .await
+            .expect("read hold NewProxyResp")
+            .expect("frame");
+        match frame {
+            FrpMessage::NewProxyResp(resp) => {
+                assert!(resp.proxy_name.starts_with("hold-"));
+                assert!(resp.error.is_none(), "unexpected err: {:?}", resp.error);
+            }
+            other => panic!("expected NewProxyResp, got {:?}", other.v1_type_byte()),
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !seen_names
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| n == "queued-then-closed"),
+        "pruned queued NewProxy must never hit the plugin server"
+    );
+    let probe_bind = tokio::net::TcpListener::bind(("127.0.0.1", pruned_port)).await;
+    assert!(
+        probe_bind.is_ok(),
+        "pruned queued NewProxy must not bind port {pruned_port}: {probe_bind:?}"
+    );
+    drop(probe_bind);
+    drop(ctl2);
+}

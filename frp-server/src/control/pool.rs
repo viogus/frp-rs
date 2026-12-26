@@ -1520,6 +1520,7 @@ mod tests {
             udp_cancels: HashMap::new(),
             proxy_cancels: HashMap::new(),
             pending_new_proxy_cancels: HashMap::new(),
+            queued_ctl_plugin_hooks: VecDeque::new(),
             next_hook_id: 0,
             bridge_cancel: tokio_util::sync::CancellationToken::new(),
             work_pool: VecDeque::new(),

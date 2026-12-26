@@ -12,19 +12,65 @@ use super::{write_ctl_msg, ControlContext, ControlState};
 // ── FrpMessage handlers ────────────────────────────────────────────
 
 /// Remove a completed in-flight `NewProxy` hook token from `ctl`.
+/// Returns `true` when `hook_id` was still live (not yet cancelled/removed by
+/// `CloseProxy` or teardown).
 pub(crate) fn remove_pending_new_proxy_cancel(
     ctl: &mut ControlState,
     orig_name: &str,
     hook_id: u64,
-) {
+) -> bool {
+    let mut was_live = false;
     let remove_entry = if let Some(list) = ctl.pending_new_proxy_cancels.get_mut(orig_name) {
+        let before = list.len();
         list.retain(|(id, _)| *id != hook_id);
+        was_live = list.len() < before;
         list.is_empty()
     } else {
         false
     };
     if remove_entry {
         ctl.pending_new_proxy_cancels.remove(orig_name);
+    }
+    was_live
+}
+
+/// Finalize a completed `NewProxy` plugin hook from `plugin_hooks`, guarding
+/// against same-tick `CloseProxy` or control teardown races where the HTTP
+/// future resolved to `Ok(...)` right before `CloseProxy` cancelled it.
+pub(crate) async fn complete_new_proxy_plugin_hook<W: AsyncWriteExt + Unpin>(
+    ctx: &mut ControlContext,
+    ctl: &mut ControlState,
+    writer: &mut W,
+    orig_name: String,
+    hook_id: u64,
+    np_cancel: tokio_util::sync::CancellationToken,
+    result: Result<Box<msg::NewProxy>, crate::plugin::NotifyError>,
+) {
+    let was_live = remove_pending_new_proxy_cancel(ctl, &orig_name, hook_id);
+    if !was_live || np_cancel.is_cancelled() || ctx.ctl_cancel.is_cancelled() {
+        debug!(
+            proxy_name = %orig_name,
+            run_id = %ctx.run_id,
+            was_live,
+            "NewProxy plugin hook cancelled before completion; skipping registration and response"
+        );
+        return;
+    }
+    match result {
+        Ok(mutated_np) => {
+            let _ = handle_new_proxy_post_plugin(ctx, ctl, writer, *mutated_np).await;
+        }
+        Err(crate::plugin::NotifyError::Rejected(reason)) => {
+            proxy_ops::notify_and_reject_new_proxy(&ctx.state, writer, &orig_name, reason, ctx.v2)
+                .await;
+        }
+        Err(crate::plugin::NotifyError::Cancelled) => {
+            debug!(
+                proxy_name = %orig_name,
+                run_id = %ctx.run_id,
+                "NewProxy plugin hook cancelled; skipping registration and response"
+            );
+        }
     }
 }
 
@@ -108,13 +154,24 @@ pub(crate) async fn handle_close_proxy<W: AsyncWriteExt + Unpin>(
     _writer: &mut W,
     cp: msg::CloseProxy,
 ) -> Result<(), ()> {
-    // Cancel any in-flight `NewProxy` plugin hooks for this name on this control
-    // so a slow webhook cannot register a zombie proxy after `CloseProxy`.
+    // Cancel any in-flight or queued `NewProxy` plugin hooks for this name on
+    // this control so a slow webhook cannot register a zombie proxy after `CloseProxy`.
     if let Some(pending) = ctl.pending_new_proxy_cancels.remove(&cp.proxy_name) {
         for (_, token) in pending {
             token.cancel();
         }
     }
+    ctl.queued_ctl_plugin_hooks.retain(|item| match item {
+        super::QueuedCtlPluginHook::NewProxy {
+            orig_name,
+            np_cancel,
+            ..
+        } if orig_name == &cp.proxy_name => {
+            np_cancel.cancel();
+            false
+        }
+        _ => true,
+    });
     // Verify the proxy belongs to this client
     let owner_run_id = ctx.state.proxy_manager.get_run_id(&cp.proxy_name).await;
     if owner_run_id.as_ref() != Some(&ctx.run_id) {
@@ -374,6 +431,22 @@ pub(crate) async fn handle_write_close_proxy<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     proxy_name: String,
 ) {
+    if let Some(pending) = ctl.pending_new_proxy_cancels.remove(&proxy_name) {
+        for (_, token) in pending {
+            token.cancel();
+        }
+    }
+    ctl.queued_ctl_plugin_hooks.retain(|item| match item {
+        super::QueuedCtlPluginHook::NewProxy {
+            orig_name,
+            np_cancel,
+            ..
+        } if orig_name == &proxy_name => {
+            np_cancel.cancel();
+            false
+        }
+        _ => true,
+    });
     if let Some(cancel) = ctl.proxy_cancels.remove(&proxy_name) {
         cancel.cancel();
     }
@@ -598,6 +671,7 @@ pub(crate) async fn cleanup<W: AsyncWriteExt + Unpin>(
             cancel.cancel();
         }
     }
+    ctl.queued_ctl_plugin_hooks.clear();
 
     for (_, handle) in ctl.listener_handles.drain() {
         handle.abort();
@@ -775,6 +849,7 @@ mod tests {
             udp_cancels: HashMap::new(),
             proxy_cancels: HashMap::new(),
             pending_new_proxy_cancels: HashMap::new(),
+            queued_ctl_plugin_hooks: std::collections::VecDeque::new(),
             next_hook_id: 0,
             bridge_cancel: tokio_util::sync::CancellationToken::new(),
             work_pool: std::collections::VecDeque::new(),
@@ -857,6 +932,7 @@ mod tests {
             udp_cancels: HashMap::new(),
             proxy_cancels: HashMap::new(),
             pending_new_proxy_cancels: HashMap::new(),
+            queued_ctl_plugin_hooks: std::collections::VecDeque::new(),
             next_hook_id: 0,
             bridge_cancel: tokio_util::sync::CancellationToken::new(),
             work_pool: std::collections::VecDeque::new(),
@@ -942,6 +1018,7 @@ mod tests {
             udp_cancels: HashMap::new(),
             proxy_cancels: HashMap::new(),
             pending_new_proxy_cancels: HashMap::new(),
+            queued_ctl_plugin_hooks: std::collections::VecDeque::new(),
             next_hook_id: 0,
             bridge_cancel: tokio_util::sync::CancellationToken::new(),
             work_pool: std::collections::VecDeque::new(),
@@ -1047,6 +1124,7 @@ mod tests {
             udp_cancels: HashMap::new(),
             proxy_cancels: HashMap::new(),
             pending_new_proxy_cancels: HashMap::new(),
+            queued_ctl_plugin_hooks: std::collections::VecDeque::new(),
             next_hook_id: 0,
             bridge_cancel: tokio_util::sync::CancellationToken::new(),
             work_pool: std::collections::VecDeque::new(),
@@ -1078,6 +1156,187 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Relaxed),
             2,
             "the surviving newer-generation https proxy must not decrement the count"
+        );
+    }
+
+    /// Same-tick `CloseProxy` vs already-resolved `NewProxy` plugin hook race:
+    /// even when `run_new_proxy_plugin` resolved to `Ok(np)` (or `Err(Rejected)`)
+    /// before `CloseProxy` ran in the same poll cycle while `ctx.ctl_cancel`
+    /// remains active, `complete_new_proxy_plugin_hook` must observe that
+    /// `hook_id` / `np_cancel` was cancelled by `CloseProxy` and skip both
+    /// proxy registration and `NewProxyResp` writes. Also pins `CloseProxy`
+    /// pruning of `queued_ctl_plugin_hooks`.
+    #[tokio::test]
+    async fn close_proxy_before_completed_new_proxy_hook_is_polled_prevents_zombie_registration() {
+        let state = crate::control::proxy_ops::unregister_generation_tests::test_state();
+        let (_, run_mu_guard) = state.get_run_mu("run-1");
+        let (internal_tx, _rx) = tokio::sync::mpsc::channel(8);
+        let mut ctx = ControlContext {
+            state: Arc::clone(&state),
+            pool_stats: Arc::new(crate::state::PoolStats::default()),
+            reloadable: state
+                .reloadable
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            v2: false,
+            run_id: "run-1".to_string(),
+            control_id: 1,
+            pool_cap: 10,
+            pool_count: 10,
+            internal_tx,
+            peer: None,
+            authenticated_user: String::new(),
+            udp_packet_codec: String::new(),
+            ctl_cancel: tokio_util::sync::CancellationToken::new(),
+            _run_mu_guard: run_mu_guard,
+        };
+        let (retry_tx, retry_rx) = tokio::sync::mpsc::channel(64);
+        let mut ctl = ControlState {
+            shutting_down: false,
+            shutdown_done: None,
+            udp_cancel: tokio_util::sync::CancellationToken::new(),
+            udp_cancels: HashMap::new(),
+            proxy_cancels: HashMap::new(),
+            pending_new_proxy_cancels: HashMap::new(),
+            queued_ctl_plugin_hooks: std::collections::VecDeque::new(),
+            next_hook_id: 2,
+            bridge_cancel: tokio_util::sync::CancellationToken::new(),
+            work_pool: std::collections::VecDeque::new(),
+            pending_requests: std::collections::VecDeque::new(),
+            pending_udp: std::collections::VecDeque::new(),
+            pending_nat_hole_sids: std::collections::VecDeque::new(),
+            active_work_conn_requests: 0,
+            refill_after: None,
+            listener_handles: HashMap::new(),
+            udp_sockets: HashMap::new(),
+            last_ping: tokio::time::Instant::now(),
+            superseded: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            retry_tx,
+            retry_rx,
+            reject_sem: std::sync::Arc::new(tokio::sync::Semaphore::new(16)),
+        };
+
+        let make_stcp = |name: &str| msg::NewProxy {
+            proxy_name: name.to_string(),
+            proxy_type: "stcp".to_string(),
+            use_encryption: None,
+            use_compression: None,
+            group: None,
+            group_key: None,
+            local_str: None,
+            remote_port: None,
+            sk: Some("secret".to_string()),
+            custom_domains: None,
+            subdomain: None,
+            locations: None,
+            http_user: None,
+            http_pwd: None,
+            host_header_rewrite: None,
+            headers: None,
+            response_headers: None,
+            route_by_http_user: None,
+            allow_users: None,
+            bandwidth_limit: None,
+            bandwidth_limit_mode: None,
+            annotations: None,
+            metas: None,
+            multiplexer: None,
+            virtual_net: None,
+            proxy_protocol_version: None,
+            advertise_subnet: None,
+            vnet_ip: None,
+            vnet_netmask: None,
+            vnet_mtu: None,
+        };
+
+        // 1. In-flight NewProxy("p-race") whose HTTP future already resolved to Ok(np),
+        //    plus a queued NewProxy("p-queued") waiting behind 64 active hooks.
+        let np_cancel = ctx.ctl_cancel.child_token();
+        ctl.pending_new_proxy_cancels
+            .entry("p-race".to_string())
+            .or_default()
+            .push((0, np_cancel.clone()));
+
+        let queued_cancel = ctx.ctl_cancel.child_token();
+        ctl.pending_new_proxy_cancels
+            .entry("p-queued".to_string())
+            .or_default()
+            .push((1, queued_cancel.clone()));
+        ctl.queued_ctl_plugin_hooks
+            .push_back(crate::control::QueuedCtlPluginHook::NewProxy {
+                np: Box::new(make_stcp("p-queued")),
+                orig_name: "p-queued".to_string(),
+                hook_id: 1,
+                np_cancel: queued_cancel.clone(),
+            });
+
+        let mut writer = Vec::new();
+        // CloseProxy arrives on pending_read before plugin_hooks.next() is polled,
+        // while ctx.ctl_cancel stays active.
+        handle_close_proxy(
+            &mut ctx,
+            &mut ctl,
+            &mut writer,
+            msg::CloseProxy {
+                proxy_name: "p-race".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        handle_close_proxy(
+            &mut ctx,
+            &mut ctl,
+            &mut writer,
+            msg::CloseProxy {
+                proxy_name: "p-queued".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(!ctx.ctl_cancel.is_cancelled(), "control stays connected");
+        assert!(np_cancel.is_cancelled(), "CloseProxy must cancel np_cancel");
+        assert!(
+            queued_cancel.is_cancelled(),
+            "CloseProxy must cancel queued np_cancel"
+        );
+        assert!(
+            ctl.queued_ctl_plugin_hooks.is_empty(),
+            "CloseProxy must prune queued NewProxy entries"
+        );
+
+        // Now plugin_hooks yields the already-Ok result for "p-race": must NOT register!
+        complete_new_proxy_plugin_hook(
+            &mut ctx,
+            &mut ctl,
+            &mut writer,
+            "p-race".to_string(),
+            0,
+            np_cancel.clone(),
+            Ok(Box::new(make_stcp("p-race"))),
+        )
+        .await;
+        // Rejected arm must also skip writing NewProxyResp when already cancelled.
+        complete_new_proxy_plugin_hook(
+            &mut ctx,
+            &mut ctl,
+            &mut writer,
+            "p-race".to_string(),
+            0,
+            np_cancel,
+            Err(crate::plugin::NotifyError::Rejected("denied".into())),
+        )
+        .await;
+
+        assert!(
+            state.proxy_manager.get("p-race").await.is_none(),
+            "same-tick CloseProxy must prevent zombie proxy registration"
+        );
+        assert!(ctl.proxy_cancels.is_empty());
+        assert!(
+            writer.is_empty(),
+            "cancelled NewProxy hook must not write NewProxyResp after CloseProxy"
         );
     }
 }

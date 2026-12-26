@@ -370,6 +370,18 @@ use crate::state::InternalMsg;
 
 // ---- State containers for handle_control ----
 
+/// Control-plane plugin hooks (`NewProxy` / `Ping`) buffered in FIFO order
+/// when in-flight HTTP webhooks reach `MAX_CONCURRENT_CTL_PLUGIN_HOOKS`.
+pub(crate) enum QueuedCtlPluginHook {
+    NewProxy {
+        np: Box<msg::NewProxy>,
+        orig_name: String,
+        hook_id: u64,
+        np_cancel: tokio_util::sync::CancellationToken,
+    },
+    Ping(msg::Ping),
+}
+
 /// Mutable local state owned by the control session. Passed by `&mut` to
 /// all handler functions. Single-task — no synchronisation needed.
 pub(crate) struct ControlState {
@@ -393,10 +405,13 @@ pub(crate) struct ControlState {
     /// Cancelled in `handle_close_proxy`, `handle_write_close_proxy`, and
     /// `cleanup` so stalled `NewUserConn` HTTP plugin calls abort immediately.
     pub proxy_cancels: std::collections::HashMap<String, tokio_util::sync::CancellationToken>,
-    /// In-flight `NewProxy` plugin hook cancellation tokens keyed by original
-    /// `proxy_name`, cancelled if `CloseProxy` arrives before the webhook finishes.
+    /// In-flight or queued `NewProxy` plugin hook cancellation tokens keyed by
+    /// original `proxy_name`, cancelled if `CloseProxy` arrives before completion.
     pub pending_new_proxy_cancels:
         std::collections::HashMap<String, Vec<(u64, tokio_util::sync::CancellationToken)>>,
+    /// Bounded FIFO backlog for pipelined `NewProxy` / `Ping` plugin hooks when
+    /// `MAX_CONCURRENT_CTL_PLUGIN_HOOKS` are already in flight.
+    pub queued_ctl_plugin_hooks: VecDeque<QueuedCtlPluginHook>,
     pub next_hook_id: u64,
     /// Cancelled by cleanup (supersession / control disconnect) so TCP/WS/KCP
     /// work-conn bridge tasks spawned by `assign_work_to_proxy` terminate
@@ -684,6 +699,7 @@ pub(crate) async fn handle_control_inner<S>(
         NewProxy {
             orig_name: String,
             hook_id: u64,
+            np_cancel: tokio_util::sync::CancellationToken,
             result: Result<Box<msg::NewProxy>, crate::plugin::NotifyError>,
         },
         Ping {
@@ -696,6 +712,7 @@ pub(crate) async fn handle_control_inner<S>(
     }
     type PluginHookFut = Pin<Box<dyn Future<Output = PluginHookDone> + Send>>;
     const MAX_CONCURRENT_CTL_PLUGIN_HOOKS: usize = 64;
+    const MAX_QUEUED_CTL_PLUGIN_HOOKS: usize = 4096;
     const MAX_CONCURRENT_USER_CONN_HOOKS: usize = 256;
     let mut plugin_hooks: FuturesUnordered<PluginHookFut> = FuturesUnordered::new();
     let mut in_flight_ctl_hooks: usize = 0;
@@ -719,6 +736,59 @@ pub(crate) async fn handle_control_inner<S>(
         if ctl.superseded.load(std::sync::atomic::Ordering::Acquire) {
             warn!(peer = ?peer, run_id = %run_id, "Control superseded (Shutdown could not be delivered); closing");
             break;
+        }
+
+        // Promote FIFO-queued pipelined `NewProxy` / `Ping` plugin hooks into
+        // active HTTP slots up to `MAX_CONCURRENT_CTL_PLUGIN_HOOKS`.
+        while in_flight_ctl_hooks < MAX_CONCURRENT_CTL_PLUGIN_HOOKS {
+            let Some(queued) = ctl.queued_ctl_plugin_hooks.pop_front() else {
+                break;
+            };
+            match queued {
+                QueuedCtlPluginHook::NewProxy {
+                    np,
+                    orig_name,
+                    hook_id,
+                    np_cancel,
+                } => {
+                    if np_cancel.is_cancelled() || ctx.ctl_cancel.is_cancelled() {
+                        let _ =
+                            proxy::remove_pending_new_proxy_cancel(&mut ctl, &orig_name, hook_id);
+                        continue;
+                    }
+                    in_flight_ctl_hooks += 1;
+                    let state = state.clone();
+                    let run_id = run_id.clone();
+                    let np_cancel_fut = np_cancel.clone();
+                    plugin_hooks.push(Box::pin(async move {
+                        let result =
+                            proxy_ops::run_new_proxy_plugin(*np, &run_id, &state, &np_cancel_fut)
+                                .await
+                                .map(Box::new);
+                        PluginHookDone::NewProxy {
+                            orig_name,
+                            hook_id,
+                            np_cancel,
+                            result,
+                        }
+                    }));
+                }
+                QueuedCtlPluginHook::Ping(ping_msg) => {
+                    if ctx.ctl_cancel.is_cancelled() {
+                        continue;
+                    }
+                    in_flight_ctl_hooks += 1;
+                    let state = state.clone();
+                    let run_id = run_id.clone();
+                    let ctl_cancel = ctx.ctl_cancel.clone();
+                    plugin_hooks.push(Box::pin(async move {
+                        let result =
+                            proxy::run_ping_plugin(ping_msg, &run_id, peer, &state, &ctl_cancel)
+                                .await;
+                        PluginHookDone::Ping { result }
+                    }));
+                }
+            }
         }
 
         // Expire stale pending requests
@@ -1048,40 +1118,20 @@ pub(crate) async fn handle_control_inner<S>(
                     PluginHookDone::NewProxy {
                         orig_name,
                         hook_id,
+                        np_cancel,
                         result,
                     } => {
                         in_flight_ctl_hooks = in_flight_ctl_hooks.saturating_sub(1);
-                        proxy::remove_pending_new_proxy_cancel(&mut ctl, &orig_name, hook_id);
-                        if !ctx.ctl_cancel.is_cancelled() {
-                            match result {
-                                Ok(mutated_np) => {
-                                    let _ = proxy::handle_new_proxy_post_plugin(
-                                        &mut ctx,
-                                        &mut ctl,
-                                        &mut writer,
-                                        *mutated_np,
-                                    )
-                                    .await;
-                                }
-                                Err(crate::plugin::NotifyError::Rejected(reason)) => {
-                                    proxy_ops::notify_and_reject_new_proxy(
-                                        &state,
-                                        &mut writer,
-                                        &orig_name,
-                                        reason,
-                                        v2,
-                                    )
-                                    .await;
-                                }
-                                Err(crate::plugin::NotifyError::Cancelled) => {
-                                    debug!(
-                                        proxy_name = %orig_name,
-                                        run_id = %run_id,
-                                        "NewProxy plugin hook cancelled; skipping registration and response"
-                                    );
-                                }
-                            }
-                        }
+                        proxy::complete_new_proxy_plugin_hook(
+                            &mut ctx,
+                            &mut ctl,
+                            &mut writer,
+                            orig_name,
+                            hook_id,
+                            np_cancel,
+                            result,
+                        )
+                        .await;
                     }
                     PluginHookDone::Ping { result } => {
                         in_flight_ctl_hooks = in_flight_ctl_hooks.saturating_sub(1);
@@ -1368,7 +1418,9 @@ pub(crate) async fn handle_control_inner<S>(
                 stall.reset();
                 match msg {
                     Ok(FrpMessage::NewProxy(np)) if state.plugin_manager.has_op("new_proxy") => {
-                        if in_flight_ctl_hooks < MAX_CONCURRENT_CTL_PLUGIN_HOOKS {
+                        if in_flight_ctl_hooks < MAX_CONCURRENT_CTL_PLUGIN_HOOKS
+                            && ctl.queued_ctl_plugin_hooks.is_empty()
+                        {
                             in_flight_ctl_hooks += 1;
                             let np = *np;
                             let orig_name = np.proxy_name.clone();
@@ -1381,27 +1433,49 @@ pub(crate) async fn handle_control_inner<S>(
                                 .push((hook_id, np_cancel.clone()));
                             let state = state.clone();
                             let run_id = run_id.clone();
+                            let np_cancel_fut = np_cancel.clone();
                             plugin_hooks.push(Box::pin(async move {
                                 let result = proxy_ops::run_new_proxy_plugin(
                                     np,
                                     &run_id,
                                     &state,
-                                    &np_cancel,
+                                    &np_cancel_fut,
                                 )
                                 .await
                                 .map(Box::new);
                                 PluginHookDone::NewProxy {
                                     orig_name,
                                     hook_id,
+                                    np_cancel,
                                     result,
                                 }
                             }));
+                        } else if ctl.queued_ctl_plugin_hooks.len() < MAX_QUEUED_CTL_PLUGIN_HOOKS {
+                            let orig_name = np.proxy_name.clone();
+                            let hook_id = ctl.next_hook_id;
+                            ctl.next_hook_id = ctl.next_hook_id.wrapping_add(1);
+                            let np_cancel = ctx.ctl_cancel.child_token();
+                            ctl.pending_new_proxy_cancels
+                                .entry(orig_name.clone())
+                                .or_default()
+                                .push((hook_id, np_cancel.clone()));
+                            ctl.queued_ctl_plugin_hooks
+                                .push_back(QueuedCtlPluginHook::NewProxy {
+                                    np,
+                                    orig_name,
+                                    hook_id,
+                                    np_cancel,
+                                });
                         } else {
                             proxy_ops::reject_new_proxy(
                                 &mut writer,
                                 &np.proxy_name,
-                                format!(
-                                    "too many concurrent NewProxy plugin hooks (max {MAX_CONCURRENT_CTL_PLUGIN_HOOKS})"
+                                proxy_ops::err_msg(
+                                    state.detailed_errors_to_client,
+                                    format!(
+                                        "too many queued NewProxy plugin hooks (max {MAX_QUEUED_CTL_PLUGIN_HOOKS})"
+                                    ),
+                                    "new proxy plugin queue full",
                                 ),
                                 v2,
                             )
@@ -1409,7 +1483,9 @@ pub(crate) async fn handle_control_inner<S>(
                         }
                     }
                     Ok(FrpMessage::Ping(ping_msg)) if state.plugin_manager.has_op("ping") => {
-                        if in_flight_ctl_hooks < MAX_CONCURRENT_CTL_PLUGIN_HOOKS {
+                        if in_flight_ctl_hooks < MAX_CONCURRENT_CTL_PLUGIN_HOOKS
+                            && ctl.queued_ctl_plugin_hooks.is_empty()
+                        {
                             in_flight_ctl_hooks += 1;
                             let state = state.clone();
                             let run_id = run_id.clone();
@@ -1425,9 +1501,18 @@ pub(crate) async fn handle_control_inner<S>(
                                 .await;
                                 PluginHookDone::Ping { result }
                             }));
+                        } else if ctl.queued_ctl_plugin_hooks.len() < MAX_QUEUED_CTL_PLUGIN_HOOKS {
+                            ctl.queued_ctl_plugin_hooks
+                                .push_back(QueuedCtlPluginHook::Ping(ping_msg));
                         } else {
                             let pong = FrpMessage::Pong(msg::Pong {
-                                error: Some("too many concurrent Ping plugin hooks".into()),
+                                error: Some(proxy_ops::err_msg(
+                                    state.detailed_errors_to_client,
+                                    format!(
+                                        "too many queued Ping plugin hooks (max {MAX_QUEUED_CTL_PLUGIN_HOOKS})"
+                                    ),
+                                    "invalid ping",
+                                )),
                             });
                             let _ = write_ctl_msg(&mut writer, &pong, v2).await;
                         }
@@ -1450,9 +1535,10 @@ pub(crate) async fn handle_control_inner<S>(
         }
     }
 
-    // Cancel all in-flight plugin webhooks and yamux first-frame handshakes
-    // immediately on loop exit before supersession drain / cleanup.
+    // Cancel all in-flight and queued plugin webhooks and yamux first-frame
+    // handshakes immediately on loop exit before supersession drain / cleanup.
     ctx.ctl_cancel.cancel();
+    ctl.queued_ctl_plugin_hooks.clear();
     drop(plugin_hooks);
     drop(yamux_handshakes);
 
