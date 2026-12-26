@@ -1161,12 +1161,22 @@ impl HttpPluginConfig {
         }
     }
 
-    /// Complete `timeout_seconds` and legacy `timeout` to [`Self::effective_timeout_secs`]
-    /// (Go `HTTPPluginOptions.Complete()`: `EmptyOr(TimeoutSeconds, 30)`).
+    /// Complete `None | Some(0)` `timeout_seconds` (and sync legacy `timeout`)
+    /// to [`Self::effective_timeout_secs`], preserving negative `timeout_seconds`
+    /// so validation still rejects invalid negative values if `complete()` runs
+    /// first (Go `HTTPPluginOptions.Complete()`: `EmptyOr(TimeoutSeconds, 30)`).
     pub fn complete(&mut self) {
-        let eff = self.effective_timeout_secs();
-        self.timeout_seconds = Some(eff.min(i64::MAX as u64) as i64);
-        self.timeout = eff;
+        match self.timeout_seconds {
+            Some(v) if v < 0 => {}
+            None | Some(0) => {
+                let eff = self.effective_timeout_secs();
+                self.timeout_seconds = Some(eff.min(i64::MAX as u64) as i64);
+                self.timeout = eff;
+            }
+            Some(v) => {
+                self.timeout = v as u64;
+            }
+        }
     }
 }
 

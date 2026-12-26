@@ -1216,3 +1216,70 @@ async fn tcpmux_group_controller_join_validation_and_round_robin() {
     );
     assert_eq!(ctl.choose_endpoint("web").await, None);
 }
+
+#[tokio::test]
+async fn stale_control_reaper_cancels_ctl_cancel_for_dead_session_only() {
+    let state = test_state();
+
+    let (dead_tx, dead_rx) = mpsc::channel(4);
+    let dead_cancel = CancellationToken::new();
+    let dead_child = dead_cancel.child_token();
+    state.run_id_to_ctl_tx.insert(
+        "run-dead".to_string(),
+        ControlTx {
+            tx: dead_tx,
+            mux_shutdown: None,
+            client_addr: None,
+            login_time: Instant::now(),
+            login_time_unix: 0,
+            pool_stats: Arc::new(PoolStats::default()),
+            user: String::new(),
+            control_id: 11,
+            udp_packet_codec: String::new(),
+            wire_v2: false,
+            superseded: Arc::new(AtomicBool::new(false)),
+            ctl_cancel: dead_cancel.clone(),
+        },
+    );
+    // Simulate a panicked/aborted control task dropping its receiver without cleanup().
+    drop(dead_rx);
+
+    let (live_tx, _live_rx) = mpsc::channel(4);
+    let live_cancel = CancellationToken::new();
+    state.run_id_to_ctl_tx.insert(
+        "run-live".to_string(),
+        ControlTx {
+            tx: live_tx,
+            mux_shutdown: None,
+            client_addr: None,
+            login_time: Instant::now(),
+            login_time_unix: 0,
+            pool_stats: Arc::new(PoolStats::default()),
+            user: String::new(),
+            control_id: 12,
+            udp_packet_codec: String::new(),
+            wire_v2: false,
+            superseded: Arc::new(AtomicBool::new(false)),
+            ctl_cancel: live_cancel.clone(),
+        },
+    );
+
+    crate::service::Service::reap_stale_controls_once(&state).await;
+
+    assert!(
+        dead_cancel.is_cancelled() && dead_child.is_cancelled(),
+        "stale-control reaper must cancel ctl_cancel (and child plugin tokens) on dead control session"
+    );
+    assert!(
+        !state.run_id_to_ctl_tx.contains_key("run-dead"),
+        "stale control entry must be removed"
+    );
+    assert!(
+        !live_cancel.is_cancelled(),
+        "live control session's ctl_cancel must remain active"
+    );
+    assert!(
+        state.run_id_to_ctl_tx.contains_key("run-live"),
+        "live control entry must remain registered"
+    );
+}

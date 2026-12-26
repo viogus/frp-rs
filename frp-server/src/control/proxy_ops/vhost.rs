@@ -465,3 +465,248 @@ pub(super) async fn register_https_vhost(
     );
     true
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use frp_core::msg::FrpMessage;
+    use frp_core::protocol::read_msg_v1;
+    use std::collections::HashMap;
+    use tokio::sync::mpsc;
+
+    fn http_np(
+        name: &str,
+        domains: Vec<&str>,
+        subdomain: Option<&str>,
+        group: Option<&str>,
+        group_key: Option<&str>,
+    ) -> msg::NewProxy {
+        msg::NewProxy {
+            proxy_name: name.to_string(),
+            proxy_type: "http".to_string(),
+            use_encryption: None,
+            use_compression: None,
+            group: group.map(str::to_string),
+            group_key: group_key.map(str::to_string),
+            local_str: None,
+            remote_port: None,
+            sk: None,
+            custom_domains: if domains.is_empty() {
+                None
+            } else {
+                Some(domains.into_iter().map(str::to_string).collect())
+            },
+            subdomain: subdomain.map(str::to_string),
+            locations: None,
+            http_user: None,
+            http_pwd: None,
+            host_header_rewrite: None,
+            headers: None,
+            response_headers: None,
+            route_by_http_user: None,
+            allow_users: None,
+            bandwidth_limit: None,
+            bandwidth_limit_mode: None,
+            annotations: None,
+            metas: None,
+            multiplexer: None,
+            virtual_net: None,
+            proxy_protocol_version: None,
+            advertise_subnet: None,
+            vnet_ip: None,
+            vnet_netmask: None,
+            vnet_mtu: None,
+        }
+    }
+
+    async fn decode_resp_err(buf: &[u8]) -> Option<String> {
+        let mut cursor = std::io::Cursor::new(buf);
+        match read_msg_v1(&mut cursor).await.expect("NewProxyResp frame") {
+            FrpMessage::NewProxyResp(r) => r.error,
+            other => panic!("expected NewProxyResp, got type {}", other.v1_type_byte()),
+        }
+    }
+
+    #[tokio::test]
+    async fn http_group_trailing_dot_joins_same_group_and_rejects_key_mismatch_and_conflicts() {
+        let mut state = crate::control::proxy_ops::unregister_generation_tests::test_state();
+        Arc::get_mut(&mut state).unwrap().sub_domain_host = "sub.example.com".to_string();
+        let (itx, _irx) = mpsc::channel(16);
+        let mut handles = HashMap::new();
+        let mut udp_sockets = HashMap::new();
+
+        // 1. Two HTTP proxies in the SAME group + group_key registering
+        // "g.example.com." and "g.example.com" succeed as same-group members.
+        let mut w = Vec::new();
+        assert!(
+            crate::control::proxy_ops::handle_new_proxy(
+                http_np("p1", vec!["g.example.com."], None, Some("lb"), Some("k1")),
+                "run-1",
+                1,
+                &state,
+                &mut w,
+                &itx,
+                &mut handles,
+                &mut udp_sockets,
+                false,
+            )
+            .await
+        );
+        assert_eq!(decode_resp_err(&w).await, None);
+
+        w.clear();
+        assert!(
+            crate::control::proxy_ops::handle_new_proxy(
+                http_np("p2", vec!["g.example.com"], None, Some("lb"), Some("k1")),
+                "run-2",
+                2,
+                &state,
+                &mut w,
+                &itx,
+                &mut handles,
+                &mut udp_sockets,
+                false,
+            )
+            .await
+        );
+        assert_eq!(decode_resp_err(&w).await, None);
+
+        assert_eq!(
+            state
+                .http_group_ctl
+                .choose_endpoint("lb", false)
+                .await
+                .as_deref(),
+            Some("p1")
+        );
+        assert_eq!(
+            state
+                .http_group_ctl
+                .choose_endpoint("lb", false)
+                .await
+                .as_deref(),
+            Some("p2")
+        );
+        for host in ["g.example.com", "g.example.com."] {
+            let route = state
+                .vhost_manager
+                .lookup_combined(host, "/", "", "http")
+                .await
+                .expect("shared group route must match both bare and trailing-dot host");
+            assert_eq!(route.group.as_ref(), "lb");
+        }
+
+        // 2. Mismatched group_key on either normalized spelling is rejected.
+        for bad_dom in ["g.example.com", "g.example.com."] {
+            w.clear();
+            assert!(
+                !crate::control::proxy_ops::handle_new_proxy(
+                    http_np("p-bad-key", vec![bad_dom], None, Some("lb"), Some("wrong")),
+                    "run-3",
+                    3,
+                    &state,
+                    &mut w,
+                    &itx,
+                    &mut handles,
+                    &mut udp_sockets,
+                    false,
+                )
+                .await
+            );
+            assert_eq!(
+                decode_resp_err(&w).await.as_deref(),
+                Some("group auth failed")
+            );
+        }
+
+        // 3. Non-group HTTP proxy on "g.example.com" conflicts with the group's
+        // normalized "g.example.com." route, and vice versa (group joining a
+        // domain owned by a non-group trailing-dot proxy is rejected & rolled back).
+        w.clear();
+        assert!(
+            !crate::control::proxy_ops::handle_new_proxy(
+                http_np("non-grp-conflict", vec!["g.example.com"], None, None, None),
+                "run-4",
+                4,
+                &state,
+                &mut w,
+                &itx,
+                &mut handles,
+                &mut udp_sockets,
+                false,
+            )
+            .await
+        );
+        assert!(decode_resp_err(&w).await.is_some());
+
+        w.clear();
+        assert!(
+            crate::control::proxy_ops::handle_new_proxy(
+                http_np("solo-dot", vec!["solo.example.com."], None, None, None),
+                "run-5",
+                5,
+                &state,
+                &mut w,
+                &itx,
+                &mut handles,
+                &mut udp_sockets,
+                false,
+            )
+            .await
+        );
+        w.clear();
+        assert!(
+            !crate::control::proxy_ops::handle_new_proxy(
+                http_np(
+                    "grp-vs-solo",
+                    vec!["solo.example.com"],
+                    None,
+                    Some("lb2"),
+                    Some("k2"),
+                ),
+                "run-6",
+                6,
+                &state,
+                &mut w,
+                &itx,
+                &mut handles,
+                &mut udp_sockets,
+                false,
+            )
+            .await
+        );
+        assert!(decode_resp_err(&w).await.is_some());
+        assert_eq!(
+            state.http_group_ctl.choose_endpoint("lb2", false).await,
+            None,
+            "conflicting first-member registration must roll back the empty HTTP group"
+        );
+
+        // 4. Repeat-domain within one HTTP group proxy ("rep.example.com." +
+        // "rep.example.com") normalizes both to "rep.example.com" and rejects
+        // with Go's repeated-pair diagnostic instead of generic params-invalid.
+        w.clear();
+        assert!(
+            !register_http_vhost(
+                &state,
+                &http_np(
+                    "repeat-pair",
+                    vec!["rep.example.com.", "rep.example.com"],
+                    None,
+                    Some("lb3"),
+                    Some("k3"),
+                ),
+                "run-7",
+                0,
+                &mut w,
+                false,
+            )
+            .await
+        );
+        let err = decode_resp_err(&w).await.expect("repeat pair must reject");
+        assert!(
+            err.contains("repeats the (custom_domain, location) pair"),
+            "expected repeated-pair error after trailing-dot normalization, got: {err}"
+        );
+    }
+}

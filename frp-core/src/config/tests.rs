@@ -17158,4 +17158,31 @@ timeoutSeconds = -1
         err.contains("invalid httpPlugins[0].timeoutSeconds, must be non-negative"),
         "expected Go validation error, got: {err}"
     );
+
+    // 6. Calling `complete()` BEFORE `validate_server_config()` preserves
+    // negative `timeoutSeconds = -1` so validation still rejects it.
+    let mut cfg = ServerConfig {
+        http_plugins: vec![crate::config::HttpPluginConfig {
+            name: "hook-neg-direct".into(),
+            addr: "127.0.0.1:4000".into(),
+            path: "/handler".into(),
+            ops: vec!["Login".into()],
+            timeout_seconds: Some(-1),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    cfg.complete();
+    assert_eq!(
+        cfg.http_plugins[0].timeout_seconds,
+        Some(-1),
+        "complete() must preserve negative timeout_seconds instead of overwriting with 30"
+    );
+    let err = super::loader::validate_server_config(&mut cfg).expect_err(
+        "validate_server_config after complete() must still reject timeoutSeconds = -1",
+    );
+    assert!(
+        err.contains("invalid httpPlugins[0].timeoutSeconds, must be non-negative"),
+        "expected Go validation error after complete(), got: {err}"
+    );
 }

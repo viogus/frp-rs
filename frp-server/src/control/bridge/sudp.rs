@@ -2,6 +2,158 @@
 
 use super::*;
 
+const SUDP_TRAFFIC_REPORT_EVERY: u32 = 64;
+const SUDP_TRAFFIC_FLUSH_BYTES: u64 = 1024 * 1024;
+
+pub(super) struct SudpMetricAccumulator<'a> {
+    metrics: &'a frp_core::metrics::ProxyMetrics,
+    is_in: bool,
+    pending_bytes: u64,
+    pending_pkts: u32,
+    last_flush_secs: u64,
+    flush_deadline: Option<tokio::time::Instant>,
+}
+
+impl<'a> SudpMetricAccumulator<'a> {
+    pub(super) fn new(metrics: &'a frp_core::metrics::ProxyMetrics, is_in: bool) -> Self {
+        Self {
+            metrics,
+            is_in,
+            pending_bytes: 0,
+            pending_pkts: 0,
+            last_flush_secs: frp_core::metrics::coarse_mono_secs(),
+            flush_deadline: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_at(
+        metrics: &'a frp_core::metrics::ProxyMetrics,
+        is_in: bool,
+        now_secs: u64,
+    ) -> Self {
+        Self {
+            metrics,
+            is_in,
+            pending_bytes: 0,
+            pending_pkts: 0,
+            last_flush_secs: now_secs,
+            flush_deadline: None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn flush_deadline(&self) -> Option<tokio::time::Instant> {
+        self.flush_deadline
+    }
+
+    #[inline]
+    pub(super) fn record_packet(&mut self, bytes: u64) {
+        if bytes == 0 {
+            self.flush_if_due();
+            return;
+        }
+        let was_empty = self.pending_bytes == 0;
+        self.pending_bytes = self.pending_bytes.saturating_add(bytes);
+        self.pending_pkts += 1;
+        let now_secs = frp_core::metrics::coarse_mono_secs();
+        if self.pending_pkts >= SUDP_TRAFFIC_REPORT_EVERY
+            || self.pending_bytes >= SUDP_TRAFFIC_FLUSH_BYTES
+            || now_secs.saturating_sub(self.last_flush_secs)
+                >= frp_core::metrics::METRICS_FLUSH_INTERVAL_SECS
+        {
+            self.flush_at(now_secs);
+        } else if was_empty {
+            self.flush_deadline = Some(
+                tokio::time::Instant::now()
+                    + std::time::Duration::from_secs(
+                        frp_core::metrics::METRICS_FLUSH_INTERVAL_SECS,
+                    ),
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn record_packet_at(&mut self, bytes: u64, now_secs: u64) {
+        if bytes == 0 {
+            self.flush_if_due_at(now_secs);
+            return;
+        }
+        let was_empty = self.pending_bytes == 0;
+        self.pending_bytes = self.pending_bytes.saturating_add(bytes);
+        self.pending_pkts += 1;
+        if self.pending_pkts >= SUDP_TRAFFIC_REPORT_EVERY
+            || self.pending_bytes >= SUDP_TRAFFIC_FLUSH_BYTES
+            || now_secs.saturating_sub(self.last_flush_secs)
+                >= frp_core::metrics::METRICS_FLUSH_INTERVAL_SECS
+        {
+            self.flush_at(now_secs);
+        } else if was_empty {
+            self.flush_deadline = Some(
+                tokio::time::Instant::now()
+                    + std::time::Duration::from_secs(
+                        frp_core::metrics::METRICS_FLUSH_INTERVAL_SECS,
+                    ),
+            );
+        }
+    }
+
+    #[inline]
+    pub(super) fn flush_if_due(&mut self) {
+        self.flush_if_due_at(frp_core::metrics::coarse_mono_secs());
+    }
+
+    #[inline]
+    pub(super) fn flush_if_due_at(&mut self, now_secs: u64) {
+        if self.pending_bytes == 0 {
+            return;
+        }
+        if now_secs.saturating_sub(self.last_flush_secs)
+            >= frp_core::metrics::METRICS_FLUSH_INTERVAL_SECS
+        {
+            self.flush_at(now_secs);
+        }
+    }
+
+    #[inline]
+    pub(super) fn flush(&mut self) {
+        if self.pending_bytes == 0 {
+            return;
+        }
+        self.flush_at(frp_core::metrics::coarse_mono_secs());
+    }
+
+    #[inline]
+    fn flush_at(&mut self, now_secs: u64) {
+        let delta = std::mem::take(&mut self.pending_bytes);
+        self.pending_pkts = 0;
+        self.last_flush_secs = now_secs;
+        self.flush_deadline = None;
+        if delta > 0 {
+            if self.is_in {
+                self.metrics.record_traffic(delta, 0);
+            } else {
+                self.metrics.record_traffic(0, delta);
+            }
+        }
+    }
+}
+
+impl Drop for SudpMetricAccumulator<'_> {
+    fn drop(&mut self) {
+        let delta = std::mem::take(&mut self.pending_bytes);
+        self.pending_pkts = 0;
+        self.flush_deadline = None;
+        if delta > 0 {
+            if self.is_in {
+                self.metrics.record_traffic(delta, 0);
+            } else {
+                self.metrics.record_traffic(0, delta);
+            }
+        }
+    }
+}
+
 /// Message-level SUDP bridge (Go frp v0.71.0 `joinSUDPMessageBridge`).
 ///
 /// Used when the visitor segment and the provider segment negotiate
@@ -88,93 +240,9 @@ pub(super) async fn run_sudp_message_bridge(
     // Direction 1: visitor → provider. Ping is dropped (Go
     // bridgeSUDPVisitorToProxy). Traffic is accumulated locally and flushed
     // to metrics every 64 packets, >= 1 MiB, or >= 5s (coarse monotonic clock
-    // during active traffic + 5s idle flush timer when pending > 0), and
+    // on packets/pings + anchored 5s deadline timer when pending > 0), and
     // unconditionally via Drop on cancellation/teardown so live counters never
     // freeze at 0 and aborted tasks never lose relayed bytes.
-    const SUDP_TRAFFIC_REPORT_EVERY: u32 = 64;
-    const SUDP_TRAFFIC_FLUSH_BYTES: u64 = 1024 * 1024;
-
-    struct SudpMetricAccumulator<'a> {
-        metrics: &'a frp_core::metrics::ProxyMetrics,
-        is_in: bool,
-        pending_bytes: u64,
-        pending_pkts: u32,
-        last_flush_secs: u64,
-    }
-
-    impl<'a> SudpMetricAccumulator<'a> {
-        fn new(metrics: &'a frp_core::metrics::ProxyMetrics, is_in: bool) -> Self {
-            Self {
-                metrics,
-                is_in,
-                pending_bytes: 0,
-                pending_pkts: 0,
-                last_flush_secs: frp_core::metrics::coarse_mono_secs(),
-            }
-        }
-
-        #[inline]
-        fn pending_bytes(&self) -> u64 {
-            self.pending_bytes
-        }
-
-        #[inline]
-        fn record_packet(&mut self, bytes: u64) {
-            if bytes == 0 {
-                return;
-            }
-            self.pending_bytes = self.pending_bytes.saturating_add(bytes);
-            self.pending_pkts += 1;
-            let now_secs = frp_core::metrics::coarse_mono_secs();
-            if self.pending_pkts >= SUDP_TRAFFIC_REPORT_EVERY
-                || self.pending_bytes >= SUDP_TRAFFIC_FLUSH_BYTES
-                || now_secs.saturating_sub(self.last_flush_secs)
-                    >= frp_core::metrics::METRICS_FLUSH_INTERVAL_SECS
-            {
-                self.flush_at(now_secs);
-            }
-        }
-
-        #[inline]
-        fn flush(&mut self) {
-            if self.pending_bytes == 0 {
-                return;
-            }
-            self.flush_at(frp_core::metrics::coarse_mono_secs());
-        }
-
-        #[inline]
-        fn flush_at(&mut self, now_secs: u64) {
-            let delta = std::mem::take(&mut self.pending_bytes);
-            self.pending_pkts = 0;
-            self.last_flush_secs = now_secs;
-            if delta > 0 {
-                if self.is_in {
-                    self.metrics.record_traffic(delta, 0);
-                } else {
-                    self.metrics.record_traffic(0, delta);
-                }
-            }
-        }
-    }
-
-    impl Drop for SudpMetricAccumulator<'_> {
-        fn drop(&mut self) {
-            let delta = std::mem::take(&mut self.pending_bytes);
-            self.pending_pkts = 0;
-            if delta > 0 {
-                if self.is_in {
-                    self.metrics.record_traffic(delta, 0);
-                } else {
-                    self.metrics.record_traffic(0, delta);
-                }
-            }
-        }
-    }
-
-    let flush_interval =
-        std::time::Duration::from_secs(frp_core::metrics::METRICS_FLUSH_INTERVAL_SECS);
-
     let visitor_to_provider = async {
         // Reusable payload buffer for the V2 UDP read path.
         let mut scratch: Vec<u8> = Vec::new();
@@ -191,17 +259,18 @@ pub(super) async fn run_sudp_message_bridge(
                         read_msg_v1(&mut v_r).await
                     }
                 };
-                if acc.pending_bytes() == 0 {
-                    read_fut.await
-                } else {
+                if let Some(deadline) = acc.flush_deadline() {
                     tokio::pin!(read_fut);
                     tokio::select! {
-                        res = &mut read_fut => res,
-                        () = tokio::time::sleep(flush_interval) => {
+                        biased;
+                        () = tokio::time::sleep_until(deadline) => {
                             acc.flush();
                             read_fut.await
                         }
+                        res = &mut read_fut => res,
                     }
+                } else {
+                    read_fut.await
                 }
             };
             let msg = match read {
@@ -219,7 +288,10 @@ pub(super) async fn run_sudp_message_bridge(
             let pkt_len = match &msg {
                 FrpMessage::UDPPacket(pkt) => pkt.content.len() as u64,
                 FrpMessage::Ping(_) | FrpMessage::Pong(_) => {
-                    // Go drops SUDP pings on the visitor→proxy leg.
+                    // Go drops SUDP pings on the visitor→proxy leg; check
+                    // whether the 5s coarse-clock flush window has elapsed so
+                    // sub-5s ping-only periods still flush accumulated bytes.
+                    acc.flush_if_due();
                     continue;
                 }
                 other => {
@@ -278,17 +350,18 @@ pub(super) async fn run_sudp_message_bridge(
                         read_msg_v1(&mut w_r).await
                     }
                 };
-                if acc.pending_bytes() == 0 {
-                    read_fut.await
-                } else {
+                if let Some(deadline) = acc.flush_deadline() {
                     tokio::pin!(read_fut);
                     tokio::select! {
-                        res = &mut read_fut => res,
-                        () = tokio::time::sleep(flush_interval) => {
+                        biased;
+                        () = tokio::time::sleep_until(deadline) => {
                             acc.flush();
                             read_fut.await
                         }
+                        res = &mut read_fut => res,
                     }
+                } else {
+                    read_fut.await
                 }
             };
             let msg = match read {
@@ -307,13 +380,16 @@ pub(super) async fn run_sudp_message_bridge(
                 FrpMessage::UDPPacket(pkt) => pkt.content.len() as u64,
                 FrpMessage::Ping(_) => {
                     // Go forwards SUDP pings provider→visitor
-                    // (bridgeSUDPProxyToVisitor).
+                    // (bridgeSUDPProxyToVisitor); flush due traffic metrics on
+                    // heartbeat frames when no payload bytes are recorded.
+                    acc.flush_if_due();
                     0
                 }
                 FrpMessage::Pong(_) => {
                     // Pong is never forwarded (Go has no Pong in this
                     // direction; frp-rs data planes treat Ping/Pong as
                     // keepalive and ignore them).
+                    acc.flush_if_due();
                     continue;
                 }
                 other => {
