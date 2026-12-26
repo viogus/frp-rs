@@ -596,7 +596,7 @@ impl Service {
                 .map_err(|e| ConstructError::auth(format!("invalid auth.tokenSource: {e}")))?;
             frp_core::auth::validate_token_source_unsafe(source, &unsafe_features)
                 .map_err(ConstructError::auth)?;
-            source.resolve().map_err(|e| {
+            source.resolve_async().await.map_err(|e| {
                 ConstructError::auth(format!("failed to resolve auth.tokenSource: {e}"))
             })?
         } else {
@@ -749,7 +749,7 @@ impl Service {
                         tcp_mux_keepalive_timeout: cfg.tcp_mux_keepalive_timeout,
                         proxy_url: opt_if_empty!(cfg.proxy_url.clone()),
                         dns_server: opt_if_empty!(cfg.dns_server.clone()),
-                        dial_timeout_secs: cfg.dial_server_timeout.max(1) as u64,
+                        dial_timeout_secs: cfg.dial_server_timeout.max(0) as u64,
                         keepalive_secs: cfg.dial_server_keepalive.max(0) as u64,
                         connect_bind_addr: opt_if_empty!(cfg.connect_server_local_ip.clone()),
                         disable_custom_tls_first_byte: cfg.disable_custom_tls_first_byte,

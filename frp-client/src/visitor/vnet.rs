@@ -511,7 +511,9 @@ pub(crate) async fn run_virtual_net_visitor(config: VirtualNetVisitorConfig) {
             Some(user.as_str()).filter(|s| !s.is_empty()),
             Some(run_id.as_str()).filter(|s| !s.is_empty()),
         );
-        if let Err(e) = server_conn.write_v1_frame(&nvc).await {
+        if let Err(e) =
+            write_visitor_conn_handshake(&mut server_conn, false, &nvc, dial_timeout_secs).await
+        {
             warn!(visitor_name = %name, error = %e, "Virtual net visitor '{}': send NewVisitorConn failed: {}", name, e);
             if wait_after_virtual_net_error(&name, &shutdown, &cancel, &mut consecutive_errors)
                 .await
@@ -522,10 +524,10 @@ pub(crate) async fn run_virtual_net_visitor(config: VirtualNetVisitorConfig) {
         }
         debug!(visitor_name = %name, sn = %server_name, "Virtual net visitor '{}': sent NewVisitorConn for '{}'", name, server_name);
 
-        // Bound the response wait (mirrors read_start_work_conn_with_timeout
-        // in work_conn.rs): a silent server must not pin the tunnel connect —
-        // fail over to the reconnect backoff instead.
-        let resp_timeout = Duration::from_secs(dial_timeout_secs.max(1));
+        // Bound the response wait (`#5706` preserves a 10s read timeout when
+        // `dial_timeout_secs == 0`): a silent server must not pin the tunnel
+        // connect — fail over to the reconnect backoff instead.
+        let resp_timeout = visitor_response_read_timeout(dial_timeout_secs);
         match tokio::time::timeout(resp_timeout, server_conn.read_v1_frame()).await {
             Ok(Ok(FrpMessage::NewVisitorConnResp(resp))) => {
                 if let Some(err) = resp.error {

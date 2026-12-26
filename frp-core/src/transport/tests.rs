@@ -208,85 +208,116 @@ async fn test_socks5_reply_ipv6_bind_accepted_with_extra_drain() {
 }
 
 #[cfg(feature = "tls")]
-#[tokio::test]
-async fn tls_client_handshake_is_bounded_against_silent_acceptor() {
-    // Pin test for the client-side TLS handshake bound (Go frp leaves the
-    // client handshake unbounded — golib's DialContext WithTimeout covers
-    // the TCP connect only; frp-rs deliberately hardens, see
-    // TLS_HANDSHAKE_TIMEOUT).
+#[test]
+fn tls_client_handshake_is_bounded_against_silent_acceptor() {
+    // Pin test for production `dial_server` client-side TLS handshake bounds
+    // (`#5706` unified TCP/WSS TLS handshakes onto `DialOptions::dial_timeout_secs`).
     //
-    // A TCP peer that accepts and never writes: no ServerHello, no alert,
-    // no FIN. The bare `connector.connect(...)` future parks until the OS
-    // TCP timeout (minutes); the bounded helper must give up after the
-    // injected duration with io::ErrorKind::TimedOut.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let acceptor = tokio::spawn(async move {
-        let (mut sock, _) = listener.accept().await.unwrap();
-        // Read the ClientHello (keeps the server receive window open, so
-        // the client never observes a reset), then stay silent forever.
-        // Holding the socket open means EOF can never end the handshake —
-        // only a timeout can.
-        let mut buf = [0u8; 4096];
-        let _ = sock.read(&mut buf).await;
-        std::future::pending::<()>().await
-    });
-
-    // Both connector builds write the SINGLE-slot CONNECTOR_CACHE;
-    // serialize against cache_behavior (tls.rs), whose delta assertions
-    // flake when a foreign build evicts its entry mid-test. The guard is
-    // scoped to this sync region only (no .await under it — clippy
-    // 1.96 `held across an await point`).
+    // Serialize `CONNECTOR_CACHE` builds against `tls::tests::cache_behavior`
+    // around a local current-thread runtime so no `MutexGuard` spans `.await`.
     let _build_serial = crate::transport::tls::CONNECTOR_BUILD_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let connector = build_tls_connector_skip_verify(None, None, None, true, false).unwrap();
-    let server_name = || rustls::pki_types::ServerName::try_from("localhost").unwrap();
-    drop(_build_serial);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((mut sock, _)) = listener.accept().await {
+                // Drain the 0x17 head byte + ClientHello so the client never sees
+                // a reset, then hold the socket open silently forever.
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                held.push(sock);
+            }
+            std::future::pending::<()>().await
+        });
 
-    // Positive: the bounded helper returns TimedOut well under the
-    // injected 250ms deadline, not after the OS-level TCP timeout.
-    let started = std::time::Instant::now();
-    let err = connect_tls_with_timeout(
-        &connector,
-        server_name(),
-        tokio::net::TcpStream::connect(addr).await.unwrap(),
-        Duration::from_millis(250),
-    )
-    .await
-    .expect_err("silent TLS peer must time out");
-    let elapsed = started.elapsed();
-    assert_eq!(
-        err.kind(),
-        io::ErrorKind::TimedOut,
-        "expected TimedOut, got: {err}"
-    );
-    assert!(
-        elapsed < Duration::from_secs(5),
-        "bounded handshake should give up promptly, took {elapsed:?}"
-    );
+        // 1. Production `dial_server` over `TransportProtocol::Tcp` with TLS.
+        let started = std::time::Instant::now();
+        let tcp_opts = DialOptions {
+            server_addr: "127.0.0.1".into(),
+            server_port: addr.port(),
+            protocol: TransportProtocol::Tcp,
+            tls_enable: true,
+            tls_skip_verify: true,
+            dial_timeout_secs: 1,
+            ..Default::default()
+        };
+        let tcp_err = match tokio::time::timeout(Duration::from_secs(3), dial_server(&tcp_opts))
+            .await
+            .expect("TCP+TLS dial_server must honor 1s dial_timeout_secs")
+        {
+            Ok(_) => panic!("silent TLS peer must time out on TCP+TLS dial_server"),
+            Err(e) => e,
+        };
+        assert!(
+            tcp_err.to_string().contains("timeout"),
+            "expected dial timeout error for TCP+TLS, got: {tcp_err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "TCP+TLS dial_server should give up promptly, took {:?}",
+            started.elapsed()
+        );
 
-    // Negative control: the UNBOUNDED path (what the three connector call
-    // sites did pre-fix — plain `connector.connect(...).await`) is
-    // genuinely stuck against the same silent peer. If this ever
-    // completes, the pin is not exercising the stall it claims to guard.
-    let unbounded = connector.connect(
-        server_name(),
-        tokio::net::TcpStream::connect(addr).await.unwrap(),
-    );
-    tokio::pin!(unbounded);
-    let hung = tokio::select! {
-        _ = tokio::time::sleep(Duration::from_millis(300)) => true,
-        res = &mut unbounded => {
-            panic!("bare connector.connect completed against a silent peer: {res:?}")
+        // 2. Production `dial_server` over `TransportProtocol::Wss` with TLS.
+        #[cfg(feature = "websocket")]
+        {
+            let wss_started = std::time::Instant::now();
+            let wss_opts = DialOptions {
+                server_addr: "127.0.0.1".into(),
+                server_port: addr.port(),
+                protocol: TransportProtocol::Wss,
+                tls_enable: true,
+                tls_skip_verify: true,
+                dial_timeout_secs: 1,
+                ..Default::default()
+            };
+            let wss_err = match tokio::time::timeout(Duration::from_secs(3), dial_server(&wss_opts))
+                .await
+                .expect("WSS dial_server must honor 1s dial_timeout_secs")
+            {
+                Ok(_) => panic!("silent TLS peer must time out on WSS dial_server"),
+                Err(e) => e,
+            };
+            assert!(
+                wss_err.to_string().contains("timeout"),
+                "expected dial timeout error for WSS, got: {wss_err}"
+            );
+            assert!(
+                wss_started.elapsed() < Duration::from_secs(3),
+                "WSS dial_server should give up promptly, took {:?}",
+                wss_started.elapsed()
+            );
         }
-    };
-    assert!(
-        hung,
-        "bare TLS connect must hang on a silent peer (proves the bound is load-bearing)"
-    );
 
-    acceptor.abort();
+        // Negative control: bare `connector.connect(...)` without `dial_server`'s
+        // deadline genuinely stalls against the same silent peer.
+        let connector = build_tls_connector_skip_verify(None, None, None, true, false).unwrap();
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let unbounded = connector.connect(
+            server_name,
+            tokio::net::TcpStream::connect(addr).await.unwrap(),
+        );
+        tokio::pin!(unbounded);
+        let hung = tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(300)) => true,
+            res = &mut unbounded => {
+                panic!("bare connector.connect completed against a silent peer: {res:?}")
+            }
+        };
+        assert!(
+            hung,
+            "bare TLS connect must hang on a silent peer (proves the bound is load-bearing)"
+        );
+
+        acceptor.abort();
+    });
 }
 
 #[tokio::test]
@@ -801,7 +832,7 @@ fn test_parse_dns_response_malformed_never_panics() {
     // below is still parsed; the pointer target is never dereferenced.
     assert!(ok.is_ok(), "pointer is not followed; got: {ok:?}");
 }
-// `connect_ws_raw` is `#[cfg(feature = "websocket")]` (frp-core/src/transport/mod.rs:2521).
+// `connect_ws_raw` is `#[cfg(feature = "websocket")]` (frp-core/src/transport/mod.rs:2633).
 #[cfg(feature = "websocket")]
 #[tokio::test]
 async fn test_connect_ws_raw_rejects_accept_mismatch() {
@@ -903,4 +934,236 @@ async fn test_connect_ws_raw_rejects_missing_accept_header() {
         "expected missing-header error, got: {err}"
     );
     srv.await.unwrap();
+}
+
+#[cfg(feature = "tls")]
+#[test]
+fn dial_server_tls_handshake_respects_dial_timeout_budget_and_zero_disables() {
+    let _build_serial = crate::transport::tls::CONNECTOR_BUILD_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        // 1) `dial_timeout_secs = 1` bounds the TLS handshake after the `0x17`
+        //    head byte (must NOT wait 30s on TLS_HANDSHAKE_TIMEOUT).
+        let silent_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent_port = silent_listener.local_addr().unwrap().port();
+        let silent_srv = tokio::spawn(async move {
+            let (mut sock, _) = silent_listener.accept().await.unwrap();
+            let mut head = [0u8; 1];
+            sock.read_exact(&mut head).await.unwrap();
+            assert_eq!(head[0], FRP_TLS_HEAD_BYTE);
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            std::future::pending::<()>().await
+        });
+
+        let started = std::time::Instant::now();
+        let opts_1s = DialOptions {
+            server_addr: "127.0.0.1".into(),
+            server_port: silent_port,
+            tls_enable: true,
+            tls_skip_verify: true,
+            dial_timeout_secs: 1,
+            ..Default::default()
+        };
+        let res = tokio::time::timeout(Duration::from_millis(2500), dial_server(&opts_1s))
+            .await
+            .expect(
+                "dial_server TLS handshake must honor 1s dial_timeout_secs (< 2.5s), not wait 30s",
+            );
+        assert!(res.is_err(), "silent TLS peer must fail dial_server");
+        assert!(
+            started.elapsed() < Duration::from_millis(2500),
+            "elapsed {:?} exceeded 2.5s bound",
+            started.elapsed()
+        );
+        silent_srv.abort();
+
+        // 2) `dial_timeout_secs = 0` disables the dial/TLS deadline (neither
+        //    failing at 0ms in connect_direct_any nor clamping to 1s), and
+        // 3) `dial_timeout_secs = u64::MAX` uses checked_add without Instant overflow.
+        let tls_cfg = std::sync::Arc::new(generate_self_signed_tls_config().unwrap());
+        let acceptor = tokio_rustls::TlsAcceptor::from(tls_cfg);
+        let delayed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let delayed_port = delayed_listener.local_addr().unwrap().port();
+        let delayed_srv = tokio::spawn(async move {
+            for delay_ms in [1200u64, 10u64] {
+                let (mut sock, _) = delayed_listener.accept().await.unwrap();
+                let mut head = [0u8; 1];
+                sock.read_exact(&mut head).await.unwrap();
+                assert_eq!(head[0], FRP_TLS_HEAD_BYTE);
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                let _tls = acceptor.accept(sock).await.expect("server TLS accept");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+
+        let opts_zero = DialOptions {
+            server_addr: "127.0.0.1".into(),
+            server_port: delayed_port,
+            tls_enable: true,
+            tls_skip_verify: true,
+            dial_timeout_secs: 0,
+            ..Default::default()
+        };
+        let _io_zero = tokio::time::timeout(Duration::from_secs(5), dial_server(&opts_zero))
+            .await
+            .expect("zero dial_timeout_secs test hung")
+            .expect("dial_timeout_secs = 0 must disable dial/TLS timeout and survive 1.2s delay");
+
+        let opts_max = DialOptions {
+            server_addr: "127.0.0.1".into(),
+            server_port: delayed_port,
+            tls_enable: true,
+            tls_skip_verify: true,
+            dial_timeout_secs: u64::MAX,
+            ..Default::default()
+        };
+        let _io_max = tokio::time::timeout(Duration::from_secs(5), dial_server(&opts_max))
+            .await
+            .expect("u64::MAX dial_timeout_secs test hung")
+            .expect("dial_timeout_secs = u64::MAX must not overflow Instant");
+
+        delayed_srv.await.unwrap();
+    });
+}
+
+#[cfg(feature = "websocket")]
+#[tokio::test]
+async fn dial_server_ws_upgrade_respects_dial_timeout_budget() {
+    // 1) `dial_timeout_secs = 1` bounds the WebSocket HTTP 101 upgrade response
+    //    (must NOT wait 10s on hardcoded connect_ws_raw timeout).
+    let silent_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent_port = silent_listener.local_addr().unwrap().port();
+    let silent_srv = tokio::spawn(async move {
+        let (mut sock, _) = silent_listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = sock.read(&mut buf).await;
+        std::future::pending::<()>().await
+    });
+
+    let started = std::time::Instant::now();
+    let opts_1s = DialOptions {
+        server_addr: "127.0.0.1".into(),
+        server_port: silent_port,
+        protocol: TransportProtocol::WebSocket,
+        dial_timeout_secs: 1,
+        ..Default::default()
+    };
+    let res = tokio::time::timeout(Duration::from_millis(2500), dial_server(&opts_1s))
+        .await
+        .expect("dial_server WS upgrade must honor 1s dial_timeout_secs (< 2.5s), not wait 10s");
+    assert!(res.is_err(), "stalled WS peer must fail dial_server");
+    assert!(
+        started.elapsed() < Duration::from_millis(2500),
+        "elapsed {:?} exceeded 2.5s bound",
+        started.elapsed()
+    );
+    silent_srv.abort();
+
+    // 2) `dial_timeout_secs = 0` disables the WS upgrade deadline too.
+    let delayed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let delayed_port = delayed_listener.local_addr().unwrap().port();
+    let delayed_srv = tokio::spawn(async move {
+        let (sock, _) = delayed_listener.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let _ws = accept_websocket(IoStream::Tcp(sock))
+            .await
+            .expect("accept WS after 1.2s delay");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    });
+    let opts_zero = DialOptions {
+        server_addr: "127.0.0.1".into(),
+        server_port: delayed_port,
+        protocol: TransportProtocol::WebSocket,
+        dial_timeout_secs: 0,
+        ..Default::default()
+    };
+    let _io_zero = tokio::time::timeout(Duration::from_secs(5), dial_server(&opts_zero))
+        .await
+        .expect("zero WS dial_timeout_secs hung")
+        .expect("dial_timeout_secs = 0 must disable WS dial timeout and survive 1.2s delay");
+    delayed_srv.await.unwrap();
+}
+
+#[cfg(feature = "quic")]
+#[tokio::test]
+async fn dial_server_quic_shares_single_deadline_across_dns_and_handshake() {
+    // Unresponsive UDP peer so QUIC handshake waits until the dial deadline.
+    let silent_quic_peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let quic_port = silent_quic_peer.local_addr().unwrap().port();
+
+    // Mock DNS server delays 1.3s before answering 127.0.0.1. Under a unified
+    // 2s `dial_timeout_secs` budget, DNS (1.3s) + QUIC handshake (remaining
+    // ~0.7s) must time out around ~2.0s total — NOT restart a fresh 2s QUIC
+    // dial budget after DNS (~3.3s total).
+    let dns_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dns_addr = dns_sock.local_addr().unwrap();
+    let dns_srv = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        let mut requests = Vec::new();
+        for _ in 0..2 {
+            if let Ok(Ok((n, peer))) =
+                tokio::time::timeout(Duration::from_millis(500), dns_sock.recv_from(&mut buf)).await
+            {
+                requests.push((buf[..n].to_vec(), peer));
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        for (req, peer) in requests {
+            let n = req.len();
+            let txid = [req[0], req[1]];
+            let qtype = u16::from_be_bytes([req[n - 4], req[n - 3]]);
+            let mut resp = Vec::new();
+            resp.extend_from_slice(&txid);
+            resp.extend_from_slice(&[0x81, 0x80]);
+            resp.extend_from_slice(&[0x00, 0x01]);
+            if qtype == DNS_QTYPE_A {
+                resp.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x00, 0x00]);
+                resp.extend_from_slice(&req[12..n - 4]);
+                resp.extend_from_slice(&qtype.to_be_bytes());
+                resp.extend_from_slice(&[0x00, 0x01]);
+                resp.extend_from_slice(&[0xC0, 0x0C]);
+                resp.extend_from_slice(&qtype.to_be_bytes());
+                resp.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04]);
+                resp.extend_from_slice(&[127, 0, 0, 1]);
+            } else {
+                resp.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+                resp.extend_from_slice(&req[12..n - 4]);
+                resp.extend_from_slice(&qtype.to_be_bytes());
+                resp.extend_from_slice(&[0x00, 0x01]);
+            }
+            let _ = dns_sock.send_to(&resp, peer).await;
+        }
+    });
+
+    let opts = DialOptions {
+        server_addr: "quic-deadline.example.invalid".into(),
+        server_port: quic_port,
+        protocol: TransportProtocol::Quic,
+        dns_server: Some(dns_addr.to_string()),
+        tls_skip_verify: true,
+        dial_timeout_secs: 2,
+        ..Default::default()
+    };
+
+    let started = std::time::Instant::now();
+    let res = tokio::time::timeout(Duration::from_millis(2900), dial_server(&opts))
+        .await
+        .expect(
+            "QUIC dial_server must share single 2s deadline across 1.3s DNS + QUIC handshake (< 2.9s), not reset to 1.3s + 2s = 3.3s",
+        );
+    assert!(res.is_err(), "unresponsive QUIC peer must fail dial_server");
+    assert!(
+        started.elapsed() < Duration::from_millis(2900),
+        "elapsed {:?} exceeded shared 2s deadline bound",
+        started.elapsed()
+    );
+
+    let _ = dns_srv.await;
+    drop(silent_quic_peer);
 }

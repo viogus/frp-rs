@@ -436,6 +436,38 @@ fn start_work_conn_timeout(dial_timeout_secs: u64) -> Duration {
     Duration::from_secs(dial_timeout_secs.max(1))
 }
 
+/// Write the work-connection handshake (`[write_v2_magic + NewWorkConn]` in V2,
+/// or `[NewWorkConn + flush]` in V1) under one shared `dial_timeout_secs`
+/// deadline when `dial_timeout_secs > 0` (`None` when `== 0`, Go frp `#5706`).
+async fn write_new_work_conn_handshake(
+    work: &mut IoStream,
+    v2: bool,
+    nwc: &FrpMessage,
+    dial_timeout_secs: u64,
+) -> Result<(), frp_core::Error> {
+    let deadline = frp_core::transport::dial_deadline_from_secs(dial_timeout_secs);
+    let write_fut = async {
+        if v2 {
+            frp_core::protocol::write_v2_magic(work).await?;
+            work.write_v2_frame(nwc).await?;
+        } else {
+            work.write_v1_frame(nwc).await?;
+            work.flush().await.map_err(|e| {
+                frp_core::Error::Transport(format!("flush NewWorkConn: {e}").into())
+            })?;
+        }
+        Ok(())
+    };
+    match deadline {
+        Some(dl) => tokio::time::timeout_at(dl, write_fut).await.map_err(|_| {
+            frp_core::Error::Transport(
+                format!("NewWorkConn handshake write timeout ({dial_timeout_secs}s)").into(),
+            )
+        })?,
+        None => write_fut.await,
+    }
+}
+
 async fn read_start_work_conn_with_timeout(
     work: &mut IoStream,
     v2: bool,
@@ -803,23 +835,14 @@ async fn run_work_conn(cfg: WorkConnConfig) {
                 }
             }
         }
-        // Write V2 magic before NewWorkConn on work connection streams.
+        // Write V2 magic (when v2) + NewWorkConn under one shared
+        // `dial_timeout_secs` write budget when `dial_timeout_secs > 0`.
         // Both Go frp and Rust frp write V2 magic on yamux work conn
         // streams, matching Go frp's messageConnector.Connect() which
         // calls WriteMagicIfV2 before returning the stream.
-        if v2 {
-            if let Err(e) = frp_core::protocol::write_v2_magic(&mut work).await {
-                warn!(label = %label, error = %e, "Work conn {} failed to write V2 magic: {}", label, e);
-                return;
-            }
-        }
         let nwc = FrpMessage::NewWorkConn(nwc_msg);
-        let write_result = if v2 {
-            work.write_v2_frame(&nwc).await
-        } else {
-            work.write_v1_frame(&nwc).await
-        };
-        if let Err(e) = write_result {
+        if let Err(e) = write_new_work_conn_handshake(&mut work, v2, &nwc, dial_timeout_secs).await
+        {
             warn!(label = %label, error = %e, "Work conn {} failed to send NewWorkConn: {}", label, e);
             return;
         }
@@ -2214,5 +2237,72 @@ printf '%s' \"$2\"\n";
 
         drop(writer);
         assert_eq!(packet_reader.next_packet().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn work_conn_handshake_write_timeout_enforced_and_zero_disables() {
+        use tokio::io::AsyncReadExt;
+
+        // Contract check: `start_work_conn_timeout(0)` keeps its 1s read floor,
+        // while `handshake_write_timeout_from_secs(0)` is `None`.
+        assert_eq!(start_work_conn_timeout(0), Duration::from_secs(1));
+        assert_eq!(
+            frp_core::transport::handshake_write_timeout_from_secs(0),
+            None
+        );
+
+        let nwc = FrpMessage::NewWorkConn(msg::NewWorkConn {
+            run_id: Some("run-wc-budget".into()),
+            timestamp: Some(12345),
+            privilege_key: Some("deadbeef".into()),
+        });
+
+        // 1) `dial_timeout_secs = 1`: stalled 4-byte DuplexStream times out
+        //    [write_v2_magic + NewWorkConn] within < 2.5s (and V1 too).
+        for v2 in [true, false] {
+            let (client_dup, _held_peer) = tokio::io::duplex(4);
+            let mut stalled_work = IoStream::SshChannel(Box::new(client_dup));
+            let started = std::time::Instant::now();
+            let res = tokio::time::timeout(
+                Duration::from_millis(2500),
+                write_new_work_conn_handshake(&mut stalled_work, v2, &nwc, 1),
+            )
+            .await
+            .expect("NewWorkConn write timeout must fire within 2.5s");
+            assert!(
+                res.is_err(),
+                "stalled NewWorkConn write (v2={v2}) must fail"
+            );
+            assert!(
+                started.elapsed() < Duration::from_millis(2500),
+                "elapsed {:?}",
+                started.elapsed()
+            );
+        }
+
+        // 2) `dial_timeout_secs = 0` disables the write timeout (`None`), and
+        //    `u64::MAX` does not overflow `Instant`.
+        for secs in [0u64, u64::MAX] {
+            let delay_ms = if secs == 0 { 1200u64 } else { 10u64 };
+            let (client_dup, mut peer_dup) = tokio::io::duplex(4);
+            let mut work = IoStream::SshChannel(Box::new(client_dup));
+            let drain = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                let mut total = 0usize;
+                let mut buf = [0u8; 256];
+                while let Ok(n) = peer_dup.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                }
+                total
+            });
+            write_new_work_conn_handshake(&mut work, true, &nwc, secs)
+                .await
+                .expect("disabled or huge NewWorkConn write timeout must succeed once peer drains");
+            drop(work);
+            assert!(drain.await.unwrap() > frp_core::protocol::V2_MAGIC_LEN);
+        }
     }
 }

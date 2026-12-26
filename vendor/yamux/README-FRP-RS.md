@@ -392,8 +392,8 @@ sites under `tcp-mux`, and all four treat that as terminal:
 - the client driver (`frp-core/src/mux.rs:1625`/`:1630`) — same, inside a
   `select!` whose other branch is a synchronous single poll (never parks);
 - the XTCP P2P driver (`frp-core/src/xtcp_p2p.rs:1205`/`:1211`) — tick-bounded;
-- the XTCP tunnel driver (`frp-core/src/xtcp_session.rs:840`/`:993`, terminal at
-  `:1073`/`:1077`) — timeout-bounded.
+- the XTCP tunnel driver (`frp-core/src/xtcp_session.rs:848`/`:1001`, terminal at
+  `:1083`/`:1087`) — timeout-bounded.
 
 So a `Ready`-forever terminal state has no caller that can keep polling it.
 

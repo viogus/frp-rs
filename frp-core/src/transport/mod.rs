@@ -52,39 +52,32 @@ pub const FRP_TLS_HEAD_BYTE: u8 = 0x17;
 /// Go frp v0.69.1 clients may send this directly without the 0x17 prefix.
 pub const FRP_TLS_DIRECT_BYTE: u8 = 0x16;
 
-/// Client-side TLS handshake bound.
+/// Historical 30-second client-side TLS handshake bound, retained for public
+/// API compatibility.
 ///
-/// Deliberate Rust-only hardening: Go frp's client TLS handshake is
-/// UNBOUNDED — golib's `DialContext` `WithTimeout` covers the TCP connect
-/// only (`net.Dialer` returns once the socket is connected; the rustls
-/// handshake then waits for ServerHello with no deadline, and a silent or
-/// half-open peer parks the task + fd until the OS TCP timeout, minutes
-/// later). The frp-rs server already bounds TLS *accept* at 30s
-/// (`POST_HANDSHAKE_READ_TIMEOUT` family in frp-server); this const brings
-/// the client dial side to the same family. Same precedent as the SSH
-/// gateway per-IP throttle: a Rust-only hardening over Go semantics.
+/// Originally introduced as a Rust-only hardening because older Go frp left
+/// client TLS handshakes unbounded after TCP connect. Go frp `#5706` unified
+/// outbound client dials — including TCP, KCP, and WSS TLS handshakes in
+/// [`dial_server`] — onto one shared `DialOptions::dial_timeout_secs` deadline
+/// (`0` disables the deadline), so [`dial_server`] now honors
+/// `DialOptions::dial_timeout_secs` rather than this fixed 30s constant.
 pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// `TlsConnector::connect` bounded by `timeout`. Returns
-/// `io::ErrorKind::TimedOut` when the handshake does not complete in time
-/// (the underlying stream is dropped, closing the socket).
-#[cfg(feature = "tls")]
-async fn connect_tls_with_timeout<S>(
-    connector: &tokio_rustls::TlsConnector,
-    server_name: rustls::pki_types::ServerName<'static>,
-    stream: S,
-    timeout: Duration,
-) -> io::Result<tokio_rustls::client::TlsStream<S>>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    match tokio::time::timeout(timeout, connector.connect(server_name, stream)).await {
-        Ok(res) => res,
-        Err(_elapsed) => Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!("TLS handshake did not complete within {timeout:?}"),
-        )),
-    }
+/// Convert `dial_timeout_secs` into an optional handshake write timeout.
+///
+/// Mirrors Go frp `#5706`: `0` disables the deadline (`None`); positive values
+/// yield `Some(Duration::from_secs(secs))`.
+pub fn handshake_write_timeout_from_secs(secs: u64) -> Option<Duration> {
+    (secs > 0).then(|| Duration::from_secs(secs))
+}
+
+/// Compute an optional monotonic deadline from `dial_timeout_secs`.
+///
+/// `0` disables the deadline (`None`). Huge values that would overflow
+/// `Instant` degrade to `None` via `checked_add`.
+pub fn dial_deadline_from_secs(secs: u64) -> Option<tokio::time::Instant> {
+    handshake_write_timeout_from_secs(secs)
+        .and_then(|dur| tokio::time::Instant::now().checked_add(dur))
 }
 
 /// Result of peeking the first byte on the main accept port.
@@ -899,13 +892,24 @@ pub async fn resolve_host_with_dns(host: &str, dns_server: &str) -> Result<Strin
     let host_for_aaaa = host.to_string();
     let aaaa_task =
         tokio::spawn(async move { dns_query(&host_for_aaaa, dns_addr, DNS_QTYPE_AAAA).await });
+    struct AbortDnsTask<T>(Option<tokio::task::JoinHandle<T>>);
+    impl<T> Drop for AbortDnsTask<T> {
+        fn drop(&mut self) {
+            if let Some(ref handle) = self.0 {
+                handle.abort();
+            }
+        }
+    }
+    let mut aaaa_guard = AbortDnsTask(Some(aaaa_task));
     let a_result = dns_query(host, dns_addr, DNS_QTYPE_A).await;
     let resolved = match a_result {
-        Ok(ip) => {
-            aaaa_task.abort();
-            Ok(ip)
-        }
-        Err(a_err) => match aaaa_task.await {
+        Ok(ip) => Ok(ip),
+        Err(a_err) => match aaaa_guard
+            .0
+            .take()
+            .expect("aaaa_task initialized above")
+            .await
+        {
             Ok(Ok(ip)) => Ok(ip),
             _ => Err(a_err),
         },
@@ -1093,7 +1097,7 @@ async fn connect_direct(
     addr: &str,
     peer: std::net::SocketAddr,
     opts: &DialOptions,
-    timeout_budget: Duration,
+    timeout_budget: Option<Duration>,
 ) -> Result<tokio::net::TcpStream, crate::Error> {
     use tokio::net::TcpSocket;
     use tokio::time::timeout;
@@ -1116,10 +1120,16 @@ async fn connect_direct(
             .map_err(|e| crate::Error::Transport(format!("bind to {bind_ip}: {e}").into()))?;
     }
 
-    let stream = timeout(timeout_budget, socket.connect(peer))
-        .await
-        .map_err(|_| crate::Error::Transport(format!("dial timeout to {addr}").into()))?
-        .map_err(|e| crate::Error::Transport(format!("dial to {addr}: {e}").into()))?;
+    let stream = match timeout_budget {
+        Some(budget) => timeout(budget, socket.connect(peer))
+            .await
+            .map_err(|_| crate::Error::Transport(format!("dial timeout to {addr}").into()))?
+            .map_err(|e| crate::Error::Transport(format!("dial to {addr}: {e}").into()))?,
+        None => socket
+            .connect(peer)
+            .await
+            .map_err(|e| crate::Error::Transport(format!("dial to {addr}: {e}").into()))?,
+    };
 
     // Configure TCP keepalive after connection: idle time + probe
     // interval/retries via `set_keepalive` (same behavior as server-side
@@ -1158,21 +1168,24 @@ async fn connect_direct_any(
     addr: &str,
     peers: &[SocketAddr],
     opts: &DialOptions,
+    deadline: Option<tokio::time::Instant>,
 ) -> Result<(tokio::net::TcpStream, SocketAddr), crate::Error> {
     let ordered = resolve::dial_order(peers);
-    let now_start = tokio::time::Instant::now();
-    let deadline = now_start
-        .checked_add(Duration::from_secs(opts.dial_timeout_secs))
-        .unwrap_or_else(|| now_start + Duration::from_secs(3600));
     let mut first_error: Option<crate::Error> = None;
     for (index, peer) in ordered.iter().enumerate() {
-        let now = tokio::time::Instant::now();
-        let Some(attempt_deadline) =
-            resolve::partial_deadline(now, deadline, ordered.len() - index)
-        else {
-            break;
+        let attempt_budget = match deadline {
+            Some(dl) => {
+                let now = tokio::time::Instant::now();
+                let Some(attempt_deadline) =
+                    resolve::partial_deadline(now, dl, ordered.len() - index)
+                else {
+                    break;
+                };
+                Some(attempt_deadline.saturating_duration_since(now))
+            }
+            None => None,
         };
-        match connect_direct(addr, *peer, opts, attempt_deadline - now).await {
+        match connect_direct(addr, *peer, opts, attempt_budget).await {
             Ok(stream) => return Ok((stream, *peer)),
             Err(error) => {
                 first_error.get_or_insert(error);
@@ -1262,6 +1275,7 @@ pub fn set_send_recv_buffer(stream: &tokio::net::TcpStream, send_bytes: u32, rec
 /// Returns an IoStream that tunnels to `target_host:target_port` — an
 /// `IoStream::BufferedRead` when the CONNECT response read-ahead captured
 /// bytes past the headers.
+#[cfg(any(test, feature = "http-client"))]
 pub(crate) async fn connect_via_proxy(
     proxy_url: &str,
     target_host: &str,
@@ -1269,8 +1283,44 @@ pub(crate) async fn connect_via_proxy(
     dial_timeout_secs: u64,
     keepalive_secs: u64,
 ) -> Result<IoStream, crate::Error> {
+    connect_via_proxy_until(
+        proxy_url,
+        target_host,
+        target_port,
+        dial_deadline_from_secs(dial_timeout_secs),
+        keepalive_secs,
+    )
+    .await
+}
+
+async fn maybe_timeout_io<T, F>(
+    deadline: Option<tokio::time::Instant>,
+    fut: F,
+    timeout_msg: &str,
+    io_prefix: &str,
+) -> Result<T, crate::Error>
+where
+    F: std::future::Future<Output = io::Result<T>>,
+{
+    match deadline {
+        Some(dl) => tokio::time::timeout_at(dl, fut)
+            .await
+            .map_err(|_| crate::Error::Transport(timeout_msg.to_string().into()))?
+            .map_err(|e| crate::Error::Transport(format!("{io_prefix}: {e}").into())),
+        None => fut
+            .await
+            .map_err(|e| crate::Error::Transport(format!("{io_prefix}: {e}").into())),
+    }
+}
+
+async fn connect_via_proxy_until(
+    proxy_url: &str,
+    target_host: &str,
+    target_port: u16,
+    deadline: Option<tokio::time::Instant>,
+    keepalive_secs: u64,
+) -> Result<IoStream, crate::Error> {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-    use tokio::time::{timeout, Duration};
 
     let (scheme, auth, proxy_host, proxy_port) = parse_proxy_url(proxy_url)?;
     let proxy_addr = format!("{proxy_host}:{proxy_port}");
@@ -1278,13 +1328,13 @@ pub(crate) async fn connect_via_proxy(
         crate::Error::Transport(format!("invalid proxy address '{proxy_addr}': {e}").into())
     })?;
 
-    let mut stream = timeout(
-        Duration::from_secs(dial_timeout_secs),
+    let mut stream = maybe_timeout_io(
+        deadline,
         tokio::net::TcpStream::connect(proxy_peer),
+        &format!("proxy dial timeout to {proxy_addr}"),
+        &format!("proxy dial to {proxy_addr}"),
     )
-    .await
-    .map_err(|_| crate::Error::Transport(format!("proxy dial timeout to {proxy_addr}").into()))?
-    .map_err(|e| crate::Error::Transport(format!("proxy dial to {proxy_addr}: {e}").into()))?;
+    .await?;
 
     // Configure TCP keepalive and disable Nagle on the tunneled connection,
     // matching connect_direct (Go frp parity).
@@ -1305,13 +1355,16 @@ pub(crate) async fn connect_via_proxy(
             let connect_req = format!(
                 "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n{auth_header}\r\n"
             );
-            timeout(
-                Duration::from_secs(dial_timeout_secs),
-                stream.write_all(connect_req.as_bytes()),
+            maybe_timeout_io(
+                deadline,
+                async {
+                    stream.write_all(connect_req.as_bytes()).await?;
+                    stream.flush().await
+                },
+                "proxy CONNECT write timeout",
+                "proxy CONNECT write",
             )
-            .await
-            .map_err(|_| crate::Error::Transport("proxy CONNECT write timeout".into()))?
-            .map_err(|e| crate::Error::Transport(format!("proxy CONNECT write: {e}").into()))?;
+            .await?;
 
             let mut reader = BufReader::new(stream);
 
@@ -1322,13 +1375,13 @@ pub(crate) async fn connect_via_proxy(
 
             // Read status line with size limit
             let mut status_buf = Vec::new();
-            timeout(
-                Duration::from_secs(dial_timeout_secs),
+            maybe_timeout_io(
+                deadline,
                 reader.read_until(b'\n', &mut status_buf),
+                "proxy CONNECT read timeout",
+                "proxy CONNECT read",
             )
-            .await
-            .map_err(|_| crate::Error::Transport("proxy CONNECT read timeout".into()))?
-            .map_err(|e| crate::Error::Transport(format!("proxy CONNECT read: {e}").into()))?;
+            .await?;
 
             total_read += status_buf.len();
             if status_buf.len() > HTTP_PROXY_MAX_LINE {
@@ -1370,15 +1423,13 @@ pub(crate) async fn connect_via_proxy(
             // accepts both shapes).
             loop {
                 let mut line_buf = Vec::new();
-                timeout(
-                    Duration::from_secs(dial_timeout_secs),
+                maybe_timeout_io(
+                    deadline,
                     reader.read_until(b'\n', &mut line_buf),
+                    "proxy CONNECT headers timeout",
+                    "proxy CONNECT headers",
                 )
-                .await
-                .map_err(|_| crate::Error::Transport("proxy CONNECT headers timeout".into()))?
-                .map_err(|e| {
-                    crate::Error::Transport(format!("proxy CONNECT headers: {e}").into())
-                })?;
+                .await?;
 
                 total_read += line_buf.len();
                 if line_buf.len() > HTTP_PROXY_MAX_LINE {
@@ -1431,23 +1482,26 @@ pub(crate) async fn connect_via_proxy(
             } else {
                 &[0x05, 0x01, 0x00] // no-auth only
             };
-            timeout(
-                Duration::from_secs(dial_timeout_secs),
-                stream.write_all(methods),
+            maybe_timeout_io(
+                deadline,
+                async {
+                    stream.write_all(methods).await?;
+                    stream.flush().await
+                },
+                "SOCKS5 auth write timeout",
+                "SOCKS5 auth write",
             )
-            .await
-            .map_err(|_| crate::Error::Transport("SOCKS5 auth write timeout".into()))?
-            .map_err(|e| crate::Error::Transport(format!("SOCKS5 auth write: {e}").into()))?;
+            .await?;
 
             // 2. Read server response: [0x05, method]
             let mut auth_resp = [0u8; 2];
-            timeout(
-                Duration::from_secs(dial_timeout_secs),
+            maybe_timeout_io(
+                deadline,
                 stream.read_exact(&mut auth_resp),
+                "SOCKS5 auth read timeout",
+                "SOCKS5 auth read",
             )
-            .await
-            .map_err(|_| crate::Error::Transport("SOCKS5 auth read timeout".into()))?
-            .map_err(|e| crate::Error::Transport(format!("SOCKS5 auth read: {e}").into()))?;
+            .await?;
 
             if auth_resp[0] != 0x05 {
                 return Err(crate::Error::Transport(
@@ -1475,25 +1529,24 @@ pub(crate) async fn connect_via_proxy(
                 auth_msg.extend_from_slice(user.as_bytes());
                 auth_msg.push(pass.len() as u8);
                 auth_msg.extend_from_slice(pass.as_bytes());
-                timeout(
-                    Duration::from_secs(dial_timeout_secs),
-                    stream.write_all(&auth_msg),
+                maybe_timeout_io(
+                    deadline,
+                    async {
+                        stream.write_all(&auth_msg).await?;
+                        stream.flush().await
+                    },
+                    "SOCKS5 user/pass write timeout",
+                    "SOCKS5 user/pass write",
                 )
-                .await
-                .map_err(|_| crate::Error::Transport("SOCKS5 user/pass write timeout".into()))?
-                .map_err(|e| {
-                    crate::Error::Transport(format!("SOCKS5 user/pass write: {e}").into())
-                })?;
+                .await?;
                 let mut auth_status = [0u8; 2];
-                timeout(
-                    Duration::from_secs(dial_timeout_secs),
+                maybe_timeout_io(
+                    deadline,
                     stream.read_exact(&mut auth_status),
+                    "SOCKS5 user/pass read timeout",
+                    "SOCKS5 user/pass read",
                 )
-                .await
-                .map_err(|_| crate::Error::Transport("SOCKS5 user/pass read timeout".into()))?
-                .map_err(|e| {
-                    crate::Error::Transport(format!("SOCKS5 user/pass read: {e}").into())
-                })?;
+                .await?;
                 if auth_status[0] != 0x01 || auth_status[1] != 0x00 {
                     return Err(crate::Error::Transport(
                         format!("SOCKS5 user/pass auth failed: {:02x?}", auth_status).into(),
@@ -1539,23 +1592,26 @@ pub(crate) async fn connect_via_proxy(
             }
             connect_req.extend_from_slice(&target_port.to_be_bytes());
 
-            timeout(
-                Duration::from_secs(dial_timeout_secs),
-                stream.write_all(&connect_req),
+            maybe_timeout_io(
+                deadline,
+                async {
+                    stream.write_all(&connect_req).await?;
+                    stream.flush().await
+                },
+                "SOCKS5 connect write timeout",
+                "SOCKS5 connect write",
             )
-            .await
-            .map_err(|_| crate::Error::Transport("SOCKS5 connect write timeout".into()))?
-            .map_err(|e| crate::Error::Transport(format!("SOCKS5 connect write: {e}").into()))?;
+            .await?;
 
             // 4. Read connect response: [0x05, rep, 0x00, atyp, bind_addr..., bind_port...]
             let mut resp = [0u8; 10];
-            timeout(
-                Duration::from_secs(dial_timeout_secs),
+            maybe_timeout_io(
+                deadline,
                 stream.read_exact(&mut resp),
+                "SOCKS5 connect read timeout",
+                "SOCKS5 connect read",
             )
-            .await
-            .map_err(|_| crate::Error::Transport("SOCKS5 connect read timeout".into()))?
-            .map_err(|e| crate::Error::Transport(format!("SOCKS5 connect read: {e}").into()))?;
+            .await?;
 
             if resp[0] != 0x05 || resp[1] != 0x00 {
                 return Err(crate::Error::Transport(
@@ -1596,15 +1652,13 @@ pub(crate) async fn connect_via_proxy(
             }
             if extra > 0 {
                 let mut extra_buf = vec![0u8; extra];
-                timeout(
-                    Duration::from_secs(dial_timeout_secs),
+                maybe_timeout_io(
+                    deadline,
                     stream.read_exact(&mut extra_buf),
+                    "SOCKS5 bind addr read timeout",
+                    "SOCKS5 bind addr read",
                 )
-                .await
-                .map_err(|_| crate::Error::Transport("SOCKS5 bind addr read timeout".into()))?
-                .map_err(|e| {
-                    crate::Error::Transport(format!("SOCKS5 bind addr read: {e}").into())
-                })?;
+                .await?;
             }
         }
         other => {
@@ -1718,7 +1772,83 @@ fn parse_proxy_url(url: &str) -> Result<(&str, Option<(&str, &str)>, &str, u16),
 }
 
 /// Connect to the server with the given options.
+///
+/// Mirrors Go frp `#5706`: `opts.dial_timeout_secs == 0` disables the dial
+/// deadline; `> 0` enforces one unified deadline across DNS resolution,
+/// TCP/KCP/proxy connect, the `0x17` custom TLS head byte write, TLS
+/// handshake, and WebSocket HTTP upgrade.
 pub async fn dial_server(opts: &DialOptions) -> Result<IoStream, crate::Error> {
+    let deadline = dial_deadline_from_secs(opts.dial_timeout_secs);
+
+    #[cfg(feature = "quic")]
+    if opts.protocol == TransportProtocol::Quic {
+        return dial_server_quic(opts, deadline).await;
+    }
+
+    let fut = dial_server_non_quic(opts, deadline);
+    match deadline {
+        Some(dl) => tokio::time::timeout_at(dl, fut)
+            .await
+            .map_err(|_| crate::Error::Transport("dial server timeout".into()))?,
+        None => fut.await,
+    }
+}
+
+#[cfg(feature = "quic")]
+async fn dial_server_quic(
+    opts: &DialOptions,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<IoStream, crate::Error> {
+    let resolve_fut = async {
+        let target_ip = if let Some(ref dns) = opts.dns_server {
+            if !dns.is_empty() {
+                resolve_host_with_dns(&opts.server_addr, dns).await?
+            } else {
+                opts.server_addr.clone()
+            }
+        } else {
+            opts.server_addr.clone()
+        };
+        let addr = crate::format_socket_addr(&target_ip, opts.server_port);
+        let peers = resolve::resolve_peers(&addr).await.map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                crate::Error::Transport(format!("DNS resolve '{addr}': no records found").into())
+            } else {
+                crate::Error::Transport(format!("invalid server address '{addr}': {e}").into())
+            }
+        })?;
+        Ok::<SocketAddr, crate::Error>(resolve::pick_for_resolve(&peers, addr.contains('[')))
+    };
+    let udp_peer = match deadline {
+        Some(dl) => tokio::time::timeout_at(dl, resolve_fut)
+            .await
+            .map_err(|_| crate::Error::Transport("dial server timeout".into()))??,
+        None => resolve_fut.await?,
+    };
+    let addr = udp_peer.to_string();
+    let server_name = if !opts.tls_server_name.is_empty() {
+        &opts.tls_server_name
+    } else {
+        &opts.server_addr
+    };
+    let ca_file = opts.tls_ca_file.as_deref();
+    let (stream, _conn) = crate::quic::dial_quic_until(
+        &addr,
+        server_name,
+        ca_file,
+        deadline,
+        opts.tls_use_system_ca,
+        opts.tls_skip_verify,
+    )
+    .await
+    .map_err(|e| crate::Error::Transport(format!("QUIC dial: {e}").into()))?;
+    Ok(IoStream::Quic(stream))
+}
+
+async fn dial_server_non_quic(
+    opts: &DialOptions,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<IoStream, crate::Error> {
     // Round 6: was `any(tls, websocket)` — websocket-only builds warned
     // unused (every write_all call site sits inside a `cfg(feature =
     // "tls")` branch; the unconditional TCP branch guarantees use whenever
@@ -1754,7 +1884,7 @@ pub async fn dial_server(opts: &DialOptions) -> Result<IoStream, crate::Error> {
     // bracketed IPv6 literal. Go tests the *string* for `[`, not the resolved
     // family, so the check is made on `addr` here too.
     let bracketed_literal = addr.contains('[');
-    #[cfg_attr(not(any(feature = "kcp", feature = "quic")), allow(unused_variables))]
+    #[cfg_attr(not(feature = "kcp"), allow(unused_variables))]
     let udp_peer = resolve::pick_for_resolve(&peers, bracketed_literal);
     let peer = peers[0];
 
@@ -1835,6 +1965,9 @@ pub async fn dial_server(opts: &DialOptions) -> Result<IoStream, crate::Error> {
                         stream.write_all(&[FRP_TLS_HEAD_BYTE]).await.map_err(|e| {
                             crate::Error::Transport(format!("write TLS head byte: {e}").into())
                         })?;
+                        stream.flush().await.map_err(|e| {
+                            crate::Error::Transport(format!("flush TLS head byte: {e}").into())
+                        })?;
                     }
                     let connector = build_tls_connector_skip_verify(
                         opts.tls_ca_file.as_deref(),
@@ -1853,14 +1986,9 @@ pub async fn dial_server(opts: &DialOptions) -> Result<IoStream, crate::Error> {
                             crate::Error::Transport(format!("invalid server name: {e}").into())
                         })?;
                     let peer_addr = udp_peer;
-                    let tls = connect_tls_with_timeout(
-                        &connector,
-                        server_name,
-                        stream,
-                        TLS_HANDSHAKE_TIMEOUT,
-                    )
-                    .await
-                    .map_err(|e| crate::Error::Transport(format!("KCP TLS connect: {e}").into()))?;
+                    let tls = connector.connect(server_name, stream).await.map_err(|e| {
+                        crate::Error::Transport(format!("KCP TLS connect: {e}").into())
+                    })?;
                     return Ok(IoStream::Tls(
                         Box::new(tokio_rustls::TlsStream::Client(tls)),
                         peer_addr,
@@ -1869,29 +1997,6 @@ pub async fn dial_server(opts: &DialOptions) -> Result<IoStream, crate::Error> {
             } else {
                 return Ok(IoStream::Kcp(stream));
             }
-        }
-        #[cfg(feature = "quic")]
-        TransportProtocol::Quic => {
-            // UDP again: no dead address to observe, so dial the address Go's
-            // `net.ResolveUDPAddr` would return (`net/ipsock.go:79-107`).
-            let addr = udp_peer.to_string();
-            let server_name = if !opts.tls_server_name.is_empty() {
-                &opts.tls_server_name
-            } else {
-                &opts.server_addr
-            };
-            let ca_file = opts.tls_ca_file.as_deref();
-            let (stream, _conn) = crate::quic::dial_quic(
-                &addr,
-                server_name,
-                ca_file,
-                Some(opts.dial_timeout_secs),
-                opts.tls_use_system_ca,
-                opts.tls_skip_verify,
-            )
-            .await
-            .map_err(|e| crate::Error::Transport(format!("QUIC dial: {e}").into()))?;
-            return Ok(IoStream::Quic(stream));
         }
         _ => {}
     }
@@ -1908,7 +2013,7 @@ pub async fn dial_server(opts: &DialOptions) -> Result<IoStream, crate::Error> {
     let (mut stream, connected_peer): (IoStream, SocketAddr) = match opts.proxy_url.as_deref() {
         Some("") | None => {
             // Empty string (or no proxy) = direct connection
-            let (stream, used_peer) = connect_direct_any(&addr, &peers, opts).await?;
+            let (stream, used_peer) = connect_direct_any(&addr, &peers, opts, deadline).await?;
             (IoStream::Tcp(stream), used_peer)
         }
         Some(proxy_url) => {
@@ -1920,11 +2025,11 @@ pub async fn dial_server(opts: &DialOptions) -> Result<IoStream, crate::Error> {
                 &target_ip
             };
             (
-                connect_via_proxy(
+                connect_via_proxy_until(
                     proxy_url,
                     proxy_target,
                     opts.server_port,
-                    opts.dial_timeout_secs,
+                    deadline,
                     opts.keepalive_secs,
                 )
                 .await?,
@@ -1977,6 +2082,9 @@ pub async fn dial_server(opts: &DialOptions) -> Result<IoStream, crate::Error> {
                         stream.write_all(&[FRP_TLS_HEAD_BYTE]).await.map_err(|e| {
                             crate::Error::Transport(format!("write TLS head byte: {e}").into())
                         })?;
+                        stream.flush().await.map_err(|e| {
+                            crate::Error::Transport(format!("flush TLS head byte: {e}").into())
+                        })?;
                     }
                     let connector = build_tls_connector_skip_verify(
                         opts.tls_ca_file.as_deref(),
@@ -1995,14 +2103,10 @@ pub async fn dial_server(opts: &DialOptions) -> Result<IoStream, crate::Error> {
                             crate::Error::Transport(format!("invalid server name: {e}").into())
                         })?;
                     let peer_addr = connected_peer;
-                    let tls = connect_tls_with_timeout(
-                        &connector,
-                        server_name,
-                        stream,
-                        TLS_HANDSHAKE_TIMEOUT,
-                    )
-                    .await
-                    .map_err(|e| crate::Error::Transport(format!("TLS connect: {e}").into()))?;
+                    let tls = connector
+                        .connect(server_name, stream)
+                        .await
+                        .map_err(|e| crate::Error::Transport(format!("TLS connect: {e}").into()))?;
                     Ok(IoStream::Tls(
                         Box::new(tokio_rustls::TlsStream::Client(tls)),
                         peer_addr,
@@ -2044,6 +2148,9 @@ pub async fn dial_server(opts: &DialOptions) -> Result<IoStream, crate::Error> {
                         stream.write_all(&[FRP_TLS_HEAD_BYTE]).await.map_err(|e| {
                             crate::Error::Transport(format!("write TLS head byte: {e}").into())
                         })?;
+                        stream.flush().await.map_err(|e| {
+                            crate::Error::Transport(format!("flush TLS head byte: {e}").into())
+                        })?;
                     }
                     let connector = build_tls_connector_skip_verify(
                         opts.tls_ca_file.as_deref(),
@@ -2061,27 +2168,32 @@ pub async fn dial_server(opts: &DialOptions) -> Result<IoStream, crate::Error> {
                         .map_err(|e| {
                             crate::Error::Transport(format!("invalid server name: {e}").into())
                         })?;
-                    let tls_stream = connect_tls_with_timeout(
-                        &connector,
-                        server_name,
-                        stream,
-                        TLS_HANDSHAKE_TIMEOUT,
-                    )
-                    .await
-                    .map_err(|e| crate::Error::Transport(format!("TLS connect: {e}").into()))?;
-                    connect_ws_raw(
+                    let tls_stream = connector
+                        .connect(server_name, stream)
+                        .await
+                        .map_err(|e| crate::Error::Transport(format!("TLS connect: {e}").into()))?;
+                    connect_ws_raw_until(
                         tls_stream,
                         &host,
                         opts.server_port,
                         FRP_WEBSOCKET_PATH,
                         "https",
+                        deadline,
                     )
                     .await
                 }
             } else {
                 // Plain WS: use raw mode to tolerate TEXT frames with
                 // non-UTF-8 payload from Go frps (golang.org/x/net/websocket).
-                connect_ws_raw(stream, &host, opts.server_port, FRP_WEBSOCKET_PATH, "http").await
+                connect_ws_raw_until(
+                    stream,
+                    &host,
+                    opts.server_port,
+                    FRP_WEBSOCKET_PATH,
+                    "http",
+                    deadline,
+                )
+                .await
             }
         }
         #[cfg(feature = "kcp")]
@@ -2528,6 +2640,29 @@ pub async fn connect_ws_raw<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    connect_ws_raw_until(
+        stream,
+        host,
+        port,
+        path,
+        origin_scheme,
+        dial_deadline_from_secs(10),
+    )
+    .await
+}
+
+#[cfg(feature = "websocket")]
+async fn connect_ws_raw_until<S>(
+    stream: S,
+    host: &str,
+    port: u16,
+    path: &str,
+    origin_scheme: &str,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<IoStream, crate::Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     use tokio::io::{AsyncWriteExt, BufReader};
 
     let mut stream = stream;
@@ -2547,12 +2682,7 @@ where
          \r\n"
     );
 
-    stream
-        .write_all(req.as_bytes())
-        .await
-        .map_err(|e| crate::Error::Transport(format!("WS raw connect write: {e}").into()))?;
-
-    // Read HTTP 101 response with timeout.
+    // Write HTTP upgrade request + read HTTP 101 response under `deadline`.
     // BufReader may buffer WebSocket frame bytes past \r\n\r\n — capture
     // them before into_inner() to avoid permanent stream desync.
     //
@@ -2561,102 +2691,115 @@ where
     // could stream endless header bytes into RAM. Every line is capped at
     // 16 KiB and the whole response at 64 KiB. BufReader's internal buffer
     // amortises the per-byte reads, so this is not one syscall per byte.
-    let (stream, leftover) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        use tokio::io::AsyncReadExt;
+    let upgrade_fut =
+        async {
+            use tokio::io::AsyncReadExt;
 
-        const MAX_LINE_LEN: usize = 16 * 1024; // 16 KiB per header line
-        const MAX_TOTAL_HEADERS: usize = 64 * 1024; // 64 KiB total headers
+            stream.write_all(req.as_bytes()).await.map_err(|e| {
+                crate::Error::Transport(format!("WS raw connect write: {e}").into())
+            })?;
+            stream.flush().await.map_err(|e| {
+                crate::Error::Transport(format!("WS raw connect flush: {e}").into())
+            })?;
 
-        let mut reader = BufReader::new(stream);
-        let mut buf = Vec::with_capacity(4096);
-        let mut total_bytes = 0usize;
-        let mut status_line: Option<String> = None;
-        let mut accept_header: Option<String> = None;
-        loop {
-            let mut byte = [0u8; 1];
-            reader
-                .read_exact(&mut byte)
-                .await
-                .map_err(|e| crate::Error::Transport(format!("WS raw connect read: {e}").into()))?;
-            buf.push(byte[0]);
-            total_bytes += 1;
+            const MAX_LINE_LEN: usize = 16 * 1024; // 16 KiB per header line
+            const MAX_TOTAL_HEADERS: usize = 64 * 1024; // 64 KiB total headers
 
-            // Total limit BEFORE allowing more reads.
-            if total_bytes > MAX_TOTAL_HEADERS {
-                return Err(crate::Error::Transport(
-                    "WS upgrade rejected: response headers too large".into(),
-                ));
-            }
+            let mut reader = BufReader::new(stream);
+            let mut buf = Vec::with_capacity(4096);
+            let mut total_bytes = 0usize;
+            let mut status_line: Option<String> = None;
+            let mut accept_header: Option<String> = None;
+            loop {
+                let mut byte = [0u8; 1];
+                reader.read_exact(&mut byte).await.map_err(|e| {
+                    crate::Error::Transport(format!("WS raw connect read: {e}").into())
+                })?;
+                buf.push(byte[0]);
+                total_bytes += 1;
 
-            // Only parse when a complete line has arrived.
-            if byte[0] != b'\n' {
-                continue;
-            }
-            if buf.len() > MAX_LINE_LEN {
-                return Err(crate::Error::Transport(
-                    format!(
-                        "WS upgrade rejected: response header line too long ({} bytes, max {})",
-                        buf.len(),
-                        MAX_LINE_LEN
-                    )
-                    .into(),
-                ));
-            }
-
-            let line = String::from_utf8_lossy(&buf);
-            let line_str = line.as_ref();
-            if line_str == "\r\n" || line_str == "\n" || line_str.is_empty() {
-                break;
-            }
-            if status_line.is_none() {
-                status_line = Some(line_str.to_string());
-                if !line_str.starts_with("HTTP/1.1 101") {
+                // Total limit BEFORE allowing more reads.
+                if total_bytes > MAX_TOTAL_HEADERS {
                     return Err(crate::Error::Transport(
-                        format!("WS upgrade rejected: {}", line_str.trim()).into(),
+                        "WS upgrade rejected: response headers too large".into(),
                     ));
                 }
-            } else if let Some((name, value)) = line_str.split_once(':') {
-                if name.trim().eq_ignore_ascii_case("sec-websocket-accept") {
-                    accept_header = Some(value.trim().to_string());
+
+                // Only parse when a complete line has arrived.
+                if byte[0] != b'\n' {
+                    continue;
+                }
+                if buf.len() > MAX_LINE_LEN {
+                    return Err(crate::Error::Transport(
+                        format!(
+                            "WS upgrade rejected: response header line too long ({} bytes, max {})",
+                            buf.len(),
+                            MAX_LINE_LEN
+                        )
+                        .into(),
+                    ));
+                }
+
+                let line = String::from_utf8_lossy(&buf);
+                let line_str = line.as_ref();
+                if line_str == "\r\n" || line_str == "\n" || line_str.is_empty() {
+                    break;
+                }
+                if status_line.is_none() {
+                    status_line = Some(line_str.to_string());
+                    if !line_str.starts_with("HTTP/1.1 101") {
+                        return Err(crate::Error::Transport(
+                            format!("WS upgrade rejected: {}", line_str.trim()).into(),
+                        ));
+                    }
+                } else if let Some((name, value)) = line_str.split_once(':') {
+                    if name.trim().eq_ignore_ascii_case("sec-websocket-accept") {
+                        accept_header = Some(value.trim().to_string());
+                    }
+                }
+                buf.clear();
+            }
+
+            // Verify Sec-WebSocket-Accept == base64(SHA1(key + RFC 6455 magic
+            // GUID)). Exact match, mirroring Go's golang.org/x/net/websocket
+            // client handshake — a missing or mismatched accept means the peer
+            // did not complete the WebSocket upgrade, and sending the frp
+            // control stream to it would leak the stream to an arbitrary HTTP
+            // endpoint (or fail cryptically downstream).
+            let expected_accept = {
+                let mut hasher =
+                    ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY);
+                hasher.update(key.as_bytes());
+                hasher.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+                base64_encode(hasher.finish().as_ref())
+            };
+            match accept_header {
+                Some(actual) if actual == expected_accept => {}
+                Some(_) => {
+                    return Err(crate::Error::Transport(
+                        "WS upgrade rejected: Sec-WebSocket-Accept mismatch".into(),
+                    ));
+                }
+                None => {
+                    return Err(crate::Error::Transport(
+                        "WS upgrade rejected: missing Sec-WebSocket-Accept".into(),
+                    ));
                 }
             }
-            buf.clear();
-        }
 
-        // Verify Sec-WebSocket-Accept == base64(SHA1(key + RFC 6455 magic
-        // GUID)). Exact match, mirroring Go's golang.org/x/net/websocket
-        // client handshake — a missing or mismatched accept means the peer
-        // did not complete the WebSocket upgrade, and sending the frp
-        // control stream to it would leak the stream to an arbitrary HTTP
-        // endpoint (or fail cryptically downstream).
-        let expected_accept = {
-            let mut hasher = ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY);
-            hasher.update(key.as_bytes());
-            hasher.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-            base64_encode(hasher.finish().as_ref())
+            let leftover = reader.buffer().to_vec();
+            let stream = reader.into_inner();
+            Ok::<_, crate::Error>((stream, leftover))
         };
-        match accept_header {
-            Some(actual) if actual == expected_accept => {}
-            Some(_) => {
-                return Err(crate::Error::Transport(
-                    "WS upgrade rejected: Sec-WebSocket-Accept mismatch".into(),
-                ));
-            }
-            None => {
-                return Err(crate::Error::Transport(
-                    "WS upgrade rejected: missing Sec-WebSocket-Accept".into(),
-                ));
-            }
-        }
 
-        let leftover = reader.buffer().to_vec();
-        let stream = reader.into_inner();
-        Ok::<_, crate::Error>((stream, leftover))
-    })
-    .await
-    .map_err(|_| {
-        crate::Error::Transport("WS raw connect: timeout waiting for 101 response".into())
-    })??;
+    let (stream, leftover) = match deadline {
+        Some(dl) => tokio::time::timeout_at(dl, upgrade_fut)
+            .await
+            .map_err(|_| {
+                crate::Error::Transport("WS raw connect: timeout waiting for 101 response".into())
+            })??,
+        None => upgrade_fut.await?,
+    };
 
     let ws = if leftover.is_empty() {
         WsByteStream::from_raw(Box::new(stream), true)

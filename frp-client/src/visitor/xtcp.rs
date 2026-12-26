@@ -53,6 +53,10 @@ pub(super) struct XtcpPunchConfig {
     /// (pre_check 5s + NatHoleResp 15s + punch up to ~35s ≈ 50s).
     pub(super) cancel: CancellationToken,
     #[cfg(all(feature = "quic", feature = "kcp"))]
+    /// Client `dial_server_timeout` in seconds (`0` disables the post-punch
+    /// visitor QUIC dial timeout; Go frp `#5748` / `#5710`).
+    pub(super) dial_timeout_secs: u64,
+    #[cfg(all(feature = "quic", feature = "kcp"))]
     /// Client-configured QUIC transport params for the tunnel session (Go
     /// `clientCfg.Transport.QUIC` — both the visitor and provider tunnel
     /// sessions read it).
@@ -308,15 +312,18 @@ pub(super) async fn do_hole_punch(cfg: &XtcpPunchConfig) -> Result<TunnelSession
         } else {
             #[cfg(all(feature = "quic", feature = "kcp"))]
             {
-                let s = frp_core::xtcp_session::xtcp_p2p_connect_quic_session_with_params(
+                let quic_dial_timeout =
+                    (cfg.dial_timeout_secs > 0).then(|| Duration::from_secs(cfg.dial_timeout_secs));
+                let s = frp_core::xtcp_session::xtcp_p2p_connect_quic_session_with_timeouts(
                     socket,
                     &candidates,
                     &assisted,
                     behavior.as_ref(),
-                    hp_timeout,
                     p2p_sid,
                     p2p_key.as_ref(),
                     false, // is_server = false (visitor is QUIC client)
+                    hp_timeout,
+                    quic_dial_timeout,
                     cfg.quic_params.clone(),
                 )
                 .await?;

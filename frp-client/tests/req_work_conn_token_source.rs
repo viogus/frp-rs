@@ -4,7 +4,7 @@
 //! source — not a cached md5 key, and not nothing at all.
 //!
 //! `TODO.md:10506` residue: the OIDC NewWorkConn path was pinned only at the
-//! `spawn_work_conn` seam (`frp-client/src/work_conn.rs:1702`,
+//! `spawn_work_conn` seam (`frp-client/src/work_conn.rs:1725`,
 //! `oidc_token_source_fills_new_work_conn_privilege_key` builds its own
 //! `WorkConnConfig`), so `handle_req_work_conn`
 //! (`frp-client/src/service.rs:933`) — the only production call site that
@@ -168,7 +168,7 @@ async fn drive_one_req_work_conn(
                     "the OIDC Login must carry the exec-source token"
                 );
                 // The control layer stamps the Login timestamp BEFORE the
-                // OIDC setter runs (`frp-client/src/control.rs:368`), and
+                // OIDC setter runs (`frp-client/src/control.rs:334`), and
                 // `set_login` preserves it — so a timestamp here is expected;
                 // only the token proves the OIDC source ran.
                 assert!(

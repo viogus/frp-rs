@@ -63,8 +63,8 @@
 //! removes *adjacent* duplicates, we sort+dedup the detect-address set;
 //! the shared probe `transaction_id` in Go is a single value per MakeHole
 //! call while we generate one per packet (Go peers never validate it); and
-//! Go's TTL set/restore races under concurrent random-port probing while we
-//! keep a constant probe-phase TTL (cleaner, same observable behavior).
+//! Go's TTL set/restore is coordinated per socket via a mutex here so
+//! receiver echo replies always transmit with the socket's original TTL.
 
 use std::io;
 use std::net::SocketAddr;
@@ -1546,9 +1546,9 @@ pub async fn xtcp_p2p_connect_yamux(
 
 /// Send an encrypted NatHoleSid probe (or "frp" magic) from `socket` to `addr`.
 ///
-/// TTL is managed by `punch_udp_hole_makehole`, which sets it once for the
-/// whole probe phase and restores the original value afterwards (Go
-/// `sendSidMessage` sets the TTL per packet with a deferred restore).
+/// TTL is managed by `punch_udp_hole_makehole_owned`: initial probe bursts
+/// restore original TTLs before `wait_detect_on_any`, and concurrent random-port
+/// probes coordinate temporary low-TTL sends via per-socket TTL mutexes.
 async fn send_sid_probe(
     socket: &UdpSocket,
     addr: SocketAddr,
@@ -1570,6 +1570,84 @@ async fn send_sid_probe(
             }
         }
     }
+}
+
+type SocketTtlLock = Arc<tokio::sync::Mutex<u32>>;
+
+/// RAII cancellation guard for concurrent MakeHole random-port probe tasks:
+/// sets the `AtomicBool` flag and cancels the `CancellationToken` on `Drop`
+/// so dropping `punch_udp_hole_makehole_owned` immediately wakes and stops
+/// all spawned random-port probes alongside `JoinSet` task abort.
+struct CancelOnDrop {
+    cancelled: Arc<AtomicBool>,
+    token: tokio_util::sync::CancellationToken,
+}
+
+impl CancelOnDrop {
+    fn new() -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            token: tokio_util::sync::CancellationToken::new(),
+        }
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.token.cancel();
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+/// Restores `orig_ttls` across all MakeHole sockets as soon as the initial
+/// low-TTL probe bursts complete (before `wait_detect_on_any` runs), or if
+/// the MakeHole future is dropped mid-burst.
+struct RestoreTtlsOnDrop<'a> {
+    sockets: &'a [Arc<UdpSocket>],
+    orig_ttls: &'a [Option<u32>],
+    active: bool,
+}
+
+impl Drop for RestoreTtlsOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            restore_all_ttls(self.sockets, self.orig_ttls);
+        }
+    }
+}
+
+fn restore_all_ttls(sockets: &[Arc<UdpSocket>], orig_ttls: &[Option<u32>]) {
+    for (s, ot) in sockets.iter().zip(orig_ttls) {
+        if let Some(ot) = ot {
+            let _ = s.set_ttl(*ot);
+        }
+    }
+}
+
+/// Temporarily lowers a socket's TTL under its per-socket `Mutex<u32>` for a
+/// single random-port probe `send_to`, restoring `orig_ttl` in `Drop` before
+/// `_lock` releases the mutex — guaranteeing receiver echo replies in
+/// `wait_detect_on_any` always transmit at `orig_ttl`.
+struct LockedProbeTtlGuard<'a> {
+    socket: &'a UdpSocket,
+    orig_ttl: u32,
+    _lock: tokio::sync::MutexGuard<'a, u32>,
+}
+
+impl Drop for LockedProbeTtlGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.socket.set_ttl(self.orig_ttl);
+    }
+}
+
+struct RandomPortProbeSocket<'a> {
+    socket: &'a UdpSocket,
+    probe_ttl: Option<u32>,
+    ttl_lock: Option<&'a tokio::sync::Mutex<u32>>,
 }
 
 /// Wait for a NatHoleSid/magic detect message on any of `sockets`, returning
@@ -1610,6 +1688,7 @@ fn detect_recv_fut<'a>(s: &'a UdpSocket, idx: usize) -> DetectRecvFut<'a> {
 
 async fn wait_detect_on_any(
     sockets: &[&UdpSocket],
+    ttl_locks: &[Option<SocketTtlLock>],
     peers: &[SocketAddr],
     role: &str,
     timeout_ms: u64,
@@ -1676,12 +1755,24 @@ async fn wait_detect_on_any(
                     if let Ok(msg) = decode_detect_msg(data, enc_key) {
                         if msg.sid == sid_str && (msg.response || role == "receiver") {
                             // Receiver echoes the probe as a response
-                            // (Go waitDetectMessage), then returns.
+                            // (Go waitDetectMessage), then returns. Hold the
+                            // socket's TTL mutex so concurrent low-TTL random
+                            // port probes never lower TTL during the echo send.
                             if role == "receiver" && !msg.response {
                                 let mut echo = msg;
                                 echo.response = true;
                                 if let Ok(encoded) = encode_detect_msg(&echo, enc_key) {
+                                    let ttl_guard =
+                                        match ttl_locks.get(idx).and_then(|l| l.as_ref()) {
+                                            Some(lock) => {
+                                                let guard = lock.lock().await;
+                                                let _ = s.set_ttl(*guard);
+                                                Some(guard)
+                                            }
+                                            None => None,
+                                        };
                                     let _ = s.send_to(&encoded, peer).await;
+                                    drop(ttl_guard);
                                 }
                             }
                             return Ok((idx, peer));
@@ -1801,14 +1892,9 @@ pub async fn punch_udp_hole_makehole_owned(
     // All sockets: the STUN socket plus extra receiver listener sockets
     // (Go ListenRandomPorts). Index 0 is always the STUN socket.
     let mut all: Vec<Arc<UdpSocket>> = Vec::new();
+    let orig_primary_ttl = socket.ttl().ok();
     all.push(Arc::new(socket));
-    let mut orig_ttls: Vec<Option<u32>> = vec![all[0].ttl().ok()];
-    // Go sets the probe TTL for the whole detect phase (defer-restored after
-    // each send); keep it constant here and restore at the end. ttl <= 0
-    // leaves the socket TTL untouched (Go `if ttl > 0`).
-    if ttl > 0 {
-        let _ = all[0].set_ttl(ttl as u32);
-    }
+    let mut orig_ttls: Vec<Option<u32>> = vec![orig_primary_ttl];
     if role == "receiver" && behavior.listen_random_ports > 0 {
         // Cap the number of extra listener sockets (defensive — a
         // server-supplied value must not force an unbounded socket bind
@@ -1824,61 +1910,91 @@ pub async fn punch_udp_hole_makehole_owned(
         for _ in 0..n {
             if let Ok(s) = tokio::net::UdpSocket::bind("0.0.0.0:0").await {
                 orig_ttls.push(s.ttl().ok());
-                if ttl > 0 {
-                    let _ = s.set_ttl(ttl as u32);
-                }
                 all.push(Arc::new(s));
             }
         }
     }
 
-    // Base probes: every detect address from every socket (Go MakeHole
-    // `for detectAddr { for conn { sendSidMessage } }`).
-    for addr in &parsed {
-        for s in &all {
-            send_sid_probe(s, *addr, sid, key).await;
-        }
-    }
+    // Apply probe TTL only for the initial synchronous probe bursts (base
+    // probes + candidate_ports range scan) and restore original TTLs on every
+    // socket immediately afterwards (before `wait_detect_on_any` runs, and on
+    // early Drop). `ttl <= 0` leaves socket TTLs untouched (Go `if ttl > 0`).
+    {
+        let _restore_initial_ttl = if ttl > 0 {
+            for s in &all {
+                let _ = s.set_ttl(ttl as u32);
+            }
+            RestoreTtlsOnDrop {
+                sockets: &all,
+                orig_ttls: &orig_ttls,
+                active: true,
+            }
+        } else {
+            RestoreTtlsOnDrop {
+                sockets: &all,
+                orig_ttls: &orig_ttls,
+                active: false,
+            }
+        };
 
-    // Candidate port range scanning (Go sendSidMessageToRangePorts): probe
-    // each candidate IP's port range from every socket, 2 ms between ports.
-    if let Some(ref ranges) = behavior.candidate_ports {
-        // Cap the total number of range-scan probes (defensive — a
-        // server-supplied value must not force an unbounded probe flood;
-        // see MAX_CANDIDATE_PORT_PROBES). Counts across sockets ×
-        // candidates × ranges so a malicious server cannot multiply the
-        // budget by repeating entries.
-        let mut probe_count: u64 = 0;
-        'scan: for s in &all {
-            for cand in candidates {
-                let Ok(base) = cand.parse::<SocketAddr>() else {
-                    continue;
-                };
-                for r in ranges {
-                    for p in r.from.max(1)..=r.to.max(1) {
-                        probe_count += 1;
-                        if probe_count > MAX_CANDIDATE_PORT_PROBES {
-                            tracing::warn!(
-                                capped = MAX_CANDIDATE_PORT_PROBES,
-                                "XTCP MakeHole: candidate_ports probe count capped"
-                            );
-                            break 'scan;
+        // Base probes: every detect address from every socket (Go MakeHole
+        // `for detectAddr { for conn { sendSidMessage } }`).
+        for addr in &parsed {
+            for s in &all {
+                send_sid_probe(s, *addr, sid, key).await;
+            }
+        }
+
+        // Candidate port range scanning (Go sendSidMessageToRangePorts): probe
+        // each candidate IP's port range from every socket, 2 ms between ports.
+        if let Some(ref ranges) = behavior.candidate_ports {
+            // Cap the total number of range-scan probes (defensive — a
+            // server-supplied value must not force an unbounded probe flood;
+            // see MAX_CANDIDATE_PORT_PROBES). Counts across sockets ×
+            // candidates × ranges so a malicious server cannot multiply the
+            // budget by repeating entries.
+            let mut probe_count: u64 = 0;
+            'scan: for s in &all {
+                for cand in candidates {
+                    let Ok(base) = cand.parse::<SocketAddr>() else {
+                        continue;
+                    };
+                    for r in ranges {
+                        for p in r.from.max(1)..=r.to.max(1) {
+                            probe_count += 1;
+                            if probe_count > MAX_CANDIDATE_PORT_PROBES {
+                                tracing::warn!(
+                                    capped = MAX_CANDIDATE_PORT_PROBES,
+                                    "XTCP MakeHole: candidate_ports probe count capped"
+                                );
+                                break 'scan;
+                            }
+                            let target = SocketAddr::new(base.ip(), p as u16);
+                            send_sid_probe(s, target, sid, key).await;
+                            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
                         }
-                        let target = SocketAddr::new(base.ip(), p as u16);
-                        send_sid_probe(s, target, sid, key).await;
-                        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
                     }
                 }
             }
         }
     }
 
+    let probe_ttl = (ttl > 0).then_some(ttl as u32);
+    let ttl_locks: Vec<Option<SocketTtlLock>> = if probe_ttl.is_some() {
+        orig_ttls
+            .iter()
+            .map(|ot| ot.map(|v| Arc::new(tokio::sync::Mutex::new(v))))
+            .collect()
+    } else {
+        vec![None; all.len()]
+    };
+
     // SendRandomPorts: one concurrent probing task per socket (Go spawns a
     // goroutine per listen conn). Random ports in [1024, 65535], 15 ms apart.
-    // The tasks keep probing while we wait for the detect reply and are
-    // stopped once a reply arrives (Go cancels the shared context).
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let mut random_handles = Vec::new();
+    // Owned by a `JoinSet` + RAII `CancelOnDrop` so both normal completion and
+    // early future drop immediately cancel and abort all probe tasks.
+    let cancel_guard = CancelOnDrop::new();
+    let mut random_tasks = tokio::task::JoinSet::new();
     let candidate_ips: Vec<SocketAddr> = candidates.iter().filter_map(|a| a.parse().ok()).collect();
     // Probe count clamped + empty-candidate skip (a task over zero
     // candidates would spin without awaiting — see probe_random_ports_params).
@@ -1886,23 +2002,30 @@ pub async fn punch_udp_hole_makehole_owned(
         // Owned copies for the spawned tasks (spawn requires 'static).
         let sid_owned = sid.map(|s| s.to_string());
         let key_owned = key.copied();
-        for s in &all {
+        for (s, ttl_lock) in all.iter().zip(&ttl_locks) {
             let s = s.clone();
-            let cancelled = cancelled.clone();
+            let ttl_lock = ttl_lock.clone();
+            let cancelled = cancel_guard.cancelled.clone();
+            let cancel_token = cancel_guard.token.clone();
             let cips = candidate_ips.clone();
             let sid_task = sid_owned.clone();
             let key_task = key_owned;
-            random_handles.push(tokio::spawn(async move {
+            random_tasks.spawn(async move {
                 send_random_ports_probe(
-                    &s,
+                    RandomPortProbeSocket {
+                        socket: &s,
+                        probe_ttl,
+                        ttl_lock: ttl_lock.as_deref(),
+                    },
                     &cips,
                     n,
                     &cancelled,
+                    &cancel_token,
                     sid_task.as_deref(),
                     key_task.as_ref(),
                 )
                 .await;
-            }));
+            });
         }
     }
 
@@ -1912,22 +2035,26 @@ pub async fn punch_udp_hole_makehole_owned(
     let candidate_peers: Vec<SocketAddr> =
         candidates.iter().filter_map(|a| a.parse().ok()).collect();
     let refs: Vec<&UdpSocket> = all.iter().map(|a| a.as_ref()).collect();
-    let detect_result =
-        wait_detect_on_any(&refs, &candidate_peers, role, timeout_ms, sid, key).await;
+    let detect_result = wait_detect_on_any(
+        &refs,
+        &ttl_locks,
+        &candidate_peers,
+        role,
+        timeout_ms,
+        sid,
+        key,
+    )
+    .await;
 
-    // Always stop the random-port probing tasks and restore the original TTL
-    // on the winning socket, mirroring Go's `defer cancel()` + `defer
-    // SetTTL(original)` — even when the detect wait failed.
-    cancelled.store(true, Ordering::Relaxed);
-    for h in random_handles {
-        let _ = h.await;
+    // Always stop and drain random-port probing tasks and restore original
+    // TTLs across all sockets — even when `wait_detect_on_any` fails — before
+    // `Arc::try_unwrap` extracts the winning socket.
+    cancel_guard.cancel();
+    while random_tasks.join_next().await.is_some() {}
+    if ttl > 0 {
+        restore_all_ttls(&all, &orig_ttls);
     }
     let (win_idx, peer_addr) = detect_result?;
-    if ttl > 0 {
-        if let Some(ot) = orig_ttls[win_idx] {
-            let _ = all[win_idx].set_ttl(ot);
-        }
-    }
 
     // Extract the winning socket; the rest are dropped (Go closes the losers).
     let win_socket = Arc::try_unwrap(all.swap_remove(win_idx))
@@ -1937,18 +2064,19 @@ pub async fn punch_udp_hole_makehole_owned(
 
 /// Go `sendSidMessageToRandomPorts`: probe `count` distinct random ports in
 /// [1024, 65535] on every candidate IP, pausing 15 ms between sends. Stops
-/// early once `cancelled` is set (Go ctx.Done).
+/// immediately once `cancelled` / `cancel_token` fires (Go ctx.Done).
 async fn send_random_ports_probe(
-    socket: &UdpSocket,
+    target_sock: RandomPortProbeSocket<'_>,
     candidate_addrs: &[SocketAddr],
     count: usize,
     cancelled: &AtomicBool,
+    cancel_token: &tokio_util::sync::CancellationToken,
     sid: Option<&str>,
     key: Option<&[u8; 16]>,
 ) {
     let mut used: std::collections::HashSet<u16> = std::collections::HashSet::new();
     for _ in 0..count {
-        if cancelled.load(Ordering::Relaxed) {
+        if cancelled.load(Ordering::Acquire) || cancel_token.is_cancelled() {
             return;
         }
         let port = get_unused_random_port(&mut used);
@@ -1956,12 +2084,35 @@ async fn send_random_ports_probe(
             continue;
         }
         for base in candidate_addrs {
-            if cancelled.load(Ordering::Relaxed) {
+            if cancelled.load(Ordering::Acquire) || cancel_token.is_cancelled() {
                 return;
             }
             let target = SocketAddr::new(base.ip(), port);
-            send_sid_probe(socket, target, sid, key).await;
-            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            {
+                let ttl_guard = match (target_sock.probe_ttl, target_sock.ttl_lock) {
+                    (Some(pttl), Some(lock)) => {
+                        let guard = tokio::select! {
+                            biased;
+                            _ = cancel_token.cancelled() => return,
+                            g = lock.lock() => g,
+                        };
+                        let _ = target_sock.socket.set_ttl(pttl);
+                        Some(LockedProbeTtlGuard {
+                            socket: target_sock.socket,
+                            orig_ttl: *guard,
+                            _lock: guard,
+                        })
+                    }
+                    _ => None,
+                };
+                send_sid_probe(target_sock.socket, target, sid, key).await;
+                drop(ttl_guard);
+            }
+            tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => return,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(15)) => {}
+            }
         }
     }
 }
@@ -2122,5 +2273,450 @@ mod tests {
         let n = wire.len();
         wire[n - 1] ^= 0xff;
         assert!(decode_detect_msg(&wire, &key).is_err());
+    }
+
+    #[tokio::test]
+    async fn makehole_receiver_restores_ttl_before_echo_reply() {
+        use super::{
+            decode_detect_msg, derive_detect_key, encode_detect_msg, punch_udp_hole_makehole_owned,
+            NatHoleDetectSid,
+        };
+        use crate::msg::NatHoleDetectBehavior;
+        use std::time::Duration;
+
+        let orig_ttl = 64u32;
+        let sid = "sid-ttl-restore";
+        let key = derive_detect_key("ttl-secret");
+
+        let std_recv = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind std recv");
+        std_recv.set_ttl(orig_ttl).expect("set initial ttl");
+        let ttl_observer = std_recv.try_clone().expect("clone recv fd");
+        std_recv.set_nonblocking(true).expect("set nonblocking");
+        let recv_addr = std_recv.local_addr().expect("recv local_addr");
+        let recv_sock = tokio::net::UdpSocket::from_std(std_recv).expect("tokio recv socket");
+
+        let peer_sock = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind peer");
+        let peer_addr = peer_sock.local_addr().expect("peer local_addr");
+        let candidates = vec![peer_addr.to_string()];
+
+        let behavior = NatHoleDetectBehavior {
+            role: Some("receiver".into()),
+            ttl: 1,
+            send_delay_ms: 0,
+            ..Default::default()
+        };
+        let behavior_for_task = behavior.clone();
+        let candidates_for_task = candidates.clone();
+
+        let punch_task = tokio::spawn(async move {
+            punch_udp_hole_makehole_owned(
+                recv_sock,
+                &candidates_for_task,
+                &[],
+                &behavior_for_task,
+                2_000,
+                Some(sid),
+                Some(&key),
+            )
+            .await
+        });
+
+        // Wait for the receiver's initial low-TTL probe burst to arrive on
+        // peer_sock so we know punch_udp_hole_makehole_owned has entered
+        // wait_detect_on_any.
+        let mut buf = [0u8; 1024];
+        let (n, from) = tokio::time::timeout(Duration::from_secs(2), peer_sock.recv_from(&mut buf))
+            .await
+            .expect("initial probe recv timeout")
+            .expect("initial probe recv");
+        assert_eq!(from, recv_addr);
+        let initial_probe = decode_detect_msg(&buf[..n], &key).expect("decode initial probe");
+        assert_eq!(initial_probe.sid, sid);
+        assert!(!initial_probe.response);
+
+        tokio::task::yield_now().await;
+        let ttl_during_wait_detect = ttl_observer.ttl().expect("read ttl during wait_detect");
+
+        // Send a valid probe from peer_sock so the receiver transmits its
+        // `response = true` echo reply inside wait_detect_on_any.
+        let peer_probe =
+            encode_detect_msg(&NatHoleDetectSid::new(sid, false), &key).expect("encode peer probe");
+        peer_sock
+            .send_to(&peer_probe, recv_addr)
+            .await
+            .expect("send peer probe");
+
+        let (n, echo_from) =
+            tokio::time::timeout(Duration::from_secs(2), peer_sock.recv_from(&mut buf))
+                .await
+                .expect("echo recv timeout")
+                .expect("echo recv");
+        assert_eq!(echo_from, recv_addr);
+        let ttl_on_echo = ttl_observer.ttl().expect("read ttl on echo");
+        let echo_msg = decode_detect_msg(&buf[..n], &key).expect("decode echo");
+        assert_eq!(echo_msg.sid, sid);
+        assert!(echo_msg.response, "receiver must reply with response=true");
+
+        let (win_sock, got_peer) = tokio::time::timeout(Duration::from_secs(2), punch_task)
+            .await
+            .expect("punch task join timeout")
+            .expect("punch task join")
+            .expect("makehole must succeed");
+        assert_eq!(got_peer, peer_addr);
+        let ttl_on_return = win_sock.ttl().expect("read winning socket ttl");
+
+        // Also verify TTL restoration when wait_detect_on_any times out (Err).
+        let std_timeout_recv =
+            std::net::UdpSocket::bind("127.0.0.1:0").expect("bind timeout std recv");
+        std_timeout_recv
+            .set_ttl(orig_ttl)
+            .expect("set timeout initial ttl");
+        let timeout_ttl_observer = std_timeout_recv.try_clone().expect("clone timeout recv fd");
+        std_timeout_recv
+            .set_nonblocking(true)
+            .expect("set timeout nonblocking");
+        let timeout_recv_sock =
+            tokio::net::UdpSocket::from_std(std_timeout_recv).expect("tokio timeout socket");
+
+        let err_res = punch_udp_hole_makehole_owned(
+            timeout_recv_sock,
+            &candidates,
+            &[],
+            &behavior,
+            40,
+            Some(sid),
+            Some(&key),
+        )
+        .await;
+        assert!(err_res.is_err(), "unanswered detect wait must time out");
+        let ttl_after_timeout_err = timeout_ttl_observer
+            .ttl()
+            .expect("read ttl after timeout Err");
+
+        assert_eq!(
+            ttl_during_wait_detect, orig_ttl,
+            "receiver socket TTL must be restored to orig_ttl before wait_detect_on_any echoes"
+        );
+        assert_eq!(
+            ttl_on_echo, orig_ttl,
+            "receiver echo reply must transmit with restored orig_ttl"
+        );
+        assert_eq!(
+            ttl_on_return, orig_ttl,
+            "winning socket must retain restored orig_ttl on return"
+        );
+        assert_eq!(
+            ttl_after_timeout_err, orig_ttl,
+            "socket TTL must be restored to orig_ttl even when wait_detect_on_any returns Err"
+        );
+    }
+
+    #[tokio::test]
+    async fn makehole_receiver_concurrent_random_ports_preserves_echo_ttl() {
+        use super::{
+            decode_detect_msg, derive_detect_key, encode_detect_msg, punch_udp_hole_makehole_owned,
+            NatHoleDetectSid,
+        };
+        use crate::msg::NatHoleDetectBehavior;
+        use std::time::Duration;
+
+        let orig_ttl = 64u32;
+        let sid = "sid-ttl-random-ports";
+        let key = derive_detect_key("ttl-random-secret");
+
+        let std_recv = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind std recv");
+        std_recv.set_ttl(orig_ttl).expect("set initial ttl");
+        let ttl_observer = std_recv.try_clone().expect("clone recv fd");
+        std_recv.set_nonblocking(true).expect("set nonblocking");
+        let recv_addr = std_recv.local_addr().expect("recv local_addr");
+        let recv_sock = tokio::net::UdpSocket::from_std(std_recv).expect("tokio recv socket");
+
+        let peer_sock = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind peer");
+        let peer_addr = peer_sock.local_addr().expect("peer local_addr");
+        let candidates = vec![peer_addr.to_string()];
+
+        let behavior = NatHoleDetectBehavior {
+            role: Some("receiver".into()),
+            ttl: 1,
+            send_delay_ms: 0,
+            send_random_ports: 40,
+            ..Default::default()
+        };
+
+        let punch_task = tokio::spawn(async move {
+            punch_udp_hole_makehole_owned(
+                recv_sock,
+                &candidates,
+                &[],
+                &behavior,
+                2_000,
+                Some(sid),
+                Some(&key),
+            )
+            .await
+        });
+
+        let mut buf = [0u8; 1024];
+        let _ = tokio::time::timeout(Duration::from_secs(2), peer_sock.recv_from(&mut buf))
+            .await
+            .expect("initial probe recv timeout")
+            .expect("initial probe recv");
+
+        // Let concurrent random-port probes run while wait_detect_on_any is
+        // waiting. Because probes on one candidate IP are 15ms apart, sampling
+        // 3 times 4ms apart (8ms span < 15ms period) can overlap at most one
+        // in-flight low-TTL probe send; at least 2 samples must see orig_ttl.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut mid_punch_ttls = Vec::with_capacity(3);
+        for _ in 0..3 {
+            mid_punch_ttls.push(ttl_observer.ttl().expect("mid-punch ttl"));
+            tokio::time::sleep(Duration::from_millis(4)).await;
+        }
+
+        let peer_probe =
+            encode_detect_msg(&NatHoleDetectSid::new(sid, false), &key).expect("encode peer probe");
+        peer_sock
+            .send_to(&peer_probe, recv_addr)
+            .await
+            .expect("send peer probe");
+
+        // Drain any stray random-port probe that happens to hit peer_addr
+        // until we see the `response = true` echo.
+        let echo_msg = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let (n, from) = peer_sock.recv_from(&mut buf).await.expect("recv echo");
+                if from == recv_addr {
+                    let msg = decode_detect_msg(&buf[..n], &key).expect("decode packet");
+                    if msg.sid == sid && msg.response {
+                        break msg;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("echo reply timeout");
+        assert!(echo_msg.response);
+
+        let (win_sock, got_peer) = tokio::time::timeout(Duration::from_secs(2), punch_task)
+            .await
+            .expect("punch join timeout")
+            .expect("punch join")
+            .expect("makehole must succeed");
+        assert_eq!(got_peer, peer_addr);
+        assert!(
+            mid_punch_ttls.iter().filter(|&&t| t == orig_ttl).count() >= 2,
+            "socket TTL must stay at orig_ttl ({orig_ttl}) between random-port probes, got {mid_punch_ttls:?}"
+        );
+        assert_eq!(win_sock.ttl().expect("win_sock ttl"), orig_ttl);
+        assert_eq!(ttl_observer.ttl().expect("observer ttl"), orig_ttl);
+    }
+
+    #[tokio::test]
+    async fn makehole_drop_cancels_random_port_probes_immediately() {
+        use super::{derive_detect_key, punch_udp_hole_makehole_owned};
+        use crate::msg::NatHoleDetectBehavior;
+        use std::net::SocketAddr;
+        use std::time::{Duration, Instant};
+
+        let sid = "sid-drop-cancel";
+        let key = derive_detect_key("drop-cancel-secret");
+
+        let punch_sock = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind punch_sock");
+        let primary_addr = punch_sock.local_addr().expect("punch_sock local_addr");
+
+        let observer_sock = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind observer_sock");
+        let observer_addr = observer_sock
+            .local_addr()
+            .expect("observer_sock local_addr");
+        let candidates = vec![observer_addr.to_string()];
+
+        let behavior = NatHoleDetectBehavior {
+            role: Some("receiver".into()),
+            listen_random_ports: 1,
+            send_random_ports: 2000,
+            ..Default::default()
+        };
+
+        // Drive MakeHole until both sockets (STUN primary + extra
+        // `listen_random_ports = 1` socket) have emitted their initial base
+        // probe to observer_sock before spawning two `send_random_ports = 2000`
+        // loops (~30s if detached), then drop the future and capture
+        // `dropped_at` right at drop time (after pre-drop `recv_from` awaits).
+        let mut punch_fut = Some(Box::pin(punch_udp_hole_makehole_owned(
+            punch_sock,
+            &candidates,
+            &[],
+            &behavior,
+            5_000,
+            Some(sid),
+            Some(&key),
+        )));
+        let mut seen_ports = Vec::new();
+        let mut buf = [0u8; 1024];
+        while seen_ports.len() < 2 {
+            let fut = punch_fut.as_mut().expect("punch_fut still live");
+            tokio::select! {
+                res = fut.as_mut() => {
+                    panic!("MakeHole completed unexpectedly without peer response: {res:?}");
+                }
+                recv = tokio::time::timeout(Duration::from_secs(2), observer_sock.recv_from(&mut buf)) => {
+                    let (_n, from) = recv
+                        .expect("initial base probe must arrive within 2s")
+                        .expect("observer recv_from");
+                    if !seen_ports.contains(&from.port()) {
+                        seen_ports.push(from.port());
+                    }
+                }
+            }
+        }
+        {
+            let fut = punch_fut.as_mut().expect("punch_fut still live");
+            let timed = tokio::time::timeout(Duration::from_millis(20), fut.as_mut()).await;
+            assert!(timed.is_err(), "20ms drive must cancel MakeHole early");
+        }
+        drop(punch_fut.take());
+        let dropped_at = Instant::now();
+
+        assert!(
+            seen_ports.contains(&primary_addr.port()),
+            "primary socket port must be among initial probes: {seen_ports:?}"
+        );
+        let extra_port = seen_ports
+            .into_iter()
+            .find(|&p| p != primary_addr.port())
+            .expect("extra listen_random_ports socket must have probed");
+        let extra_bind_addr = SocketAddr::from(([0, 0, 0, 0], extra_port));
+
+        // Both `primary_addr` and `extra_bind_addr` remain `AddrInUse` for as
+        // long as any leaked `send_random_ports` task holds `Arc<UdpSocket>`.
+        // Attempt `UdpSocket::bind` at least once per iteration before checking
+        // the 1s ceiling (30x below the ~30s leak, immune to CI preemption).
+        let deadline = Duration::from_millis(950);
+        let mut rebound_primary = None;
+        let mut rebound_extra = None;
+        loop {
+            if rebound_primary.is_none() {
+                rebound_primary = tokio::net::UdpSocket::bind(primary_addr).await.ok();
+            }
+            if rebound_extra.is_none() {
+                rebound_extra = tokio::net::UdpSocket::bind(extra_bind_addr).await.ok();
+            }
+            if rebound_primary.is_some() && rebound_extra.is_some() {
+                break;
+            }
+            if dropped_at.elapsed() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let elapsed = dropped_at.elapsed();
+
+        assert!(
+            rebound_primary.is_some() && rebound_extra.is_some(),
+            "random-port probe tasks leaked sockets past drop ({elapsed:?} elapsed; primary={}, extra={})",
+            rebound_primary.is_some(),
+            rebound_extra.is_some(),
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "probe tasks must stop within < 1s of drop, took {elapsed:?}",
+        );
+    }
+
+    #[tokio::test]
+    async fn makehole_receiver_echo_waits_for_probe_ttl_lock() {
+        use super::{
+            decode_detect_msg, derive_detect_key, encode_detect_msg, wait_detect_on_any,
+            NatHoleDetectSid,
+        };
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let orig_ttl = 64u32;
+        let sid = "sid-ttl-lock-race";
+        let key = derive_detect_key("ttl-lock-race-secret");
+
+        let recv_sock = Arc::new(
+            tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("bind recv_sock"),
+        );
+        recv_sock.set_ttl(orig_ttl).expect("set orig_ttl");
+        let recv_addr = recv_sock.local_addr().expect("recv local_addr");
+
+        let peer_sock = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind peer_sock");
+        let peer_addr = peer_sock.local_addr().expect("peer local_addr");
+
+        let ttl_lock = Arc::new(tokio::sync::Mutex::new(orig_ttl));
+        // Simulate an in-flight random-port probe holding the per-socket TTL
+        // mutex with TTL temporarily lowered to 1.
+        let held_probe_guard = ttl_lock.clone().lock_owned().await;
+        recv_sock.set_ttl(1).expect("lower probe ttl");
+
+        let recv_for_task = recv_sock.clone();
+        let lock_for_task = ttl_lock.clone();
+        let detect_task = tokio::spawn(async move {
+            let refs = [recv_for_task.as_ref()];
+            let locks = [Some(lock_for_task)];
+            let peers = [peer_addr];
+            wait_detect_on_any(
+                &refs,
+                &locks,
+                &peers,
+                "receiver",
+                2_000,
+                Some(sid),
+                Some(&key),
+            )
+            .await
+        });
+
+        let probe =
+            encode_detect_msg(&NatHoleDetectSid::new(sid, false), &key).expect("encode probe");
+        peer_sock
+            .send_to(&probe, recv_addr)
+            .await
+            .expect("send probe");
+
+        let mut buf = [0u8; 1024];
+        // While the probe lock is held at TTL=1, wait_detect_on_any must block
+        // rather than transmitting the echo packet at lowered TTL=1.
+        let premature_echo =
+            tokio::time::timeout(Duration::from_millis(30), peer_sock.recv_from(&mut buf)).await;
+        assert!(
+            premature_echo.is_err(),
+            "receiver echo must wait for per-socket TTL lock before transmitting"
+        );
+
+        // Release the mutex without manually restoring TTL: wait_detect_on_any
+        // itself must restore `*guard` (`orig_ttl`) under the lock before send_to.
+        drop(held_probe_guard);
+
+        let (n, from) = tokio::time::timeout(Duration::from_secs(2), peer_sock.recv_from(&mut buf))
+            .await
+            .expect("echo recv timeout")
+            .expect("echo recv");
+        assert_eq!(from, recv_addr);
+        let echo_msg = decode_detect_msg(&buf[..n], &key).expect("decode echo");
+        assert_eq!(echo_msg.sid, sid);
+        assert!(echo_msg.response);
+        assert_eq!(recv_sock.ttl().expect("restored ttl"), orig_ttl);
+
+        let (win_idx, got_peer) = detect_task
+            .await
+            .expect("join detect_task")
+            .expect("detect ok");
+        assert_eq!(win_idx, 0);
+        assert_eq!(got_peer, peer_addr);
     }
 }

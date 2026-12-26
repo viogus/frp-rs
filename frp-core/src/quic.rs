@@ -277,6 +277,12 @@ impl QuicConnection {
         self.conn.close(0u32.into(), reason);
     }
 
+    /// Return whether the QUIC connection has closed (locally, via peer
+    /// `CONNECTION_CLOSE`, or via idle/reset timeout; Go frp `#5713`).
+    pub fn is_closed(&self) -> bool {
+        self.conn.close_reason().is_some()
+    }
+
     /// Increase or reduce the peer-initiated bidirectional stream credit.
     pub fn set_max_concurrent_bi_streams(&self, count: u32) {
         self.conn.set_max_concurrent_bi_streams(count.max(1).into());
@@ -503,18 +509,42 @@ pub async fn dial_quic(
     use_system_ca: bool,
     skip_verify: bool,
 ) -> io::Result<(QuicStream, QuicConnection)> {
-    dial_quic_with_params(
+    dial_quic_until(
+        addr,
+        server_name,
+        ca_file,
+        quic_dial_deadline(dial_timeout_secs),
+        use_system_ca,
+        skip_verify,
+    )
+    .await
+}
+
+/// Dial a QUIC connection to a remote peer with default transport parameters
+/// under a caller-supplied unified `deadline` (so pre-dial DNS resolution,
+/// QUIC handshake, and initial `open_bi` share one monotonic budget).
+pub(crate) async fn dial_quic_until(
+    addr: &str,
+    server_name: &str,
+    ca_file: Option<&str>,
+    deadline: Option<tokio::time::Instant>,
+    use_system_ca: bool,
+    skip_verify: bool,
+) -> io::Result<(QuicStream, QuicConnection)> {
+    let connection = dial_quic_connection_until(
         addr,
         server_name,
         ca_file,
         None,
         None,
         QuicTransportParams::default(),
-        dial_timeout_secs,
+        deadline,
         use_system_ca,
         skip_verify,
     )
-    .await
+    .await?;
+    let stream = open_initial_quic_bi_stream(addr, &connection, deadline).await?;
+    Ok((stream, connection))
 }
 
 /// Compute an optional deadline from `dial_timeout_secs`.
@@ -576,6 +606,26 @@ fn normalize_quic_sni(server_name: &str) -> &str {
     }
 }
 
+async fn open_initial_quic_bi_stream(
+    addr: &str,
+    connection: &QuicConnection,
+    deadline: Option<tokio::time::Instant>,
+) -> io::Result<QuicStream> {
+    match deadline {
+        Some(dl) => match tokio::time::timeout_at(dl, connection.open_bi()).await {
+            Ok(res) => res,
+            Err(_) => {
+                connection.close(b"dial timeout");
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("QUIC stream open timeout to {addr}"),
+                ))
+            }
+        },
+        None => connection.open_bi().await,
+    }
+}
+
 /// Dial a QUIC connection to a remote peer with custom transport parameters
 /// and optional client certificate (mTLS).
 #[allow(clippy::too_many_arguments)]
@@ -603,19 +653,7 @@ pub async fn dial_quic_with_params(
         skip_verify,
     )
     .await?;
-    let stream = match deadline {
-        Some(dl) => match tokio::time::timeout_at(dl, connection.open_bi()).await {
-            Ok(res) => res?,
-            Err(_) => {
-                connection.close(b"dial timeout");
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("QUIC stream open timeout to {addr}"),
-                ));
-            }
-        },
-        None => connection.open_bi().await?,
-    };
+    let stream = open_initial_quic_bi_stream(addr, &connection, deadline).await?;
     Ok((stream, connection))
 }
 
@@ -922,31 +960,159 @@ fn cached_quic_client_tls_config(
     Ok(quic_tls)
 }
 
+/// Thin [`quinn::Runtime`] wrapper around [`quinn::TokioRuntime`] that records
+/// spawned driver `JoinHandle`s while a dial handshake is in flight.
+///
+/// Once the handshake succeeds, `disarm()` detaches the handles so the live
+/// connection runs with zero extra bookkeeping. If the handshake times out or
+/// is cancelled, aborting the endpoint/connection driver tasks after
+/// `endpoint.close(...)` releases the bound UDP socket immediately instead of
+/// holding the fd across `quinn-proto`'s `3 * PTO` draining timer.
+#[derive(Debug, Default)]
+struct DialQuicRuntime {
+    handles: std::sync::Mutex<Option<Vec<tokio::task::JoinHandle<()>>>>,
+}
+
+impl DialQuicRuntime {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            handles: std::sync::Mutex::new(Some(Vec::with_capacity(2))),
+        })
+    }
+
+    fn disarm(&self) {
+        let _ = self
+            .handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+    }
+
+    async fn abort_all(&self) {
+        let handles = self
+            .handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_default();
+        for h in &handles {
+            h.abort();
+        }
+        for h in handles {
+            let _ = h.await;
+        }
+    }
+}
+
+struct DialQuicRuntimeGuard(Arc<DialQuicRuntime>);
+
+impl Drop for DialQuicRuntimeGuard {
+    fn drop(&mut self) {
+        if let Some(handles) = self
+            .0
+            .handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            for h in handles {
+                h.abort();
+            }
+        }
+    }
+}
+
+impl quinn::Runtime for DialQuicRuntime {
+    fn new_timer(&self, i: std::time::Instant) -> Pin<Box<dyn quinn::AsyncTimer>> {
+        quinn::Runtime::new_timer(&quinn::TokioRuntime, i)
+    }
+
+    fn spawn(&self, future: Pin<Box<dyn std::future::Future<Output = ()> + Send>>) {
+        let handle = tokio::spawn(future);
+        if let Some(handles) = self
+            .handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            handles.push(handle);
+        }
+    }
+
+    fn wrap_udp_socket(
+        &self,
+        t: std::net::UdpSocket,
+    ) -> io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
+        quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, t)
+    }
+
+    fn now(&self) -> std::time::Instant {
+        quinn::Runtime::now(&quinn::TokioRuntime)
+    }
+}
+
 pub async fn quic_dial_conn_on_socket(
     socket: std::net::UdpSocket,
     remote: SocketAddr,
     server_name: &str,
     params: QuicTransportParams,
 ) -> io::Result<QuicConnection> {
+    quic_dial_conn_on_socket_with_timeout(socket, remote, server_name, params, None).await
+}
+
+/// Dial a QUIC connection on an existing UDP socket with an optional handshake
+/// timeout (`None` leaves quinn's transport timers in charge).
+///
+/// On timeout, closes the `quinn::Endpoint` with `"dial timeout"` and aborts
+/// the endpoint's background driver tasks so the bound UDP port is released
+/// promptly (Go frp `#5748` / `#5710`).
+pub async fn quic_dial_conn_on_socket_with_timeout(
+    socket: std::net::UdpSocket,
+    remote: SocketAddr,
+    server_name: &str,
+    params: QuicTransportParams,
+    dial_timeout: Option<std::time::Duration>,
+) -> io::Result<QuicConnection> {
     let quic_tls = cached_insecure_quic_client_config()?;
     let mut client_config = quinn::ClientConfig::new(quic_tls);
     client_config.transport_config(Arc::new(build_quic_transport_config(&params)));
 
     configure_quic_udp_socket(&socket);
+    let runtime = DialQuicRuntime::new();
+    let _runtime_guard = DialQuicRuntimeGuard(runtime.clone());
     let mut endpoint = quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
         None,
         socket,
-        Arc::new(quinn::TokioRuntime),
+        runtime.clone(),
     )
     .map_err(|e| io::Error::other(format!("quinn endpoint: {e}")))?;
     endpoint.set_default_client_config(client_config);
 
-    let conn = endpoint
-        .connect(remote, server_name)
-        .map_err(|e| io::Error::other(format!("quinn connect: {e}")))?
-        .await
-        .map_err(|e| io::Error::other(format!("quinn connecting: {e}")))?;
+    let sni = normalize_quic_sni(server_name);
+    let connecting = endpoint
+        .connect(remote, sni)
+        .map_err(|e| io::Error::other(format!("quinn connect: {e}")))?;
+    let deadline = dial_timeout.and_then(|d| tokio::time::Instant::now().checked_add(d));
+    let conn = match deadline {
+        Some(dl) => match tokio::time::timeout_at(dl, connecting).await {
+            Ok(res) => res.map_err(|e| io::Error::other(format!("quinn connecting: {e}")))?,
+            Err(_) => {
+                endpoint.close(quinn::VarInt::from_u32(0), b"dial timeout");
+                tokio::task::yield_now().await;
+                drop(endpoint);
+                runtime.abort_all().await;
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("QUIC dial timeout to {remote}"),
+                ));
+            }
+        },
+        None => connecting
+            .await
+            .map_err(|e| io::Error::other(format!("quinn connecting: {e}")))?,
+    };
+    runtime.disarm();
     Ok(QuicConnection { conn })
 }
 
@@ -1023,12 +1189,17 @@ pub async fn quic_accept_on_socket(
     )
     .map_err(|e| io::Error::other(format!("quinn endpoint: {e}")))?;
 
-    let deadline =
-        tokio::time::Instant::now() + accept_timeout.max(std::time::Duration::from_millis(1));
+    let deadline = tokio::time::Instant::now()
+        .checked_add(accept_timeout.max(std::time::Duration::from_millis(1)));
     const MAX_CONCURRENT_HANDSHAKES: usize = 16;
     const MAX_UNEXPECTED_PEER_WARNS: usize = 4;
 
-    let deadline_sleep = tokio::time::sleep_until(deadline);
+    let deadline_sleep = async {
+        match deadline {
+            Some(dl) => tokio::time::sleep_until(dl).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
     tokio::pin!(deadline_sleep);
     let mut handshakes: tokio::task::JoinSet<Result<quinn::Connection, quinn::ConnectionError>> =
         tokio::task::JoinSet::new();
@@ -1906,5 +2077,79 @@ mod tests {
             bad.is_err(),
             "bracketed DNS name [example.com] must fail invalid server name validation"
         );
+    }
+
+    #[tokio::test]
+    async fn quic_dial_conn_on_socket_times_out_and_closes_endpoint() {
+        use std::time::Duration;
+
+        // Unresponsive UDP peer: stays bound so no ICMP unreachable is sent,
+        // and never replies to QUIC Initial datagrams.
+        let peer_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind unresponsive peer");
+        let peer_addr = peer_sock.local_addr().expect("peer addr");
+
+        let client_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind client udp");
+        let client_addr = client_sock.local_addr().expect("client addr");
+
+        let started = std::time::Instant::now();
+        let dial_res = tokio::time::timeout(
+            Duration::from_secs(1),
+            quic_dial_conn_on_socket_with_timeout(
+                client_sock,
+                peer_addr,
+                "127.0.0.1",
+                QuicTransportParams::default(),
+                Some(Duration::from_millis(150)),
+            ),
+        )
+        .await
+        .expect("quic_dial_conn_on_socket_with_timeout must time out within < 1s");
+
+        let err = match dial_res {
+            Ok(_) => panic!("dial to unresponsive UDP peer must time out"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "got: {err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "elapsed {:?}",
+            started.elapsed()
+        );
+
+        let rebound = std::net::UdpSocket::bind(client_addr)
+            .expect("client UDP port must be closed and rebindable after dial timeout");
+        assert_eq!(rebound.local_addr().expect("rebound addr"), client_addr);
+        drop(peer_sock);
+    }
+
+    #[tokio::test]
+    async fn dial_quic_until_honors_near_instant_deadline() {
+        use std::time::Duration;
+
+        let peer_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind unresponsive peer");
+        let peer_addr = peer_sock.local_addr().expect("peer addr");
+
+        let started = std::time::Instant::now();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(120);
+        let res = dial_quic_until(
+            &peer_addr.to_string(),
+            "127.0.0.1",
+            None,
+            Some(deadline),
+            false,
+            true,
+        )
+        .await;
+        let err = match res {
+            Ok(_) => panic!("dial_quic_until to unresponsive peer must time out"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "got: {err}");
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "dial_quic_until must honor caller's remaining Instant deadline, elapsed {:?}",
+            started.elapsed()
+        );
+        drop(peer_sock);
     }
 }

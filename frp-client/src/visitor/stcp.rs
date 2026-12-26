@@ -137,17 +137,16 @@ pub(crate) async fn run_visitor_listener(config: VisitorListenerConfig) {
     // task (process_tunnel_start_events) and — when keep_tunnel_open is set —
     // the keepTunnelOpenWorker. The session outlives individual user
     // connections; only listener teardown cancels the background tasks.
-    let tunnel_slot: Arc<tokio::sync::Mutex<Option<Arc<TunnelSession>>>> =
-        Arc::new(tokio::sync::Mutex::new(None));
-    // Go: `startTunnelCh: make(chan struct{})` is UNBUFFERED (visitor.go:114)
-    // — a non-blocking send succeeds only while the receiver is parked in
-    // select. tokio's mpsc panics on capacity 0 ("requires buffer > 0"), so
-    // the cap-1 channel plus the `start_armed` flag emulate the Go unbuffered
-    // parked-gate: try_sends are gated on the flag (set only while the
-    // receiver is parked in recv), so a signal is never buffered mid-punch —
-    // the cap-1 slot stays empty.
+    let tunnel_slot = TunnelSlot::new();
+    // Capacity-1 start channel gated by `start_armed` (Go `#5714`):
+    // `start_armed` starts `true` (so an immediate connection before
+    // `process_tunnel_start_events` is first polled never loses its initial
+    // wake) and is `false` ONLY while a hole punch is actively committed and
+    // guaranteed to bump `tunnel_slot`'s state notifier. While parked or in
+    // post-punch cooldown, `start_armed` is `true` so up to one pending wake
+    // buffers across cooldown without queueing duplicate mid-punch signals.
     let (start_tx, start_rx) = mpsc::channel::<()>(1);
-    let start_armed: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    let start_armed: Arc<AtomicBool> = new_tunnel_start_armed();
 
     if visitor_type == "xtcp" {
         let punch_cfg = XtcpPunchConfig {
@@ -160,11 +159,13 @@ pub(crate) async fn run_visitor_listener(config: VisitorListenerConfig) {
             vtx: visitor_tx.clone(),
             cancel: listener_cancel.clone(),
             #[cfg(all(feature = "quic", feature = "kcp"))]
+            dial_timeout_secs,
+            #[cfg(all(feature = "quic", feature = "kcp"))]
             quic_params,
         };
         // processTunnelStartEvents (Go parity): re-punch on demand, ≥10s
-        // apart. Runs for the listener lifetime. It owns the receiver side of
-        // the parked-gate: armed=true only while it is parked in recv.
+        // apart. Runs for the listener lifetime. It owns `start_armed`,
+        // flipping it `false` only while actively executing a hole punch.
         let slot_ev = tunnel_slot.clone();
         let cancel_ev = listener_cancel.clone();
         let punch_cfg_ev = punch_cfg.clone();
@@ -271,9 +272,9 @@ pub(crate) async fn run_visitor_listener(config: VisitorListenerConfig) {
 
                 // XTCP: the listener's session slot + re-punch signal, shared
                 // with the background tasks above (Go v0.71 persistent tunnel).
-                // `start_armed` is the parked-gate: signals only reach the
-                // receiver while it is parked in recv (Go unbuffered
-                // startTunnelCh semantics).
+                // `start_armed` is `true` at startup, while parked, and during
+                // post-punch cooldown (Go `#5714`), dropping to `false` only
+                // while a hole punch is actively in flight.
                 let tunnel_slot = tunnel_slot.clone();
                 let start_tx = start_tx.clone();
                 let start_armed = start_armed.clone();
@@ -459,18 +460,26 @@ pub(crate) async fn run_visitor_listener(config: VisitorListenerConfig) {
                             Some(rid).filter(|s| !s.is_empty()),
                         );
                         debug!(visitor_name = %visitor_name, "NewVisitorConn message prepared");
-                        if let Err(e) = server_conn.write_v1_frame(&nvc).await {
+                        if let Err(e) = write_visitor_conn_handshake(
+                            &mut server_conn,
+                            false,
+                            &nvc,
+                            transport.dial_timeout_secs,
+                        )
+                        .await
+                        {
                             warn!(visitor_name = %visitor_name, error = %e, "Visitor '{}': STCP fallback send NewVisitorConn failed: {}", visitor_name, e);
                             return;
                         }
                         info!(visitor_name = %visitor_name, stcp_proxy_name = %stcp_proxy_name, "Visitor '{}': fell back to STCP relay for '{}'", visitor_name, stcp_proxy_name);
 
                         // Read NewVisitorConnResp before bridging. Bound the
-                        // wait: a server that accepts the dial but never answers
-                        // must not pin this task (and its user connection) for
-                        // the lifetime of the tunnel — mirrors
-                        // read_start_work_conn_with_timeout (work_conn.rs).
-                        let resp_timeout = Duration::from_secs(transport.dial_timeout_secs.max(1));
+                        // wait (`#5706` preserves a 10s read timeout when
+                        // `dial_timeout_secs == 0`): a server that accepts the
+                        // dial but never answers must not pin this task (and
+                        // its user connection) for the lifetime of the tunnel.
+                        let resp_timeout =
+                            visitor_response_read_timeout(transport.dial_timeout_secs);
                         match tokio::time::timeout(resp_timeout, server_conn.read_v1_frame()).await
                         {
                             Ok(Ok(FrpMessage::NewVisitorConnResp(resp))) => {
@@ -553,18 +562,26 @@ pub(crate) async fn run_visitor_listener(config: VisitorListenerConfig) {
                             Some(rid).filter(|s| !s.is_empty()),
                         );
                         debug!(visitor_name = %visitor_name, "NewVisitorConn message prepared");
-                        if let Err(e) = server_conn.write_v1_frame(&nvc).await {
+                        if let Err(e) = write_visitor_conn_handshake(
+                            &mut server_conn,
+                            false,
+                            &nvc,
+                            transport.dial_timeout_secs,
+                        )
+                        .await
+                        {
                             warn!(visitor_name = %visitor_name, error = %e, "Visitor '{}': send NewVisitorConn failed: {}", visitor_name, e);
                             return;
                         }
                         debug!(visitor_name = %visitor_name, sn = %sn, "Visitor '{}': sent NewVisitorConn for '{}'", visitor_name, sn);
 
                         // Read NewVisitorConnResp before bridging. Bound the
-                        // wait: a server that accepts the dial but never answers
-                        // must not pin this task (and its user connection) for
-                        // the lifetime of the tunnel — mirrors
-                        // read_start_work_conn_with_timeout (work_conn.rs).
-                        let resp_timeout = Duration::from_secs(transport.dial_timeout_secs.max(1));
+                        // wait (`#5706` preserves a 10s read timeout when
+                        // `dial_timeout_secs == 0`): a server that accepts the
+                        // dial but never answers must not pin this task (and
+                        // its user connection) for the lifetime of the tunnel.
+                        let resp_timeout =
+                            visitor_response_read_timeout(transport.dial_timeout_secs);
                         match tokio::time::timeout(resp_timeout, server_conn.read_v1_frame()).await
                         {
                             Ok(Ok(FrpMessage::NewVisitorConnResp(resp))) => {
