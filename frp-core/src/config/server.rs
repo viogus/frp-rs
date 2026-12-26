@@ -551,6 +551,10 @@ impl ServerConfig {
         if !self.tls_ca_file.is_empty() && !self.tls_only {
             self.tls_only = true;
         }
+        // Go #5696: `for i := range c.HTTPPlugins { c.HTTPPlugins[i].Complete() }`
+        for plugin in &mut self.http_plugins {
+            plugin.complete();
+        }
     }
 }
 
@@ -1102,11 +1106,14 @@ fn default_web_server_addr() -> String {
     "127.0.0.1".into()
 }
 
+/// Default timeout in seconds for server HTTP plugin calls (Go #5696: 30s).
+pub const DEFAULT_HTTP_PLUGIN_TIMEOUT_SECS: u64 = 30;
+
 /// Server-side HTTP plugin configuration.
 /// Each plugin is an external HTTP service that frps calls on
 /// lifecycle events (login, new_proxy, close_proxy).
 /// Go frp compat: HTTPPluginOptions.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HttpPluginConfig {
     /// Plugin name for logging.
     #[serde(default)]
@@ -1124,8 +1131,12 @@ pub struct HttpPluginConfig {
     /// Empty means all operations.
     #[serde(default)]
     pub ops: Vec<String>,
-    /// Timeout in seconds for HTTP call (default: 5).
-    #[serde(default = "default_plugin_timeout")]
+    /// Timeout in seconds for HTTP call (Go #5696 `timeoutSeconds`, default: 30).
+    /// Signed so negative values reach `validate_server_config` with Go's error.
+    #[serde(default, alias = "timeoutSeconds")]
+    pub timeout_seconds: Option<i64>,
+    /// Legacy frp-rs timeout alias in seconds (0 before `complete()`).
+    #[serde(default)]
     pub timeout: u64,
     /// When true, the plugin response determines approve/reject.
     /// When false (default), the plugin is notify-only.
@@ -1137,8 +1148,36 @@ pub struct HttpPluginConfig {
     pub tls_verify: bool,
 }
 
-fn default_plugin_timeout() -> u64 {
-    5
+impl HttpPluginConfig {
+    /// Effective HTTP request timeout in seconds:
+    /// 1. `timeout_seconds` when `Some(v) if v > 0`
+    /// 2. legacy `timeout` when `> 0`
+    /// 3. `30` (`DEFAULT_HTTP_PLUGIN_TIMEOUT_SECS`)
+    pub fn effective_timeout_secs(&self) -> u64 {
+        match self.timeout_seconds {
+            Some(v) if v > 0 => v as u64,
+            _ if self.timeout > 0 => self.timeout,
+            _ => DEFAULT_HTTP_PLUGIN_TIMEOUT_SECS,
+        }
+    }
+
+    /// Complete `None | Some(0)` `timeout_seconds` (and sync legacy `timeout`)
+    /// to [`Self::effective_timeout_secs`], preserving negative `timeout_seconds`
+    /// so validation still rejects invalid negative values if `complete()` runs
+    /// first (Go `HTTPPluginOptions.Complete()`: `EmptyOr(TimeoutSeconds, 30)`).
+    pub fn complete(&mut self) {
+        match self.timeout_seconds {
+            Some(v) if v < 0 => {}
+            None | Some(0) => {
+                let eff = self.effective_timeout_secs();
+                self.timeout_seconds = Some(eff.min(i64::MAX as u64) as i64);
+                self.timeout = eff;
+            }
+            Some(v) => {
+                self.timeout = v as u64;
+            }
+        }
+    }
 }
 
 /// QUIC transport options.

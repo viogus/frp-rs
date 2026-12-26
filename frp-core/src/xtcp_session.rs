@@ -11,8 +11,8 @@
 //!
 //! - [`XtcpTunnelSession`] — yamux-over-KCP when the `tcp-mux` feature is on
 //!   (Go parity: `fmux.Client`/`fmux.Server` with `KeepAliveInterval=10s` —
-//!   Go sends real keepalive pings; yamux-rs has no keepalive machinery, so
-//!   the tunnel sends none. Idle half-open tunnels are reclaimed by a
+//!   yamux's RTT module sends pings at `ping_interval` (10s default) without
+//!   timing out on missing pongs. Idle half-open tunnels are reclaimed by a
 //!   driver-side idle watchdog instead: the transport is wrapped in
 //!   [`ReadActivity`], which stamps a timestamp on every inbound read, and
 //!   the driver closes the session after [`TUNNEL_IDLE_CLOSE_MS`] (90s) of
@@ -85,9 +85,9 @@ const MAX_TUNNEL_STREAMS: usize = 256;
 /// detection never trips).
 ///
 /// Implementation choice (documented per the round-13 plan): a DRIVER-SIDE
-/// IDLE WATCHDOG over a yamux keepalive ping. The vendored yamux 0.14
-/// exposes no ping/keepalive API (its RTT pings are internal and never
-/// time out), so a Go-style "3 missed 10s keepalives → close" countdown is
+/// IDLE WATCHDOG over yamux's RTT pings. Although `Config::set_ping_interval`
+/// configures the outbound ping period (10s default), yamux's RTT pings never
+/// time out on missing pongs, so a "3 missed keepalives → close" countdown is
 /// not reachable from the driver. Instead the driver observes inbound KCP
 /// input directly: an ALIVE idle tunnel carries a yamux ping (or pong)
 /// roughly every 5-10s — both sides' connections send a ping every 10s and
@@ -396,7 +396,7 @@ pub async fn xtcp_p2p_connect_yamux_session(
     key: Option<&[u8; 16]>,
 ) -> Result<XtcpTunnelSession, String> {
     use tokio_util::compat::TokioAsyncReadCompatExt;
-    use yamux::{Config, Connection, Mode};
+    use yamux::{Connection, Mode};
 
     // 1. Punch hole + create KCP stream.
     let kcp_stream = crate::xtcp_p2p::xtcp_p2p_connect(
@@ -435,30 +435,16 @@ pub async fn xtcp_p2p_connect_yamux_session(
 
     // 3. Create the yamux Connection. Go frp v0.71 sets
     //    KeepAliveInterval=10s and MaxStreamWindowSize=6MB in the XTCP path
-    //    (fmux.Config; the fatedier fork sends real ping frames). yamux-rs
-    //    0.14 has NO keepalive field — its Config has no ping machinery — so
-    //    the tunnel data plane sends no keepalive pings at all. Idle
+    //    (fmux.Config; the fatedier fork times out unanswered pings). yamux
+    //    sends RTT pings every 10s by default (`Config::ping_interval`) without
+    //    an internal pong-timeout reaper. Idle
     //    half-open tunnels are reclaimed by the driver-side idle watchdog
     //    instead (ReadActivity timestamp vs TUNNEL_IDLE_CLOSE_MS — an alive
     //    idle peer still delivers yamux ping/pong frames every ~10s, so 90s
     //    of silence proves the peer is gone); outbound-only traffic with a
     //    dead peer still dies via KCP send-side dead-link. Only the receive
     //    window needs setting (same values as the per-stream path).
-    let mut yamux_cfg = Config::default();
-    yamux_cfg.set_max_connection_receive_window(Some(6 * 1024 * 1024 * 64));
-    // Round-13 per-stream window cap: Go frp pins MaxStreamWindowSize=6MiB
-    // on the XTCP data plane (client/connector.go `MaxStreamWindowSize`,
-    // client/visitor/xtcp.go + server/service.go — 6<<20). yamux-rs
-    // auto-tunes a single stream's receive window up to the connection
-    // limit (~320MiB at this 384MiB connection window, see
-    // `ConnectionWindowUpdate`), so one stream could claim the entire
-    // window — the vendored `max_stream_receive_window` cap (vendor
-    // fork, default None = crates.io behavior) restores Go's per-stream
-    // bound; the connection window keeps bounding the sum.
-    yamux_cfg.set_max_stream_receive_window(Some(6 * 1024 * 1024));
-    yamux_cfg.set_max_num_streams(MAX_TUNNEL_STREAMS);
-    yamux_cfg.set_split_send_size(crate::mux::mux_split_size(*crate::buffer_pool::BUFFER_SIZE));
-    yamux_cfg.set_window_growth_seed_rtt(Some(std::time::Duration::from_millis(250)));
+    let yamux_cfg = xtcp_tunnel_yamux_config();
     let mode = if yamux_client {
         Mode::Client
     } else {
@@ -496,6 +482,28 @@ pub async fn xtcp_p2p_connect_yamux_session(
         stall,
         crate::mux::DEFAULT_WRITE_DEADLINE,
     ))
+}
+
+/// Build the yamux `Config` for persistent XTCP KCP tunnel sessions (`#5685`).
+#[cfg(feature = "tcp-mux")]
+fn xtcp_tunnel_yamux_config() -> yamux::Config {
+    let mut yamux_cfg = yamux::Config::default();
+    yamux_cfg.set_max_connection_receive_window(Some(6 * 1024 * 1024 * 64));
+    yamux_cfg.set_initial_stream_receive_window(512 * 1024);
+    // Round-13 per-stream window cap: Go frp pins MaxStreamWindowSize=6MiB
+    // on the XTCP data plane (client/connector.go `MaxStreamWindowSize`,
+    // client/visitor/xtcp.go + server/service.go — 6<<20). yamux-rs
+    // auto-tunes a single stream's receive window up to the connection
+    // limit (~320MiB at this 384MiB connection window, see
+    // `ConnectionWindowUpdate`), so one stream could claim the entire
+    // window — the vendored `max_stream_receive_window` cap (vendor
+    // fork, default None = crates.io behavior) restores Go's per-stream
+    // bound; the connection window keeps bounding the sum.
+    yamux_cfg.set_max_stream_receive_window(Some(6 * 1024 * 1024));
+    yamux_cfg.set_max_num_streams(MAX_TUNNEL_STREAMS);
+    yamux_cfg.set_split_send_size(crate::mux::mux_split_size(*crate::buffer_pool::BUFFER_SIZE));
+    yamux_cfg.set_window_growth_seed_rtt(Some(std::time::Duration::from_millis(250)));
+    yamux_cfg
 }
 
 /// A tunnel stream handed out by the driver, tracking it in the driver's
@@ -1495,6 +1503,16 @@ mod tests {
         assert!(
             closed.is_ok(),
             "a stalled XTCP tunnel transport must be torn down at the write deadline, not parked"
+        );
+    }
+
+    #[test]
+    fn xtcp_tunnel_yamux_config_sets_512k_initial_stream_window() {
+        let cfg = xtcp_tunnel_yamux_config();
+        assert_eq!(
+            cfg.initial_stream_receive_window(),
+            512 * 1024,
+            "XTCP yamux tunnel sessions must configure a 512 KiB initial stream receive window"
         );
     }
 }

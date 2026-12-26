@@ -1772,7 +1772,7 @@ jobs:
           guard_subject=scripts/tests/pathline-cite-guard.sh
           guard_subject_pin=fab581a500a64cf2dfe4f65272da18ecbacd0eee76b778528b47f1eb44fdad45
           guard_data_file=scripts/tests/pathline-cite-expectations.txt
-          guard_data_pin=199a998afb0c1adb3c345b0937e669fd38d3e0bf6dea213a1ee96137d9370ab8
+          guard_data_pin=fac6cb17faebf0347efe870af56bd08275090e1ec18c33270d2323b79036ee02
           guard_exact=118
           guard_floor=118
           guard_canary='witness M1: one-line insert reddened notes.md:1'
@@ -2629,7 +2629,7 @@ jobs:
           sed -e 's/\x1b\[[0-9;]*m//g' "$log" > "$log.plain"
           cargo test -p frp-server --no-default-features --features dashboard --lib --color never -- --list 2>&1 | sed -e 's/\x1b\[[0-9;]*m//g' > "$list"
           n=$(grep -E -c '^[^ ].*: test$' "$list" || true)
-          n_expected=413
+          n_expected=423
           status=0
           [ "$run_status" = "0" ] || status=1
           grep -q "test result: ok. $n_expected passed; 0 failed" "$log.plain" || status=1
@@ -4175,8 +4175,8 @@ jobs:
         shell: bash
         run: |
           set -eo pipefail
-          expected=64
-          expected_floor=64
+          expected=65
+          expected_floor=65
           case "$expected_floor" in
             ''|*[!0-9]*)
               echo "::error::frp-server vhost guard: expected_floor must be a non-negative integer (got '$expected_floor')"
@@ -4933,7 +4933,7 @@ jobs:
           set -o pipefail
           status=0
           guard_file=scripts/tests/health-step-log-privacy.sh
-          guard_pin=6fb4be7f50d0200e6594aad9c2a370e5398baf039ee87ba8a067a5d82b033875
+          guard_pin=e418dc5f891918996e93f3c7ebed2e40125a1847ab7252056e5f43218ed4de4b
           guard_exact=114
           guard_floor=114
           log=/tmp/frp-health-step-log-privacy.$$.log

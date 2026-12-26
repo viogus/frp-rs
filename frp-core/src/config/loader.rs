@@ -1657,7 +1657,12 @@ pub(super) fn validate_server_config(cfg: &mut ServerConfig) -> Result<(), Strin
     }
     // An http_plugins entry with neither addr nor path would produce a
     // malformed "http://?version=..." request at runtime — fail at load time.
-    for plugin in &cfg.http_plugins {
+    for (idx, plugin) in cfg.http_plugins.iter().enumerate() {
+        if plugin.timeout_seconds.is_some_and(|v| v < 0) {
+            return Err(format!(
+                "invalid httpPlugins[{idx}].timeoutSeconds, must be non-negative"
+            ));
+        }
         // A path alone would produce the malformed "http:///x" — Go's
         // HTTPPluginOptions.Addr is required. Also reject degenerate addrs
         // like "http://" or "/" that strip to nothing after the scheme.

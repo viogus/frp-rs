@@ -1342,6 +1342,7 @@ mod tests {
             addr: "http://user:pass@127.0.0.1:8080".into(),
             path: "/".into(),
             ops: vec!["login".into()],
+            timeout_seconds: None,
             timeout: 5,
             enable_control: false,
             tls_verify: false,

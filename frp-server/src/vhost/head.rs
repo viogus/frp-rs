@@ -776,10 +776,10 @@ pub(super) fn canonicalize_authority(value: &str) -> &str {
         // unbracketed multi-colon — Go leaves the value untouched.
         value
     };
-    // Strip exactly one trailing dot from FQDNs (Go TrimSuffix — one
-    // dot only, so "example.com.." stays unroutable; registration is
-    // not canonicalized, so a user-registered "example.com." is
-    // unroutable in Go too).
+    // Strip at most one trailing dot from FQDNs (Go CanonicalHost's
+    // TrimSuffix — "example.com.." keeps one trailing dot; Go #5674
+    // normalizes a single trailing dot at route registration and router
+    // lookup as well, so a registered "example.com." routes normally).
     hostname.strip_suffix('.').unwrap_or(hostname)
 }
 

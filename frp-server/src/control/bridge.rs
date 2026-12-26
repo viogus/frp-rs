@@ -148,36 +148,28 @@ async fn relay_plain_fast_inner(
         let work = work_conn
             .into_tcp()
             .expect("try_tcp confirmed raw TCP above");
-        match frp_core::bridge::relay_tcp_fast(user, work).await {
-            Ok((a, b)) => {
-                metrics.record_traffic(a, b);
-            }
-            Err(e) => {
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::ConnectionReset
-                        | std::io::ErrorKind::ConnectionAborted
-                        | std::io::ErrorKind::BrokenPipe
-                        | std::io::ErrorKind::NotConnected
-                        | std::io::ErrorKind::UnexpectedEof
-                ) {
-                    tracing::debug!(error = %e, "TCP fast-path bridge closed: {}", e);
-                } else {
-                    tracing::warn!(error = %e, "TCP fast-path bridge closed with error: {}", e);
-                }
+        if let Err(e) = frp_core::bridge::relay_tcp_fast(user, work, Some(metrics)).await {
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::NotConnected
+                    | std::io::ErrorKind::UnexpectedEof
+            ) {
+                tracing::debug!(error = %e, "TCP fast-path bridge closed: {}", e);
+            } else {
+                tracing::warn!(error = %e, "TCP fast-path bridge closed with error: {}", e);
             }
         }
     } else {
         // Pooled-buffer relay (P3): copy_bidirectional_with_sizes allocated
         // two fresh 32 KiB buffers per bridge call; PoolGuard recycles them
         // across connections (FRP_BRIDGE_BUF_KB still governs the size).
-        match frp_core::bridge::relay_plain_pooled(user_conn, work_conn).await {
-            Ok((a, b)) => {
-                metrics.record_traffic(a, b);
-            }
-            Err(e) => {
-                tracing::debug!(error = %e, "plain fast-path bridge closed: {}", e);
-            }
+        if let Err(e) =
+            frp_core::bridge::relay_plain_pooled(user_conn, work_conn, Some(metrics)).await
+        {
+            tracing::debug!(error = %e, "plain fast-path bridge closed: {}", e);
         }
     }
 }
@@ -680,13 +672,10 @@ async fn run_work_bridge(
                 // EOF, the other is bounded by HALF_CLOSE_LINGER_TIMEOUT (30 s of
                 // idleness) so a silent peer cannot pin both sockets forever.
                 let user_side = UserSide { r: u_r, w: u_w };
-                match frp_core::bridge::relay_plain_pooled(user_side, work_conn).await {
-                    Ok((a, b)) => {
-                        metrics.record_traffic(a, b);
-                    }
-                    Err(e) => {
-                        debug!(error = %e, "XTCP STCP fallback bridge closed: {}", e);
-                    }
+                if let Err(e) =
+                    frp_core::bridge::relay_plain_pooled(user_side, work_conn, Some(&metrics)).await
+                {
+                    debug!(error = %e, "XTCP STCP fallback bridge closed: {}", e);
                 }
             }
             PlainPath::RateLimited => {

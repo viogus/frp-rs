@@ -162,12 +162,12 @@ async fn yamux_client_silent_after_stream_open_dropped_at_post_handshake_deadlin
     let cfg = ServerConfig {
         bind_addr: "127.0.0.1".into(),
         bind_port,
-        // 1s driver keepalive: the yamux driver owns the socket and only
-        // notices the handler's shutdown at its next keepalive tick, so a
-        // short tick keeps the client-visible close ~1s after the ~30s
-        // deadline (inside the 45s helper window).
+        // 30s keepalive (90s dead-time; #5730 reaps silent 1s peers in ~2-3s):
+        // pre-login `server_mux` wakes immediately on `shutdown_rx` when the
+        // handler drops at the ~30s POST_HANDSHAKE_READ_TIMEOUT (inside 45s
+        // and well before the 90s keepalive reaper).
         transport: frp_core::config::ServerTransportConfig {
-            tcp_mux_keepalive_interval: 1,
+            tcp_mux_keepalive_interval: 30,
             ..Default::default()
         },
         auth: test_auth_cfg(),
@@ -314,9 +314,9 @@ async fn tls_yamux_client_silent_after_stream_open_dropped_at_post_handshake_dea
         tls_cert_file: cert_dir.join("server.crt").to_string_lossy().into(),
         tls_key_file: cert_dir.join("server.key").to_string_lossy().into(),
         // tcp_mux stays default-on: exercise the TLS+yamux post-stream read.
-        // 1s driver keepalive: see yamux test above.
+        // 30s keepalive (90s dead-time; #5730 reaps silent 1s peers in ~2-3s).
         transport: frp_core::config::ServerTransportConfig {
-            tcp_mux_keepalive_interval: 1,
+            tcp_mux_keepalive_interval: 30,
             ..Default::default()
         },
         auth: test_auth_cfg(),

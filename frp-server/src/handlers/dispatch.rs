@@ -1215,16 +1215,17 @@ pub(crate) async fn validate_new_work_conn_auth(
 /// Both work-conn paths (dispatch.rs standalone TCP, control/mod.rs yamux
 /// stream) carry the full `NewWorkConn` message — Go's RegisterWorkConn
 /// payload is always `{user, NewWorkConn msg}`.
-#[instrument(skip(state), fields(run_id = %run_id))]
+#[instrument(skip(state, cancel), fields(run_id = %run_id))]
 pub(crate) async fn run_new_work_conn_plugin_with_msg(
     msg: &msg::NewWorkConn,
     run_id: &str,
     state: &AppState,
-) -> Result<Option<msg::NewWorkConn>, String> {
-    // Skip payload construction entirely when no plugins are configured
-    // (the default) — every work conn / yamux stream used to build a
-    // full json! Value just for the notify loop.
-    if state.plugin_manager.is_empty() {
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<Option<msg::NewWorkConn>, crate::plugin::NotifyError> {
+    // Skip payload construction entirely when no NewWorkConn plugin is
+    // configured (the default) — every work conn / yamux stream used to build
+    // a full json! Value just for the notify loop.
+    if !state.plugin_manager.has_op("new_work_conn") {
         return Ok(None);
     }
     // Go pkg/plugin/server/types.go NewWorkConnContent: `user` object +
@@ -1238,7 +1239,7 @@ pub(crate) async fn run_new_work_conn_plugin_with_msg(
     });
     let ret = state
         .plugin_manager
-        .notify("new_work_conn", nwc_content)
+        .notify_cancellable("new_work_conn", nwc_content, cancel)
         .await?;
     match ret {
         // Go parity (server/service.go:878-885): on success
@@ -1248,7 +1249,9 @@ pub(crate) async fn run_new_work_conn_plugin_with_msg(
         // (manager.go:75-96): `unchange:false` + content decoded into a
         // FRESH zero-value struct — fields the plugin omits are zeroed, not
         // preserved. Fail closed on an undecodable mutation.
-        Some(mutated) => crate::plugin::apply_plugin_mutation(msg, mutated).map(Some),
+        Some(mutated) => crate::plugin::apply_plugin_mutation(msg, mutated)
+            .map(Some)
+            .map_err(crate::plugin::NotifyError::Rejected),
         None => Ok(None),
     }
 }
@@ -1292,7 +1295,7 @@ pub(crate) async fn handle_work_conn_inner(
     // mpsc::Sender) from one Ref — the old full-ControlTx clone (two Strings
     // + two Arc bumps) per work conn was pure waste, and the Ref itself must
     // be dropped before the send().await below (round-3 server finding 6).
-    let (ctl_wire_v2, ctl_tx) = {
+    let (ctl_wire_v2, ctl_tx, ctl_cancel) = {
         let Some(ctl) = state.run_id_to_ctl_tx.get(&run_id) else {
             warn!(run_id = %run_id, "no client control found for run id [{}]", run_id);
             // Go parity (F2): reject with a StartWorkConn error frame
@@ -1306,7 +1309,7 @@ pub(crate) async fn handle_work_conn_inner(
             .await;
             return;
         };
-        (ctl.wire_v2, ctl.tx.clone())
+        (ctl.wire_v2, ctl.tx.clone(), ctl.ctl_cancel.clone())
     };
 
     // Go frp v0.71.0: the work connection's wire protocol must match the
@@ -1342,11 +1345,16 @@ pub(crate) async fn handle_work_conn_inner(
     // NewWorkConn plugin hook — Go parity: runs BEFORE auth and may
     // REPLACE the message (`newMsg = &retContent.NewWorkConn`), so a
     // plugin that rewrites privilege_key/timestamp changes what auth
-    // validates. Control-enabled plugins can also reject.
-    match run_new_work_conn_plugin_with_msg(&msg, &run_id, &state).await {
+    // validates. Control-enabled plugins can also reject; control/server
+    // teardown cancels in-flight HTTP calls immediately.
+    match run_new_work_conn_plugin_with_msg(&msg, &run_id, &state, &ctl_cancel).await {
         Ok(Some(mutated)) => msg = mutated,
         Ok(None) => {}
-        Err(reason) => {
+        Err(crate::plugin::NotifyError::Cancelled) => {
+            debug!(run_id = %run_id, "NewWorkConn plugin hook cancelled");
+            return;
+        }
+        Err(crate::plugin::NotifyError::Rejected(reason)) => {
             warn!(run_id = %run_id, reason = %reason, "NewWorkConn plugin hook rejected: {}", reason);
             // Go parity (F2): plugin rejection → StartWorkConn error frame.
             control::reply_work_conn_rejection(
@@ -1488,6 +1496,7 @@ mod nat_hole_visitor_bounded_send_tests {
                 udp_packet_codec: String::new(),
                 wire_v2: false,
                 superseded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                ctl_cancel: tokio_util::sync::CancellationToken::new(),
             },
         );
         let (step2_tx, step2_rx) = oneshot::channel::<()>();

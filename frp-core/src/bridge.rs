@@ -16,42 +16,74 @@ use crate::transport::IoStream;
 const MAX_WORK_TO_USER_BATCH: usize = 256 * 1024;
 
 /// Batch threshold (1 MiB) before flushing per-direction bridge byte counters to
-/// `ProxyMetrics`. Unflushed bytes also flush on `Poll::Pending` and `Drop`.
+/// `ProxyMetrics`. Unflushed bytes also flush every
+/// [`crate::metrics::METRICS_FLUSH_INTERVAL_SECS`] (coarse monotonic clock),
+/// on `Poll::Pending`, and on `Drop`.
 const METRICS_BATCH_FLUSH_BYTES: u64 = 1024 * 1024;
 
-struct BatchedMetricCounter<'a> {
+pub(crate) struct BatchedMetricCounter<'a> {
     target: Option<&'a crate::metrics::ProxyMetrics>,
     is_in: bool,
     pending: u64,
+    last_flush_secs: u64,
 }
 
 impl<'a> BatchedMetricCounter<'a> {
     #[inline]
-    fn new(metrics: Option<&'a Arc<crate::metrics::ProxyMetrics>>, is_in: bool) -> Self {
+    pub(crate) fn new(metrics: Option<&'a Arc<crate::metrics::ProxyMetrics>>, is_in: bool) -> Self {
+        Self::from_ref(metrics.map(Arc::as_ref), is_in)
+    }
+
+    #[inline]
+    pub(crate) fn from_ref(target: Option<&'a crate::metrics::ProxyMetrics>, is_in: bool) -> Self {
+        let last_flush_secs = if target.is_some() {
+            crate::metrics::coarse_mono_secs()
+        } else {
+            0
+        };
         Self {
-            target: metrics.map(Arc::as_ref),
+            target,
             is_in,
             pending: 0,
+            last_flush_secs,
         }
     }
 
     #[inline]
-    fn add(&mut self, bytes: u64) {
+    pub(crate) fn add(&mut self, bytes: u64) {
         if self.target.is_none() || bytes == 0 {
             return;
         }
         self.pending = self.pending.saturating_add(bytes);
-        if self.pending >= METRICS_BATCH_FLUSH_BYTES {
-            self.flush();
+        let now_secs = crate::metrics::coarse_mono_secs();
+        if self.pending >= METRICS_BATCH_FLUSH_BYTES
+            || now_secs.saturating_sub(self.last_flush_secs)
+                >= crate::metrics::METRICS_FLUSH_INTERVAL_SECS
+        {
+            self.flush_at(now_secs);
         }
     }
 
     #[inline]
-    fn flush(&mut self) {
+    pub(crate) fn flush(&mut self) {
+        if self.pending == 0 {
+            return;
+        }
+        let now_secs = if self.target.is_some() {
+            crate::metrics::coarse_mono_secs()
+        } else {
+            0
+        };
+        self.flush_at(now_secs);
+    }
+
+    #[inline]
+    fn flush_at(&mut self, now_secs: u64) {
         if self.pending == 0 {
             return;
         }
         let delta = std::mem::take(&mut self.pending);
+        self.last_flush_secs = now_secs;
         if let Some(m) = self.target {
             if self.is_in {
                 m.record_traffic(delta, 0);
@@ -65,7 +97,17 @@ impl<'a> BatchedMetricCounter<'a> {
 impl Drop for BatchedMetricCounter<'_> {
     #[inline]
     fn drop(&mut self) {
-        self.flush();
+        if self.pending == 0 {
+            return;
+        }
+        let delta = std::mem::take(&mut self.pending);
+        if let Some(m) = self.target {
+            if self.is_in {
+                m.record_traffic(delta, 0);
+            } else {
+                m.record_traffic(0, delta);
+            }
+        }
     }
 }
 
@@ -251,6 +293,7 @@ async fn bridge_user_to_work<W: AsyncWrite + Unpin>(
     let mut in_counter = BatchedMetricCounter::new(metrics.as_ref(), true);
 
     if had_pre_read {
+        let pre_read_len = pre_read.len() as u64;
         // Pre-read bytes (VHost HTTP parsing): write through WorkWriter.
         // CipherWriter variant encrypts automatically.
         if use_compression {
@@ -286,6 +329,7 @@ async fn bridge_user_to_work<W: AsyncWrite + Unpin>(
                 tracing::debug!(error = %e, "bridge user_to_work: pre_read flush error");
                 return;
             }
+            in_counter.add(pre_read_len);
         } else {
             let mut pre_read_buf = pre_read;
             // Pre-read bytes must count against the same bandwidth limit as
@@ -308,6 +352,7 @@ async fn bridge_user_to_work<W: AsyncWrite + Unpin>(
                 tracing::debug!(error = %e, "bridge user_to_work: pre_read flush error");
                 return;
             }
+            in_counter.add(pre_read_len);
         }
     }
 
@@ -331,7 +376,6 @@ async fn bridge_user_to_work<W: AsyncWrite + Unpin>(
                     "bridge user_to_work: read {} bytes",
                     n
                 );
-                in_counter.add(n as u64);
                 n
             }
             Err(e) => {
@@ -367,12 +411,25 @@ async fn bridge_user_to_work<W: AsyncWrite + Unpin>(
                 tracing::debug!(error = %e, "bridge user_to_work: flush error");
                 break;
             }
+            in_counter.add(n as u64);
         } else {
             let slice = &mut buf.as_mut().expect("populated on Ready(Ok)").as_mut_slice()[..n];
             if let Some(lim) = limiter {
                 BandwidthLimiter::consume_shared(lim, slice.len()).await;
             }
-            if let Err(e) = writer.write_bridge_all(slice).await {
+            let write_res = match &mut writer {
+                WorkWriter::Plain(w) => write_all_counting(w, slice, &mut in_counter)
+                    .await
+                    .map(|_| ()),
+                WorkWriter::Encrypted(w) => {
+                    let res = w.write_encrypted(slice).await.map(|_| ());
+                    if res.is_ok() {
+                        in_counter.add(slice.len() as u64);
+                    }
+                    res
+                }
+            };
+            if let Err(e) = write_res {
                 tracing::debug!(error = %e, "bridge user_to_work: write error");
                 break;
             }
@@ -650,9 +707,10 @@ async fn bridge_work_to_user(
                 if let Some(lim) = limiter {
                     BandwidthLimiter::consume_shared(lim, added).await;
                 }
-                out_counter.add(added as u64);
                 if batch_buf.len() >= MAX_WORK_TO_USER_BATCH {
-                    if let Err(e) = user_w.write_all(&batch_buf).await {
+                    if let Err(e) =
+                        write_all_counting(&mut user_w, &batch_buf, &mut out_counter).await
+                    {
                         tracing::debug!(error = %e, "bridge work_to_user: write error (batch)");
                         break 'read_loop;
                     }
@@ -672,8 +730,7 @@ async fn bridge_work_to_user(
                 if let Some(lim) = limiter {
                     BandwidthLimiter::consume_shared(lim, plaintext.len()).await;
                 }
-                out_counter.add(plaintext.len() as u64);
-                if let Err(e) = user_w.write_all(plaintext).await {
+                if let Err(e) = write_all_counting(&mut user_w, plaintext, &mut out_counter).await {
                     tracing::debug!(error = %e, "bridge work_to_user: write error");
                     break 'read_loop;
                 }
@@ -685,7 +742,7 @@ async fn bridge_work_to_user(
             }
         }
         if !batch_buf.is_empty() {
-            if let Err(e) = user_w.write_all(&batch_buf).await {
+            if let Err(e) = write_all_counting(&mut user_w, &batch_buf, &mut out_counter).await {
                 tracing::debug!(error = %e, "bridge work_to_user: write error (batch)");
                 break 'read_loop;
             }
@@ -1222,12 +1279,16 @@ pub const HALF_CLOSE_LINGER_TIMEOUT: Duration = Duration::from_secs(30);
 /// AsyncWrite identically, and the helper then works for any
 /// AsyncRead+AsyncWrite pair (e.g. the client's local `TcpStream`), not
 /// just `IoStream`.
-pub async fn relay_plain_pooled<A, B>(a: A, b: B) -> io::Result<(u64, u64)>
+pub async fn relay_plain_pooled<A, B>(
+    a: A,
+    b: B,
+    metrics: Option<&crate::metrics::ProxyMetrics>,
+) -> io::Result<(u64, u64)>
 where
     A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    relay_plain_pooled_with_linger(a, b, HALF_CLOSE_LINGER_TIMEOUT).await
+    relay_plain_pooled_with_linger(a, b, HALF_CLOSE_LINGER_TIMEOUT, metrics).await
 }
 
 /// Bidirectional relay between two raw `TcpStream`s.
@@ -1242,23 +1303,24 @@ where
 pub async fn relay_tcp_fast(
     a: tokio::net::TcpStream,
     b: tokio::net::TcpStream,
+    metrics: Option<&crate::metrics::ProxyMetrics>,
 ) -> io::Result<(u64, u64)> {
     #[cfg(target_os = "linux")]
     {
-        match crate::splice::try_bridge_splice(a, b).await {
+        match crate::splice::try_bridge_splice(a, b, metrics).await {
             Ok(res) => res,
             Err((a, b, e)) => {
                 tracing::warn!(
                     error = %e,
                     "splice pipe allocation failed ({e}); falling back to pooled TCP relay"
                 );
-                relay_tcp_pooled_with_linger(a, b, HALF_CLOSE_LINGER_TIMEOUT).await
+                relay_tcp_pooled_with_linger(a, b, HALF_CLOSE_LINGER_TIMEOUT, metrics).await
             }
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        relay_tcp_pooled_with_linger(a, b, HALF_CLOSE_LINGER_TIMEOUT).await
+        relay_tcp_pooled_with_linger(a, b, HALF_CLOSE_LINGER_TIMEOUT, metrics).await
     }
 }
 
@@ -1284,6 +1346,7 @@ async fn relay_tcp_pooled_with_linger(
     a: tokio::net::TcpStream,
     b: tokio::net::TcpStream,
     linger: Duration,
+    metrics: Option<&crate::metrics::ProxyMetrics>,
 ) -> io::Result<(u64, u64)> {
     let (mut a_r, mut a_w) = a.into_split();
     let (mut b_r, mut b_w) = b.into_split();
@@ -1292,7 +1355,7 @@ async fn relay_tcp_pooled_with_linger(
         let rx = half_closed_rx.clone();
         let tx = half_closed_tx.clone();
         async move {
-            let n = copy_pooled(&mut a_r, &mut b_w, rx, linger).await?;
+            let n = copy_pooled(&mut a_r, &mut b_w, rx, linger, metrics, true).await?;
             let _ = tx.send(true);
             ignore_peer_closed_shutdown(b_w.shutdown().await)?;
             Ok::<u64, io::Error>(n)
@@ -1301,7 +1364,7 @@ async fn relay_tcp_pooled_with_linger(
     let b_to_a = {
         let tx = half_closed_tx;
         async move {
-            let n = copy_pooled(&mut b_r, &mut a_w, half_closed_rx, linger).await?;
+            let n = copy_pooled(&mut b_r, &mut a_w, half_closed_rx, linger, metrics, false).await?;
             let _ = tx.send(true);
             ignore_peer_closed_shutdown(a_w.shutdown().await)?;
             Ok::<u64, io::Error>(n)
@@ -1318,6 +1381,7 @@ async fn relay_plain_pooled_with_linger<A, B>(
     a: A,
     b: B,
     linger: Duration,
+    metrics: Option<&crate::metrics::ProxyMetrics>,
 ) -> io::Result<(u64, u64)>
 where
     A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -1333,7 +1397,7 @@ where
         let rx = half_closed_rx.clone();
         let tx = half_closed_tx.clone();
         async move {
-            let n = copy_pooled(&mut a_r, &mut b_w, rx, linger).await?;
+            let n = copy_pooled(&mut a_r, &mut b_w, rx, linger, metrics, true).await?;
             // Signal before awaiting the shutdown: the peer's write half is
             // already closed (EOF was read), so the sibling may start its
             // linger window immediately.
@@ -1345,7 +1409,7 @@ where
     let b_to_a = {
         let tx = half_closed_tx;
         async move {
-            let n = copy_pooled(&mut b_r, &mut a_w, half_closed_rx, linger).await?;
+            let n = copy_pooled(&mut b_r, &mut a_w, half_closed_rx, linger, metrics, false).await?;
             let _ = tx.send(true);
             ignore_peer_closed_shutdown(a_w.shutdown().await)?;
             Ok::<u64, io::Error>(n)
@@ -1353,6 +1417,27 @@ where
     };
     let (x, y) = tokio::try_join!(a_to_b, b_to_a)?;
     Ok((x, y))
+}
+
+async fn write_all_counting<W: tokio::io::AsyncWrite + Unpin>(
+    dst: &mut W,
+    mut buf: &[u8],
+    counter: &mut BatchedMetricCounter<'_>,
+) -> io::Result<u64> {
+    let mut written = 0u64;
+    while !buf.is_empty() {
+        let w = dst.write(buf).await?;
+        if w == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write whole buffer",
+            ));
+        }
+        buf = &buf[w..];
+        written += w as u64;
+        counter.add(w as u64);
+    }
+    Ok(written)
 }
 
 async fn read_pooled_flushing<R: tokio::io::AsyncRead + Unpin>(
@@ -1387,6 +1472,7 @@ async fn read_pooled_flushing<R: tokio::io::AsyncRead + Unpin>(
 /// Read from `reader` into a lazily-acquired pooled buffer, releasing the buffer
 /// immediately if `poll_read` returns `Poll::Pending` so idle/half-closed
 /// connections retain 0 B of pooled slab memory while parked.
+#[cfg(test)]
 async fn read_pooled<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
     guard_slot: &mut Option<PoolGuard>,
@@ -1408,20 +1494,23 @@ async fn copy_pooled<R, W>(
     dst: &mut W,
     mut half_closed_rx: tokio::sync::watch::Receiver<bool>,
     linger: Duration,
+    metrics: Option<&crate::metrics::ProxyMetrics>,
+    is_in: bool,
 ) -> io::Result<u64>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
     let mut buf: Option<PoolGuard> = None;
+    let mut counter = BatchedMetricCounter::from_ref(metrics, is_in);
     let mut total = 0u64;
     loop {
         // Scoped so the read future's borrow of `buf` ends before the write
         // below needs it.
         let n = {
-            // Cancel-safe: `read_pooled` only completes `Ready(Ok)` with bytes
-            // already in `buf`, and releases `buf` on every `Pending`.
-            let read = read_pooled(src, &mut buf);
+            // Cancel-safe: `read_pooled_flushing` only completes `Ready(Ok)` with bytes
+            // already in `buf`, flushes pending metrics and releases `buf` on `Pending`.
+            let read = read_pooled_flushing(src, &mut buf, &mut counter);
             tokio::pin!(read);
             if *half_closed_rx.borrow() {
                 match tokio::time::timeout(linger, &mut read).await {
@@ -1453,11 +1542,11 @@ where
             }
         };
         if n == 0 {
+            counter.flush();
             return Ok(total);
         }
-        dst.write_all(&buf.as_ref().expect("populated on Ready(Ok)").raw_buf()[..n])
-            .await?;
-        total += n as u64;
+        let slice = &buf.as_ref().expect("populated on Ready(Ok)").raw_buf()[..n];
+        total += write_all_counting(dst, slice, &mut counter).await?;
     }
 }
 

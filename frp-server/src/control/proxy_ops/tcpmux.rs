@@ -13,7 +13,7 @@ use frp_core::msg;
 
 use crate::service::AppState;
 
-use super::validate::duplicate_domain;
+use super::validate::{collect_domains, duplicate_domain};
 use super::{err_msg, reject_new_proxy, rollback_vhost_conflict};
 
 /// Register TCPMux routes for a tcpmux proxy (domains, subdomain expansion,
@@ -49,41 +49,17 @@ pub(super) async fn register_tcpmux_proxy(
         .await;
         return false;
     }
-    let mut domains: Vec<String> = np.custom_domains.clone().unwrap_or_default();
-
-    // Subdomain routing: {subdomain}.{sub_domain_host} — Go
-    // frp v0.71.0 TCPMuxProxy::httpConnectRun routes
-    // buildDomains(CustomDomains, SubDomain), so a
-    // subdomain-only tcpmux proxy is valid (frpc sends
-    // subdomain for tcpmux). Go's
-    // validateDomainConfigForServer REJECTS a subdomain when
-    // SubDomainHost is unset — the HTTP/HTTPS paths mirror
-    // this accept/reject decision (C1).
-    if let Some(ref subdomain) = np.subdomain {
-        if !subdomain.is_empty() {
-            let sub_host = &state.sub_domain_host;
-            if sub_host.is_empty() {
-                rollback_vhost_conflict(state, run_id, port, false).await;
-                reject_new_proxy(
-                    writer,
-                    &np.proxy_name,
-                    "subdomain is not supported because this feature is not enabled in server"
-                        .into(),
-                    v2,
-                )
-                .await;
-                state.proxy_manager.remove(&np.proxy_name).await;
-                return false;
-            }
-            let full_domain = format!("{}.{}", subdomain, sub_host);
-            info!(full_domain = %full_domain, proxy_name = %np.proxy_name, "Subdomain route: {} → {}", full_domain, np.proxy_name);
-            // No dedup (Go buildDomains parity): a subdomain
-            // expansion colliding with a custom_domains entry is
-            // a duplicate domain — rejected below by the
-            // duplicate-domain gate (Go: the second Muxer.Listen
-            // → Routers.Add hits exist() and rejects).
-            domains.push(full_domain);
+    let (domains, expanded_subdomain) = match collect_domains(np, &state.sub_domain_host) {
+        Ok(res) => res,
+        Err(msg) => {
+            rollback_vhost_conflict(state, run_id, port, false).await;
+            reject_new_proxy(writer, &np.proxy_name, msg.into(), v2).await;
+            state.proxy_manager.remove(&np.proxy_name).await;
+            return false;
         }
+    };
+    if let Some(ref full_domain) = expanded_subdomain {
+        info!(full_domain = %full_domain, proxy_name = %np.proxy_name, "Subdomain route: {} → {}", full_domain, np.proxy_name);
     }
 
     if domains.is_empty() {
@@ -107,7 +83,10 @@ pub(super) async fn register_tcpmux_proxy(
     // can't trip it; the register below with an empty list is a
     // no-op. The len(customDomains)==0 gate above stays on the
     // raw list (Go checks it before buildDomains).
-    let domains: Vec<String> = domains.into_iter().filter(|d| !d.is_empty()).collect();
+    let domains: Vec<String> = domains
+        .into_iter()
+        .filter(|d| !crate::tcpmux::normalize_vhost_domain(d).is_empty())
+        .collect();
     // Go frp v0.71.0 parity (tcpmux.go httpConnectRun →
     // httpConnectListen → Muxer.Listen → Routers.Add): buildDomains
     // does no dedup, so a duplicate domain within one proxy's own

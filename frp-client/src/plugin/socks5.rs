@@ -325,7 +325,7 @@ async fn handle_socks5_conn_state(
             // Step 5: Bidirectional relay — Linux uses kernel-space zero-copy
             // `splice(2)` (`bridge_splice`); non-Linux uses lock-free
             // `TcpStream::into_split()` pooled buffers.
-            if let Err(e) = frp_core::bridge::relay_tcp_fast(client, remote).await {
+            if let Err(e) = frp_core::bridge::relay_tcp_fast(client, remote, None).await {
                 tracing::debug!(error = %e, "plugin relay error: {}", e);
             }
             Ok(())

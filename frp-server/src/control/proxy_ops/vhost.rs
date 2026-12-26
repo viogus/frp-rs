@@ -14,7 +14,9 @@ use tracing::{info, warn};
 use frp_core::msg;
 
 use crate::service::AppState;
+use crate::tcpmux::normalize_vhost_domain;
 
+use super::validate::collect_domains;
 use super::{err_msg, reject_new_proxy, rollback_vhost_conflict};
 
 /// Register HTTP vhost routes for an http proxy (domains + locations,
@@ -30,39 +32,19 @@ pub(super) async fn register_http_vhost(
     writer: &mut (impl AsyncWriteExt + Unpin),
     v2: bool,
 ) -> bool {
-    let mut domains: Vec<String> = np.custom_domains.clone().unwrap_or_default();
-
-    // Subdomain routing: {subdomain}.{sub_domain_host}
-    if let Some(ref subdomain) = np.subdomain {
-        if !subdomain.is_empty() {
-            let sub_host = &state.sub_domain_host;
-            if sub_host.is_empty() {
-                // Go frp validateDomainConfigForServer rejects a subdomain
-                // when SubDomainHost is unset (HTTP/HTTPS/tcpmux all route
-                // through it) — mirror the tcpmux accept/reject decision
-                // instead of silently dropping the route.
-                rollback_vhost_conflict(state, run_id, port, false).await;
-                reject_new_proxy(
-                    writer,
-                    &np.proxy_name,
-                    "subdomain is not supported because this feature is not enabled in server"
-                        .into(),
-                    v2,
-                )
-                .await;
-                state.proxy_manager.remove(&np.proxy_name).await;
-                return false;
-            }
-            let full_domain = format!("{}.{}", subdomain, sub_host);
-            info!(full_domain = %full_domain, proxy_name = %np.proxy_name, "Subdomain route: {} → {}", full_domain, np.proxy_name);
-            // Go frp v0.71.0 parity: buildDomains (proxy.go:218-229) does NO
-            // dedup — a subdomain expansion colliding with a custom_domains
-            // entry produces a duplicate domain, and the registration loop's
-            // repeated (domain, location, routeByHTTPUser) triple is then
-            // rejected as a router config conflict by VhostManager::register
-            // (Go: ErrRouterConfigConflict on the second Routers.Add).
-            domains.push(full_domain);
+    let (domains, expanded_subdomain) = match collect_domains(np, &state.sub_domain_host) {
+        Ok(res) => res,
+        Err(msg) => {
+            // Go frp validateDomainConfigForServer rejects a subdomain when
+            // SubDomainHost is unset (HTTP/HTTPS/tcpmux all route through it).
+            rollback_vhost_conflict(state, run_id, port, false).await;
+            reject_new_proxy(writer, &np.proxy_name, msg.into(), v2).await;
+            state.proxy_manager.remove(&np.proxy_name).await;
+            return false;
         }
+    };
+    if let Some(ref full_domain) = expanded_subdomain {
+        info!(full_domain = %full_domain, proxy_name = %np.proxy_name, "Subdomain route: {} → {}", full_domain, np.proxy_name);
     }
 
     let locations: Vec<String> = np.locations.clone().unwrap_or_default();
@@ -108,15 +90,20 @@ pub(super) async fn register_http_vhost(
             // produce the repeat shape via buildDomains, proxy.go:218-229.)
             // frp-rs gates both shapes before any registration side effect
             // — same net rejection, with the matching wire text.
-            let first_pair = (domains[0].as_str(), locations[0].as_str());
+            let first_domain = domains
+                .first()
+                .map(|d| normalize_vhost_domain(d))
+                .unwrap_or_default();
+            let first_loc = locations.first().map(String::as_str).unwrap_or("");
             // Pair order is domain-major, location-minor; the second pair
             // is (domains[0], locations[1]) when locations repeat.
-            let second_pair = if locations.len() > 1 {
-                (domains[0].as_str(), locations[1].as_str())
+            let repeated = if domains.is_empty() {
+                false
+            } else if locations.len() > 1 {
+                locations[1].as_str() == first_loc
             } else {
-                (domains[1].as_str(), locations[0].as_str())
+                normalize_vhost_domain(&domains[1]) == first_domain
             };
-            let repeated = second_pair == first_pair;
             reject_new_proxy(
                 writer,
                 &np.proxy_name,
@@ -127,7 +114,7 @@ pub(super) async fn register_http_vhost(
                             "http group proxy '{}' repeats the (custom_domain, location) pair \
                              ('{}', '{}') — the identical triple re-enters HTTPGroup.Register \
                              under the same proxy name (Go: ErrProxyRepeated)",
-                            np.proxy_name, first_pair.0, first_pair.1
+                            np.proxy_name, first_domain, first_loc
                         ),
                         "group proxy repeated",
                     )
@@ -283,36 +270,18 @@ pub(super) async fn register_https_vhost(
     writer: &mut (impl AsyncWriteExt + Unpin),
     v2: bool,
 ) -> bool {
-    let mut domains: Vec<String> = np.custom_domains.clone().unwrap_or_default();
-
-    // Subdomain routing: {subdomain}.{sub_domain_host}
-    if let Some(ref subdomain) = np.subdomain {
-        if !subdomain.is_empty() {
-            let sub_host = &state.sub_domain_host;
-            if sub_host.is_empty() {
-                // Go frp validateDomainConfigForServer rejects a subdomain
-                // when SubDomainHost is unset — mirror the HTTP/tcpmux
-                // accept/reject decision instead of silently dropping it.
-                rollback_vhost_conflict(state, run_id, port, false).await;
-                reject_new_proxy(
-                    writer,
-                    &np.proxy_name,
-                    "subdomain is not supported because this feature is not enabled in server"
-                        .into(),
-                    v2,
-                )
-                .await;
-                state.proxy_manager.remove(&np.proxy_name).await;
-                return false;
-            }
-            let full_domain = format!("{}.{}", subdomain, sub_host);
-            // No dedup (Go buildDomains parity): a subdomain expansion
-            // colliding with a custom_domains entry is a duplicate domain,
-            // and VhostManager::register rejects the repeated
-            // (domain, "", routeByHTTPUser) SNI triple as a config conflict.
-            domains.push(full_domain);
+    let (domains, _expanded_subdomain) = match collect_domains(np, &state.sub_domain_host) {
+        Ok(res) => res,
+        Err(msg) => {
+            // Go frp validateDomainConfigForServer rejects a subdomain when
+            // SubDomainHost is unset — mirror the HTTP/tcpmux accept/reject
+            // decision instead of silently dropping it.
+            rollback_vhost_conflict(state, run_id, port, false).await;
+            reject_new_proxy(writer, &np.proxy_name, msg.into(), v2).await;
+            state.proxy_manager.remove(&np.proxy_name).await;
+            return false;
         }
-    }
+    };
 
     if domains.is_empty() {
         warn!(proxy_name = %np.proxy_name, "HTTPS proxy '{}' has no custom_domains — SNI routing won't work", np.proxy_name);
@@ -336,7 +305,7 @@ pub(super) async fn register_https_vhost(
         // the first-member route registration is not handed duplicates.
         let mut group_domains: Vec<String> = domains.clone();
         let mut seen = std::collections::HashSet::new();
-        group_domains.retain(|d| seen.insert(d.clone()));
+        group_domains.retain(|d| seen.insert(normalize_vhost_domain(d)));
         if group_domains.len() != 1 {
             rollback_vhost_conflict(state, run_id, port, false).await;
             state.proxy_manager.remove(&np.proxy_name).await;
@@ -495,4 +464,392 @@ pub(super) async fn register_https_vhost(
         np.proxy_name, domains
     );
     true
+}
+
+#[cfg(test)]
+mod proxy_ops_vhost_tests {
+    use super::*;
+    use frp_core::msg::FrpMessage;
+    use frp_core::protocol::read_msg_v1;
+    use std::collections::HashMap;
+    use tokio::sync::mpsc;
+
+    fn http_np(
+        name: &str,
+        domains: Vec<&str>,
+        subdomain: Option<&str>,
+        group: Option<&str>,
+        group_key: Option<&str>,
+    ) -> msg::NewProxy {
+        msg::NewProxy {
+            proxy_name: name.to_string(),
+            proxy_type: "http".to_string(),
+            use_encryption: None,
+            use_compression: None,
+            group: group.map(str::to_string),
+            group_key: group_key.map(str::to_string),
+            local_str: None,
+            remote_port: None,
+            sk: None,
+            custom_domains: if domains.is_empty() {
+                None
+            } else {
+                Some(domains.into_iter().map(str::to_string).collect())
+            },
+            subdomain: subdomain.map(str::to_string),
+            locations: None,
+            http_user: None,
+            http_pwd: None,
+            host_header_rewrite: None,
+            headers: None,
+            response_headers: None,
+            route_by_http_user: None,
+            allow_users: None,
+            bandwidth_limit: None,
+            bandwidth_limit_mode: None,
+            annotations: None,
+            metas: None,
+            multiplexer: None,
+            virtual_net: None,
+            proxy_protocol_version: None,
+            advertise_subnet: None,
+            vnet_ip: None,
+            vnet_netmask: None,
+            vnet_mtu: None,
+        }
+    }
+
+    async fn decode_resp_err(buf: &[u8]) -> Option<String> {
+        let mut cursor = std::io::Cursor::new(buf);
+        match read_msg_v1(&mut cursor).await.expect("NewProxyResp frame") {
+            FrpMessage::NewProxyResp(r) => r.error,
+            other => panic!("expected NewProxyResp, got type {}", other.v1_type_byte()),
+        }
+    }
+
+    #[tokio::test]
+    async fn http_group_trailing_dot_joins_same_group_and_rejects_key_mismatch_and_conflicts() {
+        let mut state = crate::control::proxy_ops::unregister_generation_tests::test_state();
+        Arc::get_mut(&mut state).unwrap().sub_domain_host = "sub.example.com".to_string();
+        let (itx, _irx) = mpsc::channel(16);
+        let mut handles = HashMap::new();
+        let mut udp_sockets = HashMap::new();
+
+        // 1. Two HTTP proxies in the SAME group + group_key registering
+        // "g.example.com." and "g.example.com" succeed as same-group members.
+        let mut w = Vec::new();
+        assert!(
+            crate::control::proxy_ops::handle_new_proxy(
+                http_np("p1", vec!["g.example.com."], None, Some("lb"), Some("k1")),
+                "run-1",
+                1,
+                &state,
+                &mut w,
+                &itx,
+                &mut handles,
+                &mut udp_sockets,
+                false,
+            )
+            .await
+        );
+        assert_eq!(decode_resp_err(&w).await, None);
+
+        w.clear();
+        assert!(
+            crate::control::proxy_ops::handle_new_proxy(
+                http_np("p2", vec!["g.example.com"], None, Some("lb"), Some("k1")),
+                "run-2",
+                2,
+                &state,
+                &mut w,
+                &itx,
+                &mut handles,
+                &mut udp_sockets,
+                false,
+            )
+            .await
+        );
+        assert_eq!(decode_resp_err(&w).await, None);
+
+        assert_eq!(
+            state
+                .http_group_ctl
+                .choose_endpoint("lb", false)
+                .await
+                .as_deref(),
+            Some("p1")
+        );
+        assert_eq!(
+            state
+                .http_group_ctl
+                .choose_endpoint("lb", false)
+                .await
+                .as_deref(),
+            Some("p2")
+        );
+        for host in ["g.example.com", "g.example.com."] {
+            let route = state
+                .vhost_manager
+                .lookup_combined(host, "/", "", "http")
+                .await
+                .expect("shared group route must match both bare and trailing-dot host");
+            assert_eq!(route.group.as_ref(), "lb");
+        }
+
+        // 2. Mismatched group_key on either normalized spelling is rejected.
+        for bad_dom in ["g.example.com", "g.example.com."] {
+            w.clear();
+            assert!(
+                !crate::control::proxy_ops::handle_new_proxy(
+                    http_np("p-bad-key", vec![bad_dom], None, Some("lb"), Some("wrong")),
+                    "run-3",
+                    3,
+                    &state,
+                    &mut w,
+                    &itx,
+                    &mut handles,
+                    &mut udp_sockets,
+                    false,
+                )
+                .await
+            );
+            assert_eq!(
+                decode_resp_err(&w).await.as_deref(),
+                Some("group auth failed")
+            );
+        }
+
+        // 3. Non-group HTTP proxy on "g.example.com" conflicts with the group's
+        // normalized "g.example.com." route, and vice versa (group joining a
+        // domain owned by a non-group trailing-dot proxy is rejected & rolled back).
+        w.clear();
+        assert!(
+            !crate::control::proxy_ops::handle_new_proxy(
+                http_np("non-grp-conflict", vec!["g.example.com"], None, None, None),
+                "run-4",
+                4,
+                &state,
+                &mut w,
+                &itx,
+                &mut handles,
+                &mut udp_sockets,
+                false,
+            )
+            .await
+        );
+        assert!(decode_resp_err(&w).await.is_some());
+
+        w.clear();
+        assert!(
+            crate::control::proxy_ops::handle_new_proxy(
+                http_np("solo-dot", vec!["solo.example.com."], None, None, None),
+                "run-5",
+                5,
+                &state,
+                &mut w,
+                &itx,
+                &mut handles,
+                &mut udp_sockets,
+                false,
+            )
+            .await
+        );
+        w.clear();
+        assert!(
+            !crate::control::proxy_ops::handle_new_proxy(
+                http_np(
+                    "grp-vs-solo",
+                    vec!["solo.example.com"],
+                    None,
+                    Some("lb2"),
+                    Some("k2"),
+                ),
+                "run-6",
+                6,
+                &state,
+                &mut w,
+                &itx,
+                &mut handles,
+                &mut udp_sockets,
+                false,
+            )
+            .await
+        );
+        assert!(decode_resp_err(&w).await.is_some());
+        assert_eq!(
+            state.http_group_ctl.choose_endpoint("lb2", false).await,
+            None,
+            "conflicting first-member registration must roll back the empty HTTP group"
+        );
+
+        // 4. Repeat-domain within one HTTP group proxy ("rep.example.com." +
+        // "rep.example.com") normalizes both to "rep.example.com" and rejects
+        // with Go's repeated-pair diagnostic instead of generic params-invalid.
+        w.clear();
+        assert!(
+            !register_http_vhost(
+                &state,
+                &http_np(
+                    "repeat-pair",
+                    vec!["rep.example.com.", "rep.example.com"],
+                    None,
+                    Some("lb3"),
+                    Some("k3"),
+                ),
+                "run-7",
+                0,
+                &mut w,
+                false,
+            )
+            .await
+        );
+        let err = decode_resp_err(&w).await.expect("repeat pair must reject");
+        assert!(
+            err.contains("repeats the (custom_domain, location) pair"),
+            "expected repeated-pair error after trailing-dot normalization, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn lone_dot_custom_domain_rejected_and_managers_never_insert_empty_route_key() {
+        let state = crate::control::proxy_ops::unregister_generation_tests::test_state();
+        let (itx, _irx) = mpsc::channel(16);
+        let mut handles = HashMap::new();
+        let mut udp_sockets = HashMap::new();
+
+        // 1. validate_new_proxy rejects custom_domains = ["."] while keeping
+        // sub_domain_host = "." with multi-dot custom_domains allowed.
+        let err = crate::control::proxy_ops::validate::validate_new_proxy(
+            &http_np("dot-http", vec!["."], None, None, None),
+            "",
+        )
+        .expect_err("custom_domains = [\".\"] must be rejected by validate_new_proxy");
+        assert!(err.contains("empty"), "unexpected error: {err}");
+        assert!(
+            crate::control::proxy_ops::validate::validate_new_proxy(
+                &http_np("two-dots-ok", vec!["a.b.."], None, None, None),
+                ".",
+            )
+            .is_ok(),
+            "sub_domain_host = \".\" with multi-dot custom domain must stay allowed"
+        );
+
+        // Full handle_new_proxy pipeline rejects "." across http, https, and tcpmux.
+        for proxy_type in ["http", "https", "tcpmux"] {
+            let mut np = http_np(&format!("dot-{proxy_type}"), vec!["."], None, None, None);
+            np.proxy_type = proxy_type.to_string();
+            if proxy_type == "tcpmux" {
+                np.multiplexer = Some("httpconnect".to_string());
+            }
+            let mut w = Vec::new();
+            assert!(
+                !crate::control::proxy_ops::handle_new_proxy(
+                    np,
+                    "run-dot",
+                    1,
+                    &state,
+                    &mut w,
+                    &itx,
+                    &mut handles,
+                    &mut udp_sockets,
+                    false,
+                )
+                .await,
+                "handle_new_proxy must reject custom_domains=[\".\"] for {proxy_type}"
+            );
+            assert!(decode_resp_err(&w).await.is_some());
+        }
+
+        // 2. Direct VhostManager::register with ["."] skips the empty
+        // post-normalization domain and structurally never matches lookup("", ...).
+        let vhost = crate::vhost::VhostManager::new();
+        vhost
+            .register(
+                "raw-http-dot",
+                &[".".to_string()],
+                "http",
+                &["/".to_string()],
+                "run-1",
+                "",
+                "",
+                "",
+                "",
+                &[],
+                "",
+            )
+            .await
+            .expect("direct VhostManager::register skips empty normalized domain");
+        vhost
+            .register(
+                "raw-https-dot",
+                &[".".to_string()],
+                "https",
+                &[],
+                "run-1",
+                "",
+                "",
+                "",
+                "",
+                &[],
+                "",
+            )
+            .await
+            .expect("direct HTTPS VhostManager::register skips empty normalized domain");
+        assert!(vhost.lookup("", "/", "", "http").await.is_none());
+        assert!(vhost.lookup_combined("", "/", "", "http").await.is_none());
+        assert!(vhost.lookup(".", "/", "", "http").await.is_none());
+        assert!(vhost.lookup("", "", "", "https").await.is_none());
+        assert!(vhost.lookup_combined("", "", "", "https").await.is_none());
+        assert!(vhost.lookup(".", "", "", "https").await.is_none());
+
+        // 3. Direct TcpMuxManager::register with ["."] skips the empty
+        // post-normalization domain and structurally never matches lookup("", "").
+        let tcpmux = crate::tcpmux::TcpMuxManager::new();
+        tcpmux
+            .register(
+                "raw-tcpmux-dot",
+                &[".".to_string()],
+                "run-1",
+                "",
+                "",
+                "",
+                &[],
+                "",
+            )
+            .await
+            .expect("direct TcpMuxManager::register skips empty normalized domain");
+        assert!(tcpmux.lookup("", "").await.is_none());
+        assert!(tcpmux.lookup(".", "").await.is_none());
+
+        // 4. Group controllers also reject empty post-normalization domains.
+        for raw in ["", "."] {
+            assert_eq!(
+                state
+                    .http_group_ctl
+                    .register_member("g-http", "k", raw, "/", "", "p1")
+                    .await
+                    .err()
+                    .as_deref(),
+                Some("group params invalid")
+            );
+            assert_eq!(
+                state
+                    .http_group_ctl
+                    .register_https_member("g-https", "k", raw, "p1")
+                    .await
+                    .err()
+                    .as_deref(),
+                Some("group params invalid")
+            );
+            assert_eq!(
+                state
+                    .tcpmux_group_ctl
+                    .register_member("g-tcpmux", "k", raw, "", "", "", "p1")
+                    .await
+                    .err()
+                    .as_deref(),
+                Some("group params invalid")
+            );
+        }
+    }
 }

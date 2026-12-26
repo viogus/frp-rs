@@ -1475,7 +1475,7 @@ async fn injector_204_chunked_malformed_junk_ends_stream_permanently() {
 /// driven directly here: a flag-set stream whose backend closes with
 /// no head must surface `Err(UnexpectedEof)`, which frp-core answers
 /// with Go's vhost ErrorHandler 404 page
-/// (frp-core/src/bridge.rs:568-594) — never a clean end-of-stream.
+/// (frp-core/src/bridge.rs:625-651) — never a clean end-of-stream.
 /// The pre-fix guard returned `Ok(())` (fail-open), so this is RED on
 /// that code.
 #[tokio::test]
@@ -2357,4 +2357,526 @@ async fn mixed_sudp_bridge_counts_connection_and_active_guard_once() {
     let after = metrics.snapshot();
     assert_eq!(after.current_conns, 0);
     assert_eq!(after.total_conns, 1);
+}
+
+#[tokio::test]
+async fn fast_and_xtcp_fallback_server_bridges_report_live_traffic_without_double_count_and_preserve_on_cancel(
+) {
+    use tokio::io::AsyncWriteExt;
+
+    let state = crate::control::proxy_ops::unregister_generation_tests::test_state();
+
+    for proxy_type in ["tcp", "xtcp"] {
+        // 1. Clean close after live observation: bytes must appear while open and
+        // MUST NOT be double-counted upon bridge return.
+        let (mut user_peer, user_srv) = tcp_pair().await;
+        let (mut work_peer, work_srv) = tcp_pair().await;
+        let metrics = Arc::new(frp_core::metrics::ProxyMetrics::new(format!(
+            "live-{proxy_type}"
+        )));
+        let info = Arc::new(
+            crate::control::proxy_ops::unregister_generation_tests::proxy_info(
+                &format!("live-{proxy_type}"),
+                proxy_type,
+                "run-1",
+                Some(24100),
+                1,
+            ),
+        );
+        let req = PendingRequest {
+            proxy_name: format!("live-{proxy_type}"),
+            user_conn: IoStream::Tcp(user_srv),
+            pre_read: Vec::new(),
+            use_encryption: false,
+            use_compression: false,
+            visitor_use_encryption: false,
+            visitor_use_compression: false,
+            visitor_v2: false,
+            visitor_udp_packet_codec: String::new(),
+            created_at: tokio::time::Instant::now(),
+            user_conn_permit: None,
+            proxy_info: Some(info.clone()),
+            request_is_connect: false,
+            retry_count: 0,
+        };
+        let bridge = tokio::spawn(run_work_bridge(
+            IoStream::Tcp(work_srv),
+            req,
+            Some(info.clone()),
+            [0u8; 16],
+            metrics.clone(),
+            None,
+            state.clone(),
+            false,
+        ));
+
+        let req_bytes = vec![0x5au8; 64 * 1024];
+        let resp_bytes = vec![0xa5u8; 16 * 1024];
+        user_peer.write_all(&req_bytes).await.unwrap();
+        work_peer.write_all(&resp_bytes).await.unwrap();
+
+        let mut got_req = vec![0u8; req_bytes.len()];
+        work_peer.read_exact(&mut got_req).await.unwrap();
+        assert_eq!(got_req, req_bytes);
+
+        let mut got_resp = vec![0u8; resp_bytes.len()];
+        user_peer.read_exact(&mut got_resp).await.unwrap();
+        assert_eq!(got_resp, resp_bytes);
+
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            metrics.bytes_in(),
+            65_536,
+            "{proxy_type} bridge must expose live bytes_in while open"
+        );
+        assert_eq!(
+            metrics.bytes_out(),
+            16_384,
+            "{proxy_type} bridge must expose live bytes_out while open"
+        );
+
+        user_peer.shutdown().await.unwrap();
+        work_peer.shutdown().await.unwrap();
+        drop(user_peer);
+        drop(work_peer);
+        tokio::time::timeout(std::time::Duration::from_secs(2), bridge)
+            .await
+            .expect("bridge must finish cleanly")
+            .unwrap();
+
+        assert_eq!(
+            metrics.bytes_in(),
+            65_536,
+            "{proxy_type} bridge must not double-count bytes_in on clean close"
+        );
+        assert_eq!(
+            metrics.bytes_out(),
+            16_384,
+            "{proxy_type} bridge must not double-count bytes_out on clean close"
+        );
+
+        // 2. Mid-stream cancellation (`bridge_cancel` select! drop): transferred
+        // bytes must be preserved without loss.
+        let (mut user_peer2, user_srv2) = tcp_pair().await;
+        let (mut work_peer2, work_srv2) = tcp_pair().await;
+        let req2 = PendingRequest {
+            proxy_name: format!("live-{proxy_type}"),
+            user_conn: IoStream::Tcp(user_srv2),
+            pre_read: Vec::new(),
+            use_encryption: false,
+            use_compression: false,
+            visitor_use_encryption: false,
+            visitor_use_compression: false,
+            visitor_v2: false,
+            visitor_udp_packet_codec: String::new(),
+            created_at: tokio::time::Instant::now(),
+            user_conn_permit: None,
+            proxy_info: Some(info.clone()),
+            request_is_connect: false,
+            retry_count: 0,
+        };
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let cancel_task = cancel.clone();
+        let state2 = state.clone();
+        let metrics2 = metrics.clone();
+        let info2 = info.clone();
+        let bridge2 = tokio::spawn(async move {
+            tokio::select! {
+                _ = run_work_bridge(
+                    IoStream::Tcp(work_srv2),
+                    req2,
+                    Some(info2),
+                    [0u8; 16],
+                    metrics2,
+                    None,
+                    state2,
+                    false,
+                ) => {}
+                _ = cancel_task.cancelled() => {}
+            }
+        });
+
+        let chunk = vec![0x33u8; 32 * 1024];
+        user_peer2.write_all(&chunk).await.unwrap();
+        let mut got_chunk = vec![0u8; chunk.len()];
+        work_peer2.read_exact(&mut got_chunk).await.unwrap();
+        assert_eq!(got_chunk, chunk);
+
+        cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(2), bridge2)
+            .await
+            .expect("canceled bridge must exit")
+            .unwrap();
+
+        assert_eq!(
+            metrics.bytes_in(),
+            65_536 + 32_768,
+            "{proxy_type} bridge must preserve mid-stream bytes on bridge_cancel"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn mixed_sudp_bridge_flushes_low_rate_traffic_within_5s_and_on_cancel() {
+    let (mut visitor_peer, visitor_server) = tcp_pair().await;
+    let (mut provider_peer, provider_server) = tcp_pair().await;
+
+    let state = crate::control::proxy_ops::unregister_generation_tests::test_state();
+    let metrics = Arc::new(frp_core::metrics::ProxyMetrics::new("sudp-periodic".into()));
+    let proxy_info = Arc::new(crate::proxy::ProxyInfo {
+        name: "sudp-periodic".into(),
+        proxy_type: "sudp".into(),
+        run_id: "run-1".into(),
+        control_id: 1,
+        remote_port: None,
+        sk: Some("secret".into()),
+        group: None,
+        group_key: None,
+        local_addr: None,
+        use_encryption: false,
+        use_compression: false,
+        virtual_net: None,
+        allow_users: Vec::new(),
+        proxy_protocol_version: String::new(),
+        response_headers: std::collections::HashMap::new(),
+        compiled_response_headers: Default::default(),
+        custom_domains: Vec::new(),
+        route_by_http_user: String::new(),
+        multiplexer: String::new(),
+        bandwidth_limit: String::new(),
+        bandwidth_limit_mode: String::new(),
+        bandwidth_limiter: None,
+        udp_packet_codec: frp_core::udp_binary::UDP_PACKET_CODEC_BINARY.into(),
+        user: String::new(),
+        user_conn_sem: None,
+    });
+    let req = PendingRequest {
+        proxy_name: "sudp-periodic".into(),
+        user_conn: IoStream::Tcp(visitor_server),
+        pre_read: Vec::new(),
+        use_encryption: false,
+        use_compression: false,
+        visitor_use_encryption: false,
+        visitor_use_compression: false,
+        visitor_v2: false,
+        visitor_udp_packet_codec: String::new(),
+        created_at: tokio::time::Instant::now(),
+        user_conn_permit: None,
+        proxy_info: Some(proxy_info.clone()),
+        request_is_connect: false,
+        retry_count: 0,
+    };
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let cancel_task = cancel.clone();
+    let metrics_task = metrics.clone();
+    let bridge = tokio::spawn(async move {
+        tokio::select! {
+            _ = run_work_bridge(
+                IoStream::Tcp(provider_server),
+                req,
+                Some(proxy_info),
+                [0u8; 16],
+                metrics_task,
+                None,
+                state,
+                true,
+            ) => {}
+            _ = cancel_task.cancelled() => {}
+        }
+    });
+
+    // Send a single packet (far below the 64-packet batch threshold) in each direction.
+    let pkt_in = FrpMessage::UDPPacket(msg::UDPPacket {
+        content: b"hello-sudp-live".to_vec(),
+        local_addr: None,
+        remote_addr: Some(msg::UdpAddr {
+            ip: "127.0.0.1".into(),
+            port: 12345,
+            zone: String::new(),
+        }),
+    });
+    write_msg_v1(&mut visitor_peer, &pkt_in).await.unwrap();
+    let mut scratch = Vec::new();
+    let fwd_in = read_msg_v2_with_udp_codec(
+        &mut provider_peer,
+        Some(frp_core::udp_binary::UDP_PACKET_CODEC_BINARY),
+        &mut scratch,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(fwd_in, FrpMessage::UDPPacket(p) if p.content == b"hello-sudp-live"));
+
+    let mut wire_scratch = Vec::new();
+    let pkt_out = FrpMessage::UDPPacket(msg::UDPPacket {
+        content: b"reply-sudp-live".to_vec(),
+        local_addr: None,
+        remote_addr: Some(msg::UdpAddr {
+            ip: "127.0.0.1".into(),
+            port: 12345,
+            zone: String::new(),
+        }),
+    });
+    write_msg_v2_with_udp_codec(
+        &mut provider_peer,
+        &pkt_out,
+        Some(frp_core::udp_binary::UDP_PACKET_CODEC_BINARY),
+        false,
+        &mut wire_scratch,
+    )
+    .await
+    .unwrap();
+    let fwd_out = read_msg_v1(&mut visitor_peer).await.unwrap();
+    assert!(matches!(fwd_out, FrpMessage::UDPPacket(p) if p.content == b"reply-sudp-live"));
+
+    // Advance paused time by 5s while the SUDP session remains open and idle.
+    tokio::time::advance(std::time::Duration::from_secs(
+        frp_core::metrics::METRICS_FLUSH_INTERVAL_SECS,
+    ))
+    .await;
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        metrics.bytes_in(),
+        15,
+        "low-rate SUDP bridge must flush bytes_in within 5s while open"
+    );
+    assert_eq!(
+        metrics.bytes_out(),
+        15,
+        "low-rate SUDP bridge must flush bytes_out within 5s while open"
+    );
+
+    // Send one more packet and cancel immediately before 5s or 64 packets:
+    // Drop guard must flush the 13-byte packet without losing or double-counting.
+    let pkt_cancel = FrpMessage::UDPPacket(msg::UDPPacket {
+        content: b"before-cancel".to_vec(),
+        local_addr: None,
+        remote_addr: Some(msg::UdpAddr {
+            ip: "127.0.0.1".into(),
+            port: 12345,
+            zone: String::new(),
+        }),
+    });
+    write_msg_v1(&mut visitor_peer, &pkt_cancel).await.unwrap();
+    let fwd_cancel = read_msg_v2_with_udp_codec(
+        &mut provider_peer,
+        Some(frp_core::udp_binary::UDP_PACKET_CODEC_BINARY),
+        &mut scratch,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(fwd_cancel, FrpMessage::UDPPacket(p) if p.content == b"before-cancel"));
+
+    cancel.cancel();
+    bridge.await.unwrap();
+
+    assert_eq!(
+        metrics.bytes_in(),
+        15 + 13,
+        "canceled SUDP bridge must flush unflushed packet bytes on Drop"
+    );
+    assert_eq!(metrics.bytes_out(), 15);
+}
+
+#[tokio::test(start_paused = true)]
+async fn mixed_sudp_bridge_sub_5s_pings_flush_due_traffic_without_starvation() {
+    // 1. Direct coarse-clock flush_if_due check: sub-5s ping ticks leave
+    // pending bytes buffered, while reaching >= 5s flushes immediately even
+    // when zero payload bytes arrive.
+    {
+        let direct_metrics = frp_core::metrics::ProxyMetrics::new("sudp-direct".into());
+        let mut acc_in = super::sudp::SudpMetricAccumulator::new_at(&direct_metrics, true, 100);
+        let mut acc_out = super::sudp::SudpMetricAccumulator::new_at(&direct_metrics, false, 100);
+        acc_in.record_packet_at(42, 100);
+        acc_out.record_packet_at(29, 100);
+        for tick in 101..105 {
+            acc_in.flush_if_due_at(tick);
+            acc_out.flush_if_due_at(tick);
+        }
+        assert_eq!(direct_metrics.bytes_in(), 0);
+        assert_eq!(direct_metrics.bytes_out(), 0);
+        acc_in.flush_if_due_at(105);
+        acc_out.record_packet_at(0, 105);
+        assert_eq!(
+            direct_metrics.bytes_in(),
+            42,
+            "flush_if_due must flush inbound bytes once 5s coarse-clock interval elapses"
+        );
+        assert_eq!(
+            direct_metrics.bytes_out(),
+            29,
+            "0-byte / ping path must flush outbound bytes once 5s coarse-clock interval elapses"
+        );
+    }
+
+    // 2. End-to-end mixed SUDP bridge under continuous 1s (sub-5s) Ping traffic
+    // in both directions: sub-5s heartbeats must never reset or starve the 5s
+    // flush deadline. Use in-memory duplex streams so `start_paused = true`
+    // never auto-advances virtual time while waiting on OS TCP socket kqueue/epoll.
+    let (mut visitor_peer, visitor_server) = tokio::io::duplex(64 * 1024);
+    let (mut provider_peer, provider_server) = tokio::io::duplex(64 * 1024);
+
+    let state = crate::control::proxy_ops::unregister_generation_tests::test_state();
+    let metrics = Arc::new(frp_core::metrics::ProxyMetrics::new(
+        "sudp-sub5s-pings".into(),
+    ));
+    let proxy_info = Arc::new(crate::proxy::ProxyInfo {
+        name: "sudp-sub5s-pings".into(),
+        proxy_type: "sudp".into(),
+        run_id: "run-1".into(),
+        control_id: 1,
+        remote_port: None,
+        sk: Some("secret".into()),
+        group: None,
+        group_key: None,
+        local_addr: None,
+        use_encryption: false,
+        use_compression: false,
+        virtual_net: None,
+        allow_users: Vec::new(),
+        proxy_protocol_version: String::new(),
+        response_headers: std::collections::HashMap::new(),
+        compiled_response_headers: Default::default(),
+        custom_domains: Vec::new(),
+        route_by_http_user: String::new(),
+        multiplexer: String::new(),
+        bandwidth_limit: String::new(),
+        bandwidth_limit_mode: String::new(),
+        bandwidth_limiter: None,
+        udp_packet_codec: frp_core::udp_binary::UDP_PACKET_CODEC_BINARY.into(),
+        user: String::new(),
+        user_conn_sem: None,
+    });
+    let req = PendingRequest {
+        proxy_name: "sudp-sub5s-pings".into(),
+        user_conn: IoStream::SshChannel(Box::new(visitor_server)),
+        pre_read: Vec::new(),
+        use_encryption: false,
+        use_compression: false,
+        visitor_use_encryption: false,
+        visitor_use_compression: false,
+        visitor_v2: false,
+        visitor_udp_packet_codec: String::new(),
+        created_at: tokio::time::Instant::now(),
+        user_conn_permit: None,
+        proxy_info: Some(proxy_info.clone()),
+        request_is_connect: false,
+        retry_count: 0,
+    };
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let cancel_task = cancel.clone();
+    let metrics_task = metrics.clone();
+    let bridge = tokio::spawn(async move {
+        tokio::select! {
+            _ = run_work_bridge(
+                IoStream::SshChannel(Box::new(provider_server)),
+                req,
+                Some(proxy_info),
+                [0u8; 16],
+                metrics_task,
+                None,
+                state,
+                true,
+            ) => {}
+            _ = cancel_task.cancelled() => {}
+        }
+    });
+
+    let mut scratch = Vec::new();
+    let mut wire_scratch = Vec::new();
+    let pkt_in = FrpMessage::UDPPacket(msg::UDPPacket {
+        content: b"sub5s-in-data".to_vec(),
+        local_addr: None,
+        remote_addr: Some(msg::UdpAddr {
+            ip: "127.0.0.1".into(),
+            port: 12345,
+            zone: String::new(),
+        }),
+    });
+    write_msg_v1(&mut visitor_peer, &pkt_in).await.unwrap();
+    let fwd_in = read_msg_v2_with_udp_codec(
+        &mut provider_peer,
+        Some(frp_core::udp_binary::UDP_PACKET_CODEC_BINARY),
+        &mut scratch,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(fwd_in, FrpMessage::UDPPacket(p) if p.content == b"sub5s-in-data"));
+
+    let pkt_out = FrpMessage::UDPPacket(msg::UDPPacket {
+        content: b"sub5s-out-data".to_vec(),
+        local_addr: None,
+        remote_addr: Some(msg::UdpAddr {
+            ip: "127.0.0.1".into(),
+            port: 12345,
+            zone: String::new(),
+        }),
+    });
+    write_msg_v2_with_udp_codec(
+        &mut provider_peer,
+        &pkt_out,
+        Some(frp_core::udp_binary::UDP_PACKET_CODEC_BINARY),
+        false,
+        &mut wire_scratch,
+    )
+    .await
+    .unwrap();
+    let fwd_out = read_msg_v1(&mut visitor_peer).await.unwrap();
+    assert!(matches!(fwd_out, FrpMessage::UDPPacket(p) if p.content == b"sub5s-out-data"));
+
+    let ping = FrpMessage::Ping(msg::Ping {
+        privilege_key: None,
+        timestamp: Some(1),
+    });
+
+    // Send heartbeats every 1s for 6s (strictly < 5s spacing between pings).
+    for sec in 1..=6 {
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        write_msg_v1(&mut visitor_peer, &ping).await.unwrap();
+        write_msg_v2_with_udp_codec(
+            &mut provider_peer,
+            &ping,
+            Some(frp_core::udp_binary::UDP_PACKET_CODEC_BINARY),
+            false,
+            &mut wire_scratch,
+        )
+        .await
+        .unwrap();
+        let fwd_ping = read_msg_v1(&mut visitor_peer).await.unwrap();
+        assert!(matches!(fwd_ping, FrpMessage::Ping(_)));
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        if sec < 5 {
+            assert_eq!(
+                metrics.bytes_in(),
+                0,
+                "must not flush before 5s (sec={sec})"
+            );
+            assert_eq!(
+                metrics.bytes_out(),
+                0,
+                "must not flush before 5s (sec={sec})"
+            );
+        }
+    }
+
+    assert_eq!(
+        metrics.bytes_in(),
+        13,
+        "continuous sub-5s visitor pings must still flush bytes_in once 5s elapses"
+    );
+    assert_eq!(
+        metrics.bytes_out(),
+        14,
+        "continuous sub-5s provider pings must still flush bytes_out once 5s elapses"
+    );
+
+    cancel.cancel();
+    bridge.await.unwrap();
 }

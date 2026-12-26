@@ -186,155 +186,190 @@ impl Service {
                     _ = interval.tick() => {}
                     _ = state.shutdown_token.cancelled() => return,
                 }
-                state
-                    .client_registry
-                    .prune_expired_offline(crate::registry::DEFAULT_OFFLINE_CLIENT_TTL);
-                let stale: Vec<(String, u64)> = state
-                    .run_id_to_ctl_tx
-                    .iter()
-                    .filter(|r| r.tx.is_closed())
-                    .map(|r| (r.key().clone(), r.control_id))
-                    .collect();
-                for (run_id, control_id) in stale {
-                    // Atomically remove only if the entry still belongs to the
-                    // same generation: remove_if compares inside the shard
-                    // lock, so a superseding control that registered a fresh
-                    // sender for this run_id is never removed by this sweep
-                    // (a get-then-remove would race with re-login).
-                    let removed = state
-                        .run_id_to_ctl_tx
-                        .remove_if(&run_id, |_, cur| cur.control_id == control_id);
-                    if removed.is_some() {
-                        state
-                            .client_registry
-                            .mark_offline_by_run_id_and_control_id(&run_id, control_id);
-                        // The handler exited WITHOUT running cleanup()
-                        // (panic/abort), so its registrations would otherwise
-                        // leak permanently: used_ports/used_udp_ports,
-                        // sk_index, vhost/tcpmux routes, TCP-group listeners,
-                        // per-client port counts, OIDC subjects, metrics, and
-                        // the proxy registry entries. Run the full
-                        // unregister_control sweep. Double-call safety: when
-                        // cleanup() DID run it removes the map entry first, so
-                        // remove_if above returned None and this code never
-                        // runs; unregister_control is also generation-guarded
-                        // (control_id) with per-proxy ownership re-checks, so
-                        // it can never tear down a superseding control's fresh
-                        // registrations (control_id >= 1 always, the counter
-                        // starts at 1).
-                        crate::control::proxy_ops::unregister_control(
-                            &state, &run_id, control_id, false, true,
-                        )
-                        .await;
-                        // Remove the proxy registry entries (mirroring
-                        // control::cleanup): unregister_control deliberately
-                        // leaves proxy_manager.remove() to the caller because
-                        // the https SNI-sniff gate count must only be
-                        // decremented when an entry was actually removed
-                        // (proxy_ops.rs note). Atomic generation-guarded
-                        // removal: remove_if_control_id compares control_id
-                        // inside the shard lock, so a superseding control
-                        // that re-registered this name between the sweep
-                        // list and the removal keeps its entry (round-7
-                        // audit MEDIUM — the previous get-then-remove raced
-                        // re-login and could destroy the fresh registration).
-                        // The removed entry's own type drives the https
-                        // gate-count decrement, so no separate get is needed.
-                        let proxy_names =
-                            state.proxy_manager.list_client_proxy_names(&run_id).await;
-                        for name in proxy_names {
-                            if let Some(removed) = state
-                                .proxy_manager
-                                .remove_if_control_id(&name, control_id)
-                                .await
-                            {
-                                if removed.proxy_type == "https" {
-                                    state.dec_https_proxy_count();
-                                }
-                            }
-                        }
-                        // OIDC subject mapping for this run_id: unregister_
-                        // control only clears it when IT removed the
-                        // run_id_to_ctl_tx entry (removed_control_id), but
-                        // this sweep's remove_if deleted that entry first, so
-                        // the (subject, generation) entry would leak forever
-                        // for an OIDC client that never reconnects. Clear it
-                        // directly — generation-guarded inside the lock, so a
-                        // newer control's subject entry survives (round-7
-                        // audit LOW).
-                        crate::control::login::remove_oidc_subject_generation(
-                            &state, &run_id, control_id,
-                        )
-                        .await;
-                        // Plugin user-info entry for this run_id: same leak
-                        // shape as the OIDC subject above. unregister_control
-                        // only drops it when IT removed the run_id_to_ctl_tx
-                        // entry (removed_control_id), but this sweep's
-                        // remove_if deleted that entry first, so the
-                        // generation guard fails there and remove_user is
-                        // skipped — the plugin `users` map (frp-server/src/plugin/http.rs:110-114,
-                        // "bounded by live controls") would otherwise grow by
-                        // one entry per control that exited without a clean
-                        // unregister: exactly the path this reaper exists
-                        // for.
-                        //
-                        // Same-run_id reconnect guard: a control that died
-                        // uncleanly and reconnected with the SAME run_id (frpc
-                        // reuses its run_id) between the sweep's remove_if and
-                        // here may be mid-login. login.rs records the plugin
-                        // user entry AFTER its run_id_to_ctl_tx insert (same
-                        // run_mu critical section — audit-fix ordering), so a
-                        // fresh record only exists once a fresh generation is
-                        // registered. remove_user is now generation-exact —
-                        // the users map stores (control_id, UserInfo) and the
-                        // entry is removed only when it still holds THIS
-                        // sweep's control_id (remove-if-match under the users
-                        // map's write lock) — so even an unconditional call
-                        // here could no longer delete the record of a control
-                        // that re-logged in with a fresh control_id (the old
-                        // comment's "re-recorded on the next login hook"
-                        // claim was wrong: that login already ran).
-                        //
-                        // Round-4 audit finding: the re-check and remove_user
-                        // used to be two separate steps, so a same-run_id
-                        // re-login's insert+record (login.rs, under its own
-                        // run_mu — which the reaper did not hold) could land
-                        // between them and delete the fresh record. The
-                        // generation-exact remove_user closes that window
-                        // structurally. Hold the per-run_id run_mu across
-                        // both steps anyway, mirroring the login path's
-                        // acquisition and lock order (run_mu →
-                        // run_id_to_ctl_tx → users RwLock; the reaper
-                        // otherwise takes no run_mu and no path takes the
-                        // users lock then run_mu, so no inversion) — defense
-                        // in depth, not the sole guard: a re-login either
-                        // completed before us (its fresh generation is
-                        // visible in the re-check below → skip) or is queued
-                        // on run_mu until this removal is done (its record is
-                        // not yet made → remove_user cannot delete it). With
-                        // run_mu held, re-check run_id_to_ctl_tx: a NEWER
-                        // control_id → the fresh control re-logged in and its
-                        // record is in place → skip; no entry (or still the
-                        // swept generation) → remove_user (leak fix stands;
-                        // the generation-exact entry check makes even a
-                        // racing re-login's fresh record immune).
-                        let (run_mu, _run_mu_guard) = state.get_run_mu(&run_id);
-                        let reaper_run_guard = run_mu.lock().await;
-                        let fresh_generation_present = state
-                            .run_id_to_ctl_tx
-                            .get(&run_id)
-                            .is_some_and(|cur| cur.control_id != control_id);
-                        if !fresh_generation_present {
-                            state.plugin_manager.remove_user(&run_id, control_id);
-                        }
-                        drop(reaper_run_guard);
-                        tracing::info!(
-                            run_id = %run_id,
-                            "removed stale control entry (handler died)"
-                        );
-                    }
-                }
+                Self::reap_stale_controls_once(&state).await;
             }
         });
+    }
+
+    /// Run one stale-control sweep, cleaning up dead control sessions whose
+    /// tasks exited without running `cleanup()` (e.g. panic/abort) and
+    /// cancelling their `ctl_cancel` token so background HTTP plugin hooks
+    /// stop immediately.
+    pub(crate) async fn reap_stale_controls_once(state: &std::sync::Arc<super::AppState>) {
+        state
+            .client_registry
+            .prune_expired_offline(crate::registry::DEFAULT_OFFLINE_CLIENT_TTL);
+        let stale: Vec<(String, u64)> = state
+            .run_id_to_ctl_tx
+            .iter()
+            .filter(|r| r.tx.is_closed())
+            .map(|r| (r.key().clone(), r.control_id))
+            .collect();
+        for (run_id, control_id) in stale {
+            // Atomically remove only if the entry still belongs to the
+            // same generation: remove_if compares inside the shard
+            // lock, so a superseding control that registered a fresh
+            // sender for this run_id is never removed by this sweep
+            // (a get-then-remove would race with re-login).
+            let removed = state
+                .run_id_to_ctl_tx
+                .remove_if(&run_id, |_, cur| cur.control_id == control_id);
+            if let Some((_, removed_ctl)) = removed {
+                let has_close_proxy_plugin = state.plugin_manager.has_op("close_proxy");
+                let user_info = if has_close_proxy_plugin {
+                    state.plugin_manager.user_info(&run_id).unwrap_or_default()
+                } else {
+                    crate::plugin::UserInfo::default()
+                };
+                removed_ctl.ctl_cancel.cancel();
+                state
+                    .client_registry
+                    .mark_offline_by_run_id_and_control_id(&run_id, control_id);
+                // The handler exited WITHOUT running cleanup()
+                // (panic/abort), so its registrations would otherwise
+                // leak permanently: used_ports/used_udp_ports,
+                // sk_index, vhost/tcpmux routes, TCP-group listeners,
+                // per-client port counts, OIDC subjects, metrics, and
+                // the proxy registry entries. Run the full
+                // unregister_control sweep. Double-call safety: when
+                // cleanup() DID run it removes the map entry first, so
+                // remove_if above returned None and this code never
+                // runs; unregister_control is also generation-guarded
+                // (control_id) with per-proxy ownership re-checks, so
+                // it can never tear down a superseding control's fresh
+                // registrations (control_id >= 1 always, the counter
+                // starts at 1).
+                crate::control::proxy_ops::unregister_control(
+                    state, &run_id, control_id, false, true,
+                )
+                .await;
+                // Remove the proxy registry entries (mirroring
+                // control::cleanup): unregister_control deliberately
+                // leaves proxy_manager.remove() to the caller because
+                // the https SNI-sniff gate count must only be
+                // decremented when an entry was actually removed
+                // (proxy_ops.rs note). Atomic generation-guarded
+                // removal: remove_if_control_id compares control_id
+                // inside the shard lock, so a superseding control
+                // that re-registered this name between the sweep
+                // list and the removal keeps its entry (round-7
+                // audit MEDIUM — the previous get-then-remove raced
+                // re-login and could destroy the fresh registration).
+                // The removed entry's own type drives the https
+                // gate-count decrement, so no separate get is needed.
+                let proxy_names = state.proxy_manager.list_client_proxy_names(&run_id).await;
+                let mut removed_proxy_names = Vec::new();
+                for name in proxy_names {
+                    if let Some(removed) = state
+                        .proxy_manager
+                        .remove_if_control_id(&name, control_id)
+                        .await
+                    {
+                        if removed.proxy_type == "https" {
+                            state.dec_https_proxy_count();
+                        }
+                        if has_close_proxy_plugin {
+                            removed_proxy_names.push(removed.name.clone());
+                        }
+                    }
+                }
+                // OIDC subject mapping for this run_id: unregister_
+                // control only clears it when IT removed the
+                // run_id_to_ctl_tx entry (removed_control_id), but
+                // this sweep's remove_if deleted that entry first, so
+                // the (subject, generation) entry would leak forever
+                // for an OIDC client that never reconnects. Clear it
+                // directly — generation-guarded inside the lock, so a
+                // newer control's subject entry survives (round-7
+                // audit LOW).
+                crate::control::login::remove_oidc_subject_generation(state, &run_id, control_id)
+                    .await;
+                // Plugin user-info entry for this run_id: same leak
+                // shape as the OIDC subject above. unregister_control
+                // only drops it when IT removed the run_id_to_ctl_tx
+                // entry (removed_control_id), but this sweep's
+                // remove_if deleted that entry first, so the
+                // generation guard fails there and remove_user is
+                // skipped — the plugin `users` map (frp-server/src/plugin/http.rs:129-133,
+                // "bounded by live controls") would otherwise grow by
+                // one entry per control that exited without a clean
+                // unregister: exactly the path this reaper exists
+                // for.
+                //
+                // Same-run_id reconnect guard: a control that died
+                // uncleanly and reconnected with the SAME run_id (frpc
+                // reuses its run_id) between the sweep's remove_if and
+                // here may be mid-login. login.rs records the plugin
+                // user entry AFTER its run_id_to_ctl_tx insert (same
+                // run_mu critical section — audit-fix ordering), so a
+                // fresh record only exists once a fresh generation is
+                // registered. remove_user is now generation-exact —
+                // the users map stores (control_id, UserInfo) and the
+                // entry is removed only when it still holds THIS
+                // sweep's control_id (remove-if-match under the users
+                // map's write lock) — so even an unconditional call
+                // here could no longer delete the record of a control
+                // that re-logged in with a fresh control_id (the old
+                // comment's "re-recorded on the next login hook"
+                // claim was wrong: that login already ran).
+                //
+                // Round-4 audit finding: the re-check and remove_user
+                // used to be two separate steps, so a same-run_id
+                // re-login's insert+record (login.rs, under its own
+                // run_mu — which the reaper did not hold) could land
+                // between them and delete the fresh record. The
+                // generation-exact remove_user closes that window
+                // structurally. Hold the per-run_id run_mu across
+                // both steps anyway, mirroring the login path's
+                // acquisition and lock order (run_mu →
+                // run_id_to_ctl_tx → users RwLock; the reaper
+                // otherwise takes no run_mu and no path takes the
+                // users lock then run_mu, so no inversion) — defense
+                // in depth, not the sole guard: a re-login either
+                // completed before us (its fresh generation is
+                // visible in the re-check below → skip) or is queued
+                // on run_mu until this removal is done (its record is
+                // not yet made → remove_user cannot delete it). With
+                // run_mu held, re-check run_id_to_ctl_tx: a NEWER
+                // control_id → the fresh control re-logged in and its
+                // record is in place → skip; no entry (or still the
+                // swept generation) → remove_user (leak fix stands;
+                // the generation-exact entry check makes even a
+                // racing re-login's fresh record immune).
+                let (run_mu, _run_mu_guard) = state.get_run_mu(&run_id);
+                let reaper_run_guard = run_mu.lock().await;
+                let fresh_generation_present = state
+                    .run_id_to_ctl_tx
+                    .get(&run_id)
+                    .is_some_and(|cur| cur.control_id != control_id);
+                if !fresh_generation_present {
+                    state.plugin_manager.remove_user(&run_id, control_id);
+                }
+                drop(reaper_run_guard);
+                for pn in removed_proxy_names {
+                    let plugin_state = state.clone();
+                    let rid = run_id.clone();
+                    let ui = user_info.clone();
+                    tokio::spawn(async move {
+                        let _ = plugin_state
+                            .plugin_manager
+                            .notify_cancellable(
+                                "close_proxy",
+                                serde_json::json!({
+                                    "user": ui,
+                                    "proxy_name": pn,
+                                    "run_id": rid,
+                                }),
+                                &plugin_state.shutdown_token,
+                            )
+                            .await;
+                    });
+                }
+                tracing::info!(
+                    run_id = %run_id,
+                    "removed stale control entry (handler died)"
+                );
+            }
+        }
     }
 }

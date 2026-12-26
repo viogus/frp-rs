@@ -93,15 +93,23 @@ const DEFAULT_SPLIT_SEND_SIZE: usize = 16 * KIB;
 /// - max. number of streams = 512
 /// - read after close = true
 /// - split send size = 16 KiB
+/// - initial per-stream receive window = 256 KiB (`DEFAULT_CREDIT`)
 /// - per-stream receive window cap = none (crates.io auto-tuning)
 /// - window growth seed RTT = 100 ms (frp-rs patch; crates.io has no seed and
 ///   gates growth on a real RTT sample only)
+/// - RTT ping interval = 10 s
 #[derive(Debug, Clone)]
 pub struct Config {
     max_connection_receive_window: Option<usize>,
     max_num_streams: usize,
     read_after_close: bool,
     split_send_size: usize,
+    /// frp-rs patch: target initial per-stream receive window (`>= DEFAULT_CREDIT`).
+    /// Wire `receive_window` and `send_window` still start at `DEFAULT_CREDIT`
+    /// (`256 KiB`) per the Yamux v0 specification; any excess above
+    /// `DEFAULT_CREDIT` is advertised immediately on stream open/accept via a
+    /// standard `WindowUpdate` delta frame (Go `fatedier/frp` `#5685`).
+    initial_stream_receive_window: u32,
     /// frp-rs patch: optional per-stream receive-window cap. `None` keeps the
     /// crates.io auto-tuning behavior (a stream's window doubles toward the
     /// connection limit); `Some(cap)` bounds a single stream's window
@@ -113,6 +121,10 @@ pub struct Config {
     /// window start growing during its first round-trip (see
     /// [`Config::set_window_growth_seed_rtt`]); `None` is crates.io behavior.
     window_growth_seed_rtt: Option<Duration>,
+    /// frp-rs patch: interval between outbound Yamux PING frames used for RTT
+    /// measurement and transport keepalive liveness (`10 s` default; scaled
+    /// down when `tcp_mux_keepalive_interval < 10 s`, Go `fatedier/frp` `#5730`).
+    ping_interval: Duration,
 }
 
 impl Default for Config {
@@ -122,8 +134,10 @@ impl Default for Config {
             max_num_streams: 512,
             read_after_close: true,
             split_send_size: DEFAULT_SPLIT_SEND_SIZE,
+            initial_stream_receive_window: DEFAULT_CREDIT,
             max_stream_receive_window: None,
             window_growth_seed_rtt: Some(WINDOW_GROWTH_SEED_RTT),
+            ping_interval: connection::rtt::DEFAULT_PING_INTERVAL,
         }
     }
 }
@@ -131,12 +145,12 @@ impl Default for Config {
 impl Config {
     /// Set the upper limit for the total receive window size across all streams of a connection.
     ///
-    /// Must be `>= 256 KiB * max_num_streams` to allow each stream at least the Yamux default
-    /// window size.
+    /// Must be `>= initial_stream_receive_window * max_num_streams` to allow each stream at least
+    /// its configured initial receive window size.
     ///
-    /// The window of a stream starts at 256 KiB and is increased (auto-tuned) based on the
-    /// connection's round-trip time and the stream's bandwidth (striving for the
-    /// bandwidth-delay-product).
+    /// The window of a stream starts at `initial_stream_receive_window` (256 KiB by default) and
+    /// is increased (auto-tuned) based on the connection's round-trip time and the stream's
+    /// bandwidth (striving for the bandwidth-delay-product).
     ///
     /// Set to `None` to disable limit, i.e. allow each stream to grow receive window based on
     /// connection's round-trip time and stream's bandwidth without limit.
@@ -158,16 +172,45 @@ impl Config {
     /// `max_connection_receive_window` to protect against this attack, especially since an attacker
     /// might use more than one stream per connection.
     pub fn set_max_connection_receive_window(&mut self, n: Option<usize>) -> &mut Self {
+        assert_connection_window_fits(n, self.max_num_streams, self.initial_stream_receive_window);
         self.max_connection_receive_window = n;
 
-        assert!(
-            self.max_connection_receive_window.unwrap_or(usize::MAX)
-                >= self.max_num_streams * DEFAULT_CREDIT as usize,
-            "`max_connection_receive_window` must be `>= 256 KiB * max_num_streams` to allow each
-            stream at least the Yamux default window size"
-        );
-
         self
+    }
+
+    /// Set the target initial receive window for each stream (frp-rs patch,
+    /// Go `fatedier/frp` `#5685`).
+    ///
+    /// Must be `>= 256 KiB (DEFAULT_CREDIT)`, `<= max_stream_receive_window`
+    /// (when configured), and `initial_stream_receive_window * max_num_streams
+    /// <= max_connection_receive_window`.
+    ///
+    /// Preserves `DEFAULT_CREDIT = 256 KiB` as the wire baseline for both
+    /// `send_window` and `receive_window` and advertises any excess via a
+    /// standard Yamux `WindowUpdate` delta frame on stream open/accept.
+    pub fn set_initial_stream_receive_window(&mut self, bytes: u32) -> &mut Self {
+        assert!(
+            bytes >= DEFAULT_CREDIT,
+            "`initial_stream_receive_window` must be `>= 256 KiB (DEFAULT_CREDIT)`"
+        );
+        if let Some(cap) = self.max_stream_receive_window {
+            assert!(
+                bytes <= cap,
+                "`initial_stream_receive_window` must be `<= max_stream_receive_window`"
+            );
+        }
+        assert_connection_window_fits(
+            self.max_connection_receive_window,
+            self.max_num_streams,
+            bytes,
+        );
+        self.initial_stream_receive_window = bytes;
+        self
+    }
+
+    /// Target initial receive window for each stream (frp-rs patch).
+    pub fn initial_stream_receive_window(&self) -> u32 {
+        self.initial_stream_receive_window
     }
 
     /// Set the upper limit for a single stream's receive window
@@ -179,8 +222,8 @@ impl Config {
     /// 384 MiB connection window with 256 streams). This cap bounds one
     /// stream's window independently of the connection-wide limit.
     ///
-    /// Must be `>= 256 KiB (DEFAULT_CREDIT)`, the window every stream starts
-    /// at. The cap only limits window GROWTH: a stream whose window already
+    /// Must be `>= 256 KiB (DEFAULT_CREDIT)` and `>= initial_stream_receive_window`.
+    /// The cap only limits window GROWTH: a stream whose window already
     /// exceeds the cap (only possible if the cap is set after traffic) is
     /// left unchanged.
     ///
@@ -192,6 +235,10 @@ impl Config {
             assert!(
                 cap >= DEFAULT_CREDIT,
                 "`max_stream_receive_window` must be `>= 256 KiB (DEFAULT_CREDIT)`"
+            );
+            assert!(
+                cap >= self.initial_stream_receive_window,
+                "`max_stream_receive_window` must be `>= initial_stream_receive_window`"
             );
         }
         self.max_stream_receive_window = n;
@@ -228,16 +275,29 @@ impl Config {
         self.window_growth_seed_rtt
     }
 
+    /// Set the interval between outbound Yamux PING frames (frp-rs patch,
+    /// Go `fatedier/frp` `#5730`).
+    ///
+    /// Must be non-zero. Defaults to `10 s`.
+    pub fn set_ping_interval(&mut self, interval: Duration) -> &mut Self {
+        assert!(!interval.is_zero(), "`ping_interval` must be non-zero");
+        self.ping_interval = interval;
+        self
+    }
+
+    /// Interval between outbound Yamux PING frames (frp-rs patch).
+    pub fn ping_interval(&self) -> Duration {
+        self.ping_interval
+    }
+
     /// Set the max. number of streams per connection.
     pub fn set_max_num_streams(&mut self, n: usize) -> &mut Self {
-        self.max_num_streams = n;
-
-        assert!(
-            self.max_connection_receive_window.unwrap_or(usize::MAX)
-                >= self.max_num_streams * DEFAULT_CREDIT as usize,
-            "`max_connection_receive_window` must be `>= 256 KiB * max_num_streams` to allow each
-            stream at least the Yamux default window size"
+        assert_connection_window_fits(
+            self.max_connection_receive_window,
+            n,
+            self.initial_stream_receive_window,
         );
+        self.max_num_streams = n;
 
         self
     }
@@ -257,6 +317,22 @@ impl Config {
     }
 }
 
+fn assert_connection_window_fits(
+    max_connection_receive_window: Option<usize>,
+    max_num_streams: usize,
+    initial_stream_receive_window: u32,
+) {
+    let min_conn_window = max_num_streams
+        .checked_mul(initial_stream_receive_window as usize)
+        .expect("`initial_stream_receive_window * max_num_streams` must not overflow `usize`");
+    if let Some(max_conn) = max_connection_receive_window {
+        assert!(
+            max_conn >= min_conn_window,
+            "`max_connection_receive_window` must be `>= initial_stream_receive_window * max_num_streams` to allow each stream at least the configured initial window size"
+        );
+    }
+}
+
 // Check that we can safely cast a `usize` to a `u64`.
 static_assertions::const_assert! {
     std::mem::size_of::<usize>() <= std::mem::size_of::<u64>()
@@ -273,22 +349,30 @@ impl quickcheck::Arbitrary for Config {
         use quickcheck::GenRange;
 
         let max_num_streams = g.gen_range(0..u16::MAX as usize);
+        let initial_stream_receive_window = if bool::arbitrary(g) {
+            DEFAULT_CREDIT
+        } else {
+            g.gen_range(DEFAULT_CREDIT..(4 * MIB as u32))
+        };
+        let min_conn_window =
+            (initial_stream_receive_window as usize).saturating_mul(max_num_streams);
 
         Config {
             max_connection_receive_window: if bool::arbitrary(g) {
-                Some(g.gen_range((DEFAULT_CREDIT as usize * max_num_streams)..usize::MAX))
+                Some(g.gen_range(min_conn_window..usize::MAX))
             } else {
                 None
             },
             max_num_streams,
             read_after_close: bool::arbitrary(g),
             split_send_size: g.gen_range(DEFAULT_SPLIT_SEND_SIZE..usize::MAX),
+            initial_stream_receive_window,
             max_stream_receive_window: if bool::arbitrary(g) {
                 // frp-rs: exclusive range — upstream `quickcheck-ext`'s
                 // `GenRange::gen_range` only accepts `Range<T>`, not
                 // `RangeInclusive<T>` (this `Arbitrary` impl is an frp-rs
                 // addition and had never been compiled).
-                Some(g.gen_range(DEFAULT_CREDIT..u32::MAX))
+                Some(g.gen_range(initial_stream_receive_window..u32::MAX))
             } else {
                 None
             },
@@ -297,6 +381,215 @@ impl quickcheck::Arbitrary for Config {
             } else {
                 None
             },
+            ping_interval: Duration::from_millis(g.gen_range(1..60_000u64)),
         }
+    }
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "DEFAULT_CREDIT")]
+    fn initial_stream_receive_window_below_default_credit_panics() {
+        let mut cfg = Config::default();
+        cfg.set_initial_stream_receive_window(DEFAULT_CREDIT - 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "max_stream_receive_window")]
+    fn initial_stream_receive_window_above_stream_cap_panics() {
+        let mut cfg = Config::default();
+        cfg.set_max_stream_receive_window(Some(512 * 1024));
+        cfg.set_initial_stream_receive_window(1024 * 1024);
+    }
+
+    #[test]
+    #[should_panic(expected = "initial_stream_receive_window * max_num_streams")]
+    fn connection_window_below_initial_stream_budget_panics() {
+        let mut cfg = Config::default();
+        cfg.set_max_num_streams(1024);
+        cfg.set_max_connection_receive_window(Some(384 * 1024 * 1024));
+        cfg.set_initial_stream_receive_window(512 * 1024);
+    }
+
+    #[test]
+    #[should_panic(expected = "ping_interval")]
+    fn zero_ping_interval_panics() {
+        let mut cfg = Config::default();
+        cfg.set_ping_interval(Duration::ZERO);
+    }
+
+    #[test]
+    #[should_panic(expected = "overflow")]
+    fn max_num_streams_times_initial_window_overflow_panics_without_conn_cap() {
+        let mut cfg = Config::default();
+        cfg.set_max_connection_receive_window(None);
+        cfg.set_initial_stream_receive_window(512 * 1024);
+        cfg.set_max_num_streams(usize::MAX);
+    }
+
+    #[test]
+    fn initial_stream_window_512k_emits_256k_window_update_delta_and_interops_with_256k_peer() {
+        use futures::{
+            future::poll_fn,
+            io::{AsyncRead, AsyncWrite},
+        };
+        use parking_lot::Mutex;
+        use std::{
+            collections::VecDeque,
+            io,
+            pin::Pin,
+            sync::Arc,
+            task::{Context, Poll, Waker},
+        };
+
+        #[derive(Default)]
+        struct Half {
+            buf: VecDeque<u8>,
+            closed: bool,
+            reader: Option<Waker>,
+        }
+
+        struct MemPipe {
+            rx: Arc<Mutex<Half>>,
+            tx: Arc<Mutex<Half>>,
+        }
+
+        impl MemPipe {
+            fn pair() -> (Self, Self) {
+                let a = Arc::new(Mutex::new(Half::default()));
+                let b = Arc::new(Mutex::new(Half::default()));
+                (
+                    Self {
+                        rx: a.clone(),
+                        tx: b.clone(),
+                    },
+                    Self { rx: b, tx: a },
+                )
+            }
+        }
+
+        impl AsyncRead for MemPipe {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                out: &mut [u8],
+            ) -> Poll<io::Result<usize>> {
+                let mut rx = self.rx.lock();
+                if rx.buf.is_empty() {
+                    if rx.closed {
+                        return Poll::Ready(Ok(0));
+                    }
+                    rx.reader = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                let n = out.len().min(rx.buf.len());
+                for slot in &mut out[..n] {
+                    *slot = rx.buf.pop_front().unwrap();
+                }
+                Poll::Ready(Ok(n))
+            }
+        }
+
+        impl AsyncWrite for MemPipe {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                data: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let mut tx = self.tx.lock();
+                if tx.closed {
+                    return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+                }
+                tx.buf.extend(data);
+                if let Some(w) = tx.reader.take() {
+                    w.wake();
+                }
+                Poll::Ready(Ok(data.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                let mut tx = self.tx.lock();
+                tx.closed = true;
+                if let Some(w) = tx.reader.take() {
+                    w.wake();
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        assert_eq!(DEFAULT_CREDIT, 256 * 1024);
+
+        futures::executor::block_on(async {
+            let (io_512k, io_256k) = MemPipe::pair();
+            let mut cfg_512k = Config::default();
+            cfg_512k.set_initial_stream_receive_window(512 * 1024);
+            let mut conn_512k = Connection::new(io_512k, cfg_512k, Mode::Client);
+            let mut conn_256k = Connection::new(io_256k, Config::default(), Mode::Server);
+
+            let mut s_512k = poll_fn(|cx| conn_512k.poll_new_outbound(cx))
+                .await
+                .expect("open outbound stream");
+            // 0-byte SYN open queues Data(SYN) + WindowUpdate(+256 KiB).
+            let _ = poll_fn(|cx| Pin::new(&mut s_512k).poll_write(cx, &[]))
+                .await
+                .expect("0-byte open");
+            let _ = poll_fn(|cx| Poll::Ready(conn_512k.poll_next_inbound(cx))).await;
+
+            // Stock 256 KiB peer accepts stream AND processes the +256 KiB WindowUpdate.
+            let mut s_256k = poll_fn(|cx| conn_256k.poll_next_inbound(cx))
+                .await
+                .expect("some stream")
+                .expect("accept stream");
+            let _ = poll_fn(|cx| Poll::Ready(conn_256k.poll_next_inbound(cx))).await;
+            let _ = poll_fn(|cx| Poll::Ready(conn_512k.poll_next_inbound(cx))).await;
+
+            // Stock 256 KiB peer writes a full 512 KiB burst without s_512k reading,
+            // then stalls on byte 512 KiB + 1 (exact 512 KiB window, no false BDP doubling).
+            let chunk = vec![0x42u8; 16 * 1024];
+            let mut sent_by_stock = 0usize;
+            loop {
+                let res =
+                    poll_fn(|cx| Poll::Ready(Pin::new(&mut s_256k).poll_write(cx, &chunk))).await;
+                let _ = poll_fn(|cx| Poll::Ready(conn_256k.poll_next_inbound(cx))).await;
+                let _ = poll_fn(|cx| Poll::Ready(conn_512k.poll_next_inbound(cx))).await;
+                match res {
+                    Poll::Ready(Ok(n)) => sent_by_stock += n,
+                    Poll::Ready(Err(e)) => panic!("unexpected write err: {e}"),
+                    Poll::Pending => break,
+                }
+            }
+            assert_eq!(
+                sent_by_stock,
+                512 * 1024,
+                "stock 256 KiB peer must burst 512 KiB without stalling at 256 KiB"
+            );
+
+            // Meanwhile, 512 KiB side starts send_window at 256 KiB and stalls at 256 KiB
+            // before stock 256 KiB peer reads.
+            let mut sent_by_512k = 0usize;
+            loop {
+                let res =
+                    poll_fn(|cx| Poll::Ready(Pin::new(&mut s_512k).poll_write(cx, &chunk))).await;
+                let _ = poll_fn(|cx| Poll::Ready(conn_512k.poll_next_inbound(cx))).await;
+                let _ = poll_fn(|cx| Poll::Ready(conn_256k.poll_next_inbound(cx))).await;
+                match res {
+                    Poll::Ready(Ok(n)) => sent_by_512k += n,
+                    Poll::Ready(Err(e)) => panic!("unexpected write err: {e}"),
+                    Poll::Pending => break,
+                }
+            }
+            assert_eq!(
+                sent_by_512k,
+                256 * 1024,
+                "512 KiB side must never send > 256 KiB to unread stock 256 KiB peer"
+            );
+        });
     }
 }

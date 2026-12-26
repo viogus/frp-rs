@@ -5,6 +5,15 @@ mod http;
 #[cfg(feature = "http-proxy")]
 pub use http::HttpPluginManager;
 
+/// Outcome of a cancellation-aware HTTP plugin notification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotifyError {
+    /// Plugin rejected the operation or failed closed (transport, timeout, status, or JSON error).
+    Rejected(String),
+    /// Cancelled via the caller's lifecycle `CancellationToken`.
+    Cancelled,
+}
+
 #[cfg(not(feature = "http-proxy"))]
 /// Stub plugin manager that always allows operations.
 pub struct HttpPluginManager;
@@ -18,11 +27,23 @@ impl HttpPluginManager {
     pub fn is_empty(&self) -> bool {
         true
     }
+    /// Stub: no plugin subscribes to any operation in this build.
+    pub fn has_op(&self, _op: &str) -> bool {
+        false
+    }
     pub async fn notify(
         &self,
         _op: &str,
         _content: serde_json::Value,
     ) -> Result<Option<serde_json::Value>, String> {
+        Ok(None)
+    }
+    pub async fn notify_cancellable(
+        &self,
+        _op: &str,
+        _content: serde_json::Value,
+        _cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<Option<serde_json::Value>, NotifyError> {
         Ok(None)
     }
     /// Stub: no-op (no plugins, so no hook ever reads the identity).

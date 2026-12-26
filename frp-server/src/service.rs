@@ -1315,7 +1315,7 @@ impl Service {
         // because this comment and any later comment that merely mentions the
         // identifier change the number. The earlier "seven hits" was already
         // wrong for that reason, missed
-        // `frp-server/src/control/login.rs:1012`, and was raised by the lines
+        // `frp-server/src/control/login.rs:1023`, and was raised by the lines
         // asserting it. So neither a reload nor a restart can make a change to
         // it take effect and a "restart required" line would be false. The same
         // disposition `auth.useEncryption` has in

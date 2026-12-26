@@ -338,9 +338,9 @@ pub(crate) async fn authenticate(
     // pool_count / user) are honored, and a plugin can repair or reject a
     // negative pool_count before it is validated.
     let mut login = login.clone();
-    // Skip payload construction entirely when no plugins are configured
+    // Skip payload construction entirely when no Login plugin is configured
     // (the default) — json! builds a full Value on every login otherwise.
-    if !state.plugin_manager.is_empty() {
+    if state.plugin_manager.has_op("login") {
         // Go pkg/plugin/server/types.go LoginContent: the full flat Login
         // msg plus `client_address` (the peer address). Serializing the
         // struct guarantees every Go field is present with Go wire names;
@@ -383,8 +383,16 @@ pub(crate) async fn authenticate(
                 obj.insert("run_id".into(), serde_json::json!(run_id));
             }
         }
-        match state.plugin_manager.notify("login", login_content).await {
-            Err(reason) => {
+        match state
+            .plugin_manager
+            .notify_cancellable("login", login_content, &state.shutdown_token)
+            .await
+        {
+            Err(crate::plugin::NotifyError::Cancelled) => {
+                debug!(run_id = %run_id, "Login plugin hook cancelled by server shutdown");
+                return Err(());
+            }
+            Err(crate::plugin::NotifyError::Rejected(reason)) => {
                 warn!(run_id = %run_id, reason = %reason, "Login for run_id {} rejected by server plugin: {}", run_id, reason);
                 // Consume a throttle slot: a plugin that rejects on
                 // attacker-controlled fields (user, metas) must not get
@@ -628,6 +636,7 @@ pub(crate) async fn authenticate(
             if let Some(mux) = &old_ctl.mux_shutdown {
                 mux.close();
             }
+            old_ctl.ctl_cancel.cancel();
             let (tx, rx) = oneshot::channel();
             match old_ctl.tx.try_send(InternalMsg::Shutdown { done: tx }) {
                 Ok(()) => Some(rx),
@@ -707,6 +716,7 @@ pub(crate) async fn authenticate(
     // the same run_id sets it when it cannot deliver its Shutdown through a
     // full channel; the old handler's loop-top check sees it.
     let superseded = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ctl_cancel = state.shutdown_token.child_token();
     state.run_id_to_ctl_tx.insert(
         run_id.clone(),
         ControlTx {
@@ -728,6 +738,7 @@ pub(crate) async fn authenticate(
             // wire-protocol enforcement).
             wire_v2: v2,
             superseded: superseded.clone(),
+            ctl_cancel: ctl_cancel.clone(),
             mux_shutdown: incoming.as_ref().map(|streams| streams.shutdown_handle()),
         },
     );
@@ -1097,6 +1108,7 @@ pub(crate) async fn authenticate(
                 .as_ref()
                 .map(|c| c.udp_packet_codec.clone())
                 .unwrap_or_default(),
+            ctl_cancel,
             _run_mu_guard: run_mu_guard,
         },
         {
@@ -1107,6 +1119,10 @@ pub(crate) async fn authenticate(
                 shutdown_done: None,
                 udp_cancel: tokio_util::sync::CancellationToken::new(),
                 udp_cancels,
+                proxy_cancels: HashMap::new(),
+                pending_new_proxy_cancels: HashMap::new(),
+                queued_ctl_plugin_hooks: VecDeque::new(),
+                next_hook_id: 0,
                 bridge_cancel: tokio_util::sync::CancellationToken::new(),
                 work_pool,
                 pending_requests,

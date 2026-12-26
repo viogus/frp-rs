@@ -6,7 +6,7 @@
 //! The whole file needs `http-proxy`: every test configures
 //! `ServerConfig::http_plugins` and asserts a hook fired (or that its
 //! mutation took effect), while the `#[cfg(not(feature = "http-proxy"))]`
-//! stub at frp-server/src/plugin/mod.rs:8-34 makes `notify` return
+//! stub at frp-server/src/plugin/mod.rs:17-55 makes `notify` return
 //! `Ok(None)`, `record_login_user` a no-op and `user_info` return `None`.
 //! Measured in that configuration: 22 of the file's 23 tests fail
 //! (`cargo test -p frp-server --no-default-features --test http_plugin` ->
@@ -146,6 +146,7 @@ fn plugin_cfg(port: u16, ops: Vec<&str>, enable_control: bool) -> HttpPluginConf
         addr: format!("http://127.0.0.1:{port}"),
         path: "/handler".to_string(),
         ops: ops.into_iter().map(String::from).collect(),
+        timeout_seconds: None,
         timeout: 3,
         enable_control,
         tls_verify: true,
@@ -296,8 +297,8 @@ async fn test_plugin_reject_rejects_login() {
 /// gate is the only thing standing between the hook and a throttled attempt.
 /// Measured: moving the gate call from `frp-server/src/control/login.rs:302`
 /// to after the plugin block, and independently to after the run_id-validation
-/// block (`:440`), both red the count assertion below with `left: 6, right: 5`
-/// — run_id validation sits after the plugin hook (`:386`), so the second
+/// block (`:448`), both red the count assertion below with `left: 6, right: 5`
+/// — run_id validation sits after the plugin hook (`:388`), so the second
 /// placement re-opens the hook too. Any mutation campaign over `login.rs` must
 /// therefore include `--test http_plugin` in its lane set; a campaign that runs
 /// only `--lib` plus the `login_*` lanes records both mutants as SURVIVED, which
@@ -1624,4 +1625,799 @@ async fn test_plugin_new_work_conn_reject_arm_yamux() {
             .any(|(op, _)| op == "NewWorkConn"),
         "the new_work_conn hook must fire on the yamux path before the reject"
     );
+}
+
+/// Read one HTTP/1.1 POST request (headers + `Content-Length` JSON body) from
+/// a raw TCP socket. Returns `None` on clean EOF before any request bytes.
+async fn read_raw_http_json_request(sock: &mut tokio::net::TcpStream) -> Option<serde_json::Value> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 1024];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        match sock.read(&mut tmp).await {
+            Ok(0) if buf.is_empty() => return None,
+            Ok(0) => return None,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(_) => return None,
+        }
+    };
+    let headers_str = String::from_utf8_lossy(&buf[..header_end]);
+    let content_len = headers_str
+        .lines()
+        .find_map(|line| {
+            let (name, val) = line.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                val.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    while buf.len() < header_end + content_len {
+        match sock.read(&mut tmp).await {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+        }
+    }
+    serde_json::from_slice(&buf[header_end..header_end + content_len]).ok()
+}
+
+/// Go `#5696`:
+/// - `200 OK` response body capped at `4 MiB` (`4 MiB` succeeds, `4 MiB + 1` fails closed);
+/// - strict `200 OK` required (`201 Created` fails closed);
+/// - non-200 error body drains at most `4 KiB`: normal `<= 4 KiB` non-200 bodies
+///   drain to EOF and preserve HTTP/1.1 keep-alive connection reuse, whereas a
+///   `500` with `64 KiB` `Content-Length` drains at most `4 KiB` and fails
+///   promptly with `error code` without waiting for the remaining `60 KiB`.
+#[tokio::test]
+async fn test_http_plugin_rejects_oversized_4mib_body_and_non_200_status() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncWriteExt;
+
+    const FOUR_MIB: usize = 4 * 1024 * 1024;
+    let prefix = b"{\"reject\":false,\"unchange\":true,\"pad\":\"";
+    let suffix = b"\"}";
+    let exact_pad = FOUR_MIB - prefix.len() - suffix.len();
+
+    let mut exact_4mib_body = Vec::with_capacity(FOUR_MIB);
+    exact_4mib_body.extend_from_slice(prefix);
+    exact_4mib_body.resize(prefix.len() + exact_pad, b'a');
+    exact_4mib_body.extend_from_slice(suffix);
+    assert_eq!(exact_4mib_body.len(), FOUR_MIB);
+
+    let mut over_4mib_body = Vec::with_capacity(FOUR_MIB + 1);
+    over_4mib_body.extend_from_slice(prefix);
+    over_4mib_body.resize(prefix.len() + exact_pad + 1, b'a');
+    over_4mib_body.extend_from_slice(suffix);
+    assert_eq!(over_4mib_body.len(), FOUR_MIB + 1);
+
+    // 1) 4 MiB exact succeeds; 4 MiB + 1 fails closed; 201 Created fails closed.
+    let step = Arc::new(AtomicUsize::new(0));
+    let step_srv = step.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let plugin_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let step_conn = step_srv.clone();
+            let exact = exact_4mib_body.clone();
+            let over = over_4mib_body.clone();
+            tokio::spawn(async move {
+                while read_raw_http_json_request(&mut sock).await.is_some() {
+                    match step_conn.fetch_add(1, Ordering::SeqCst) {
+                        0 => {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                                exact.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&exact).await;
+                        }
+                        1 => {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                                over.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&over).await;
+                        }
+                        _ => {
+                            let ok_json = b"{\"reject\":false,\"unchange\":true}";
+                            let hdr = format!(
+                                "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                                ok_json.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(ok_json).await;
+                        }
+                    }
+                    let _ = sock.flush().await;
+                }
+            });
+        }
+    });
+
+    let cfg = ServerConfig {
+        bind_addr: "127.0.0.1".into(),
+        bind_port: allocate_port(),
+        auth: test_auth_cfg(),
+        http_plugins: vec![plugin_cfg(plugin_port, vec!["Login"], true)],
+        ..Default::default()
+    };
+    let addr: SocketAddr = format!("127.0.0.1:{}", cfg.bind_port).parse().unwrap();
+    let (_handle, _) = start_test_server(cfg).await;
+
+    // Request 0: exact 4 MiB 200 OK -> succeeds.
+    let (conn0, resp0) = login_with_test_token(addr).await.expect("4 MiB login");
+    assert!(
+        resp0.error.is_none(),
+        "exact 4 MiB 200 OK plugin response must succeed, got: {:?}",
+        resp0.error
+    );
+    drop(conn0);
+
+    // Request 1: 4 MiB + 1 200 OK -> fails closed.
+    let (conn1, resp1) = login_with_test_token(addr).await.expect("4 MiB + 1 login");
+    assert!(
+        resp1.error.is_some(),
+        "4 MiB + 1 200 OK plugin response must fail closed"
+    );
+    drop(conn1);
+
+    // Request 2: 201 Created -> fails closed with error code (strict 200 OK).
+    let (conn2, resp2) = login_with_test_token(addr)
+        .await
+        .expect("201 Created login");
+    let err2 = resp2.error.unwrap_or_default();
+    assert!(
+        err2.contains("error code") && err2.contains("201"),
+        "201 Created must fail closed (strict 200 OK required), got: {err2:?}"
+    );
+    drop(conn2);
+
+    // 2) Keep-alive reuse on <= 4 KiB 500 body, and <= 4 KiB drain cap on 64 KiB 500 body.
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let req_idx = Arc::new(AtomicUsize::new(0));
+    let (large_err_closed_tx, large_err_closed_rx) = tokio::sync::oneshot::channel::<()>();
+    let large_err_closed_tx = Arc::new(std::sync::Mutex::new(Some(large_err_closed_tx)));
+
+    let accepts_srv = accepts.clone();
+    let req_idx_srv = req_idx.clone();
+    let closed_tx_srv = large_err_closed_tx.clone();
+    let drain_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let drain_port = drain_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = drain_listener.accept().await {
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let req_idx_conn = req_idx_srv.clone();
+            let closed_tx_conn = closed_tx_srv.clone();
+            tokio::spawn(async move {
+                while read_raw_http_json_request(&mut sock).await.is_some() {
+                    match req_idx_conn.fetch_add(1, Ordering::SeqCst) {
+                        0 => {
+                            // Normal <= 4 KiB (1024 B) 500 error body on keep-alive.
+                            let body = [b'e'; 1024];
+                            let hdr = format!(
+                                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&body).await;
+                            let _ = sock.flush().await;
+                        }
+                        1 => {
+                            // Subsequent 200 OK must reuse the SAME TCP connection.
+                            let ok_json = b"{\"reject\":false,\"unchange\":true}";
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                                ok_json.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(ok_json).await;
+                            let _ = sock.flush().await;
+                        }
+                        _ => {
+                            // 500 with 64 KiB Content-Length: send 4 KiB and hold the remaining
+                            // 60 KiB unsent. A <= 4 KiB drain stops immediately after 4 KiB,
+                            // returns `error code: 500`, and closes the socket without waiting.
+                            let first_4k = [b'x'; 4096];
+                            let hdr = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 65536\r\nConnection: keep-alive\r\n\r\n";
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&first_4k).await;
+                            let _ = sock.flush().await;
+                            let mut probe = [0u8; 16];
+                            let _ =
+                                tokio::time::timeout(Duration::from_secs(6), sock.read(&mut probe))
+                                    .await;
+                            if let Some(tx) = closed_tx_conn.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let mut pcfg = plugin_cfg(drain_port, vec!["Login"], true);
+    pcfg.timeout = 4;
+    let cfg2 = ServerConfig {
+        bind_addr: "127.0.0.1".into(),
+        bind_port: allocate_port(),
+        auth: test_auth_cfg(),
+        http_plugins: vec![pcfg],
+        ..Default::default()
+    };
+    let addr2: SocketAddr = format!("127.0.0.1:{}", cfg2.bind_port).parse().unwrap();
+    let (_handle2, _) = start_test_server(cfg2).await;
+
+    // Call 0: 500 with 1 KiB body -> fails with error code 500.
+    let (c0, r0) = login_with_test_token(addr2).await.expect("1 KiB 500 login");
+    assert!(
+        r0.error.as_deref().unwrap_or("").contains("error code"),
+        "1 KiB 500 must fail with error code, got: {:?}",
+        r0.error
+    );
+    drop(c0);
+
+    // Call 1: 200 OK -> succeeds AND reuses the exact same keep-alive socket.
+    let (c1, r1) = login_with_test_token(addr2)
+        .await
+        .expect("keep-alive 200 login");
+    assert!(
+        r1.error.is_none(),
+        "keep-alive follow-up 200 OK must succeed, got: {:?}",
+        r1.error
+    );
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "<= 4 KiB non-200 error drain must preserve HTTP/1.1 keep-alive connection reuse"
+    );
+    drop(c1);
+
+    // Call 2: 500 with 64 KiB Content-Length (only 4 KiB sent) -> drains <= 4 KiB and
+    // returns `error code` promptly (well under the 4s timeout).
+    let started = std::time::Instant::now();
+    let (c2, r2) = login_with_test_token(addr2)
+        .await
+        .expect("64 KiB 500 login");
+    let elapsed = started.elapsed();
+    let err_large = r2.error.unwrap_or_default();
+    assert!(
+        err_large.contains("error code") && err_large.contains("500"),
+        "64 KiB 500 must return status error after 4 KiB drain (not timeout), got: {err_large:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "64 KiB 500 must finish immediately after 4 KiB drain, took {elapsed:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(2), large_err_closed_rx)
+        .await
+        .expect("client must close truncated 64 KiB 500 socket promptly")
+        .expect("closed signal");
+    drop(c2);
+}
+
+/// Go `#5696` lifecycle hook cancellation & disconnect `CloseProxy`:
+/// 1. A stalled `NewUserConn` plugin does NOT block `Ping`/`Pong` on the control
+///    session, and cancels promptly when `CloseProxy` arrives;
+/// 2. A stalled `NewProxy` plugin cancels promptly when the control disconnects
+///    without registering a zombie proxy;
+/// 3. Disconnecting `frpc` with a live registered proxy fires `CloseProxy` on
+///    the plugin server (surviving control teardown).
+#[tokio::test]
+async fn test_http_plugin_hooks_cancel_on_control_or_proxy_close_and_close_proxy_fires_on_disconnect(
+) {
+    use tokio::io::AsyncWriteExt;
+
+    let new_user_conn_entered = Arc::new(tokio::sync::Notify::new());
+    let new_user_conn_cancelled = Arc::new(tokio::sync::Notify::new());
+    let new_proxy_entered = Arc::new(tokio::sync::Notify::new());
+    let new_proxy_cancelled = Arc::new(tokio::sync::Notify::new());
+    let ping_entered = Arc::new(tokio::sync::Notify::new());
+    let ping_cancelled = Arc::new(tokio::sync::Notify::new());
+    let nwc_entered = Arc::new(tokio::sync::Notify::new());
+    let nwc_cancelled = Arc::new(tokio::sync::Notify::new());
+    let (close_tx, mut close_rx) =
+        tokio::sync::mpsc::unbounded_channel::<(String, serde_json::Value)>();
+
+    let nuc_enter_srv = new_user_conn_entered.clone();
+    let nuc_cancel_srv = new_user_conn_cancelled.clone();
+    let np_enter_srv = new_proxy_entered.clone();
+    let np_cancel_srv = new_proxy_cancelled.clone();
+    let ping_enter_srv = ping_entered.clone();
+    let ping_cancel_srv = ping_cancelled.clone();
+    let nwc_enter_srv = nwc_entered.clone();
+    let nwc_cancel_srv = nwc_cancelled.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let plugin_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let nuc_enter = nuc_enter_srv.clone();
+            let nuc_cancel = nuc_cancel_srv.clone();
+            let np_enter = np_enter_srv.clone();
+            let np_cancel = np_cancel_srv.clone();
+            let ping_enter = ping_enter_srv.clone();
+            let ping_cancel = ping_cancel_srv.clone();
+            let nwc_enter = nwc_enter_srv.clone();
+            let nwc_cancel = nwc_cancel_srv.clone();
+            let close_tx = close_tx.clone();
+            tokio::spawn(async move {
+                while let Some(body) = read_raw_http_json_request(&mut sock).await {
+                    let op = body["op"].as_str().unwrap_or_default().to_string();
+                    let content = body.get("content").cloned().unwrap_or_default();
+                    let proxy_name = content["proxy_name"].as_str().unwrap_or_default();
+                    let priv_key = content["privilege_key"].as_str().unwrap_or_default();
+
+                    if op == "NewUserConn" && proxy_name == "p-user" {
+                        nuc_enter.notify_one();
+                        let mut probe = [0u8; 32];
+                        let _ = sock.read(&mut probe).await;
+                        nuc_cancel.notify_one();
+                        break;
+                    }
+                    if op == "Ping" && priv_key == "stall-ping" {
+                        ping_enter.notify_one();
+                        let mut probe = [0u8; 32];
+                        let _ = sock.read(&mut probe).await;
+                        ping_cancel.notify_one();
+                        break;
+                    }
+                    if op == "NewWorkConn" && priv_key == "stall-nwc" {
+                        nwc_enter.notify_one();
+                        let mut probe = [0u8; 32];
+                        let _ = sock.read(&mut probe).await;
+                        nwc_cancel.notify_one();
+                        break;
+                    }
+                    if op == "NewProxy" && proxy_name == "p-stalled" {
+                        np_enter.notify_one();
+                        let mut probe = [0u8; 32];
+                        if tokio::time::timeout(Duration::from_secs(2), sock.read(&mut probe))
+                            .await
+                            .is_ok()
+                        {
+                            np_cancel.notify_one();
+                            break;
+                        }
+                        // Uncancelled fallback (pre-fix behavior): answer 200 OK so any
+                        // lack of cancellation also exposes zombie registration.
+                    }
+                    if op == "CloseProxy" {
+                        let _ = close_tx.send((proxy_name.to_string(), content));
+                    }
+
+                    let ok_json = b"{\"reject\":false,\"unchange\":true}";
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                        ok_json.len()
+                    );
+                    if sock.write_all(hdr.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    if sock.write_all(ok_json).await.is_err() {
+                        break;
+                    }
+                    let _ = sock.flush().await;
+                }
+            });
+        }
+    });
+
+    let mut pcfg = plugin_cfg(
+        plugin_port,
+        vec![
+            "NewProxy",
+            "CloseProxy",
+            "Ping",
+            "NewWorkConn",
+            "NewUserConn",
+        ],
+        true,
+    );
+    pcfg.timeout = 15;
+    let cfg = ServerConfig {
+        bind_addr: "127.0.0.1".into(),
+        bind_port: allocate_port(),
+        auth: test_auth_cfg(),
+        http_plugins: vec![pcfg],
+        ..Default::default()
+    };
+    let addr: SocketAddr = format!("127.0.0.1:{}", cfg.bind_port).parse().unwrap();
+    let (_handle, _) = start_test_server(cfg).await;
+
+    // ── Part 1: stalled NewUserConn does not freeze Ping/Pong and cancels on CloseProxy ──
+    let (mut ctl1, login1) = login_with_test_token(addr).await.expect("ctl1 login");
+    assert!(login1.error.is_none());
+    let user_port = allocate_port();
+    let mut np_user = full_new_proxy("p-user", user_port as i32);
+    np_user.group = None;
+    np_user.group_key = None;
+    let np_user_resp = send_new_proxy(&mut ctl1, np_user).await;
+    assert!(
+        np_user_resp.error.is_none(),
+        "p-user registration failed: {:?}",
+        np_user_resp.error
+    );
+
+    let nuc_entered_wait = new_user_conn_entered.notified();
+    let mut user_sock = tokio::net::TcpStream::connect(("127.0.0.1", user_port))
+        .await
+        .expect("connect user_sock to p-user");
+    tokio::time::timeout(Duration::from_secs(2), nuc_entered_wait)
+        .await
+        .expect("NewUserConn hook must start for p-user");
+
+    // While NewUserConn is stalled on its 15s plugin, Ping/Pong on ctl1 must still work promptly!
+    write_msg_v1(
+        &mut ctl1,
+        &FrpMessage::Ping(msg::Ping {
+            privilege_key: None,
+            timestamp: None,
+        }),
+    )
+    .await
+    .expect("send Ping while NewUserConn stalled");
+    let pong_frame = tokio::time::timeout(Duration::from_secs(1), read_msg_v1(&mut ctl1))
+        .await
+        .expect("stalled NewUserConn must NOT block Ping/Pong on the control loop")
+        .expect("read Pong");
+    match pong_frame {
+        FrpMessage::Pong(p) => assert!(p.error.is_none(), "unexpected Pong error: {:?}", p.error),
+        other => panic!("expected Pong, got {:?}", other.v1_type_byte()),
+    }
+
+    // Send CloseProxy for p-user -> stalled NewUserConn must cancel promptly (< 1.5s, not 15s).
+    let nuc_cancel_wait = new_user_conn_cancelled.notified();
+    write_msg_v1(
+        &mut ctl1,
+        &FrpMessage::CloseProxy(msg::CloseProxy {
+            proxy_name: "p-user".into(),
+        }),
+    )
+    .await
+    .expect("send CloseProxy for p-user");
+
+    tokio::time::timeout(Duration::from_millis(1500), nuc_cancel_wait)
+        .await
+        .expect("CloseProxy must promptly cancel stalled NewUserConn HTTP call");
+
+    let mut eof_buf = [0u8; 16];
+    let user_eof =
+        tokio::time::timeout(Duration::from_millis(1500), user_sock.read(&mut eof_buf)).await;
+    assert!(
+        matches!(user_eof, Ok(Ok(0)) | Ok(Err(_))),
+        "cancelled NewUserConn must promptly close user_sock, got: {user_eof:?}"
+    );
+
+    let (closed_name, _) = tokio::time::timeout(Duration::from_secs(2), close_rx.recv())
+        .await
+        .expect("CloseProxy webhook for p-user must arrive")
+        .expect("close_rx open");
+    assert_eq!(closed_name, "p-user");
+    drop(ctl1);
+
+    // ── Part 2: stalled NewProxy cancels on control disconnect without registering proxy ──
+    let (mut ctl2, login2) = login_with_test_token(addr).await.expect("ctl2 login");
+    assert!(login2.error.is_none());
+    let stalled_port = allocate_port();
+    let mut np_stalled = full_new_proxy("p-stalled", stalled_port as i32);
+    np_stalled.group = None;
+    np_stalled.group_key = None;
+    let np_entered_wait = new_proxy_entered.notified();
+    let np_cancel_wait = new_proxy_cancelled.notified();
+    write_msg_v1(&mut ctl2, &FrpMessage::NewProxy(Box::new(np_stalled)))
+        .await
+        .expect("send NewProxy for p-stalled");
+    tokio::time::timeout(Duration::from_secs(2), np_entered_wait)
+        .await
+        .expect("NewProxy hook must start for p-stalled");
+
+    // Disconnect control session while NewProxy webhook is in flight.
+    drop(ctl2);
+
+    tokio::time::timeout(Duration::from_millis(1500), np_cancel_wait)
+        .await
+        .expect("control disconnect must promptly cancel stalled NewProxy HTTP call");
+
+    // Give the server a brief moment and verify stalled_port was never bound/registered.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let probe_bind = tokio::net::TcpListener::bind(("127.0.0.1", stalled_port)).await;
+    assert!(
+        probe_bind.is_ok(),
+        "cancelled NewProxy must not bind or register zombie proxy on port {stalled_port}: {probe_bind:?}"
+    );
+    drop(probe_bind);
+
+    // ── Part 3: disconnecting frpc with a live registered proxy fires CloseProxy ──
+    let mut metas = std::collections::HashMap::new();
+    metas.insert("role".to_string(), "edge".to_string());
+    let (mut ctl3, login3) = login_with_identity(addr, "carol", metas)
+        .await
+        .expect("ctl3 login");
+    assert!(login3.error.is_none());
+    let disc_port = allocate_port();
+    let mut np_disc = full_new_proxy("p-disconnect", disc_port as i32);
+    np_disc.group = None;
+    np_disc.group_key = None;
+    let np_disc_resp = send_new_proxy(&mut ctl3, np_disc).await;
+    assert!(
+        np_disc_resp.error.is_none(),
+        "p-disconnect registration failed: {:?}",
+        np_disc_resp.error
+    );
+
+    // Disconnect ctl3 abruptly without sending CloseProxy -> cleanup must fire CloseProxy.
+    drop(ctl3);
+
+    let (disc_closed_name, disc_closed_content) =
+        tokio::time::timeout(Duration::from_secs(2), close_rx.recv())
+            .await
+            .expect("disconnecting frpc must fire CloseProxy on plugin server")
+            .expect("close_rx open");
+    assert_eq!(
+        disc_closed_name, "p-disconnect",
+        "only the registered p-disconnect (never cancelled p-stalled) must fire CloseProxy"
+    );
+    assert_eq!(disc_closed_content["proxy_name"], "p-disconnect");
+    assert_eq!(disc_closed_content["user"]["user"], "carol");
+    assert_eq!(disc_closed_content["user"]["metas"]["role"], "edge");
+
+    // ── Part 4: stalled Ping & non-yamux NewWorkConn cancel promptly on control disconnect ──
+    let (mut ctl4, login4) = login_with_test_token(addr).await.expect("ctl4 login");
+    assert!(login4.error.is_none());
+    let run_id4 = login4.run_id.expect("ctl4 run_id");
+
+    let ping_enter_wait = ping_entered.notified();
+    let ping_cancel_wait = ping_cancelled.notified();
+    write_msg_v1(
+        &mut ctl4,
+        &FrpMessage::Ping(msg::Ping {
+            privilege_key: Some("stall-ping".into()),
+            timestamp: None,
+        }),
+    )
+    .await
+    .expect("send stalled Ping");
+    tokio::time::timeout(Duration::from_secs(2), ping_enter_wait)
+        .await
+        .expect("Ping hook must start");
+
+    let nwc_enter_wait = nwc_entered.notified();
+    let nwc_cancel_wait = nwc_cancelled.notified();
+    let mut work4 = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connect work4");
+    write_msg_v1(
+        &mut work4,
+        &FrpMessage::NewWorkConn(msg::NewWorkConn {
+            run_id: Some(run_id4),
+            timestamp: None,
+            privilege_key: Some("stall-nwc".into()),
+        }),
+    )
+    .await
+    .expect("send stalled NewWorkConn");
+    tokio::time::timeout(Duration::from_secs(2), nwc_enter_wait)
+        .await
+        .expect("NewWorkConn hook must start");
+
+    // Disconnect ctl4 -> both stalled Ping and stalled NewWorkConn cancel promptly!
+    drop(ctl4);
+
+    tokio::time::timeout(Duration::from_millis(1500), ping_cancel_wait)
+        .await
+        .expect("control disconnect must promptly cancel stalled Ping HTTP call");
+    tokio::time::timeout(Duration::from_millis(1500), nwc_cancel_wait)
+        .await
+        .expect("control disconnect must promptly cancel stalled NewWorkConn HTTP call");
+
+    let mut work_eof_buf = [0u8; 16];
+    let work_eof =
+        tokio::time::timeout(Duration::from_millis(1500), work4.read(&mut work_eof_buf)).await;
+    assert!(
+        matches!(work_eof, Ok(Ok(0)) | Ok(Err(_))),
+        "cancelled NewWorkConn must close work4 socket promptly, got: {work_eof:?}"
+    );
+}
+
+/// Regression for pipelined `NewProxy` bursts > 64 proxies + queued `CloseProxy` pruning:
+/// 1. `frpc` pipelines all `NewProxy` frames back-to-back at startup/reload before
+///    reading `NewProxyResp`. Pipelining 80 `NewProxy` frames with a `NewProxy` HTTP
+///    plugin enabled must succeed for all 80 proxies while capping concurrent HTTP
+///    plugin requests at `<= 64`.
+/// 2. A queued `NewProxy` (> 64th in flight) cancelled by `CloseProxy` before reaching
+///    an active HTTP slot is pruned without calling the plugin or registering a zombie proxy.
+#[tokio::test]
+async fn test_http_plugin_pipelined_80_new_proxies_and_queued_close_proxy() {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncWriteExt;
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let hold_release = Arc::new(tokio::sync::Notify::new());
+    let held_64 = Arc::new(tokio::sync::Notify::new());
+    let held_count = Arc::new(AtomicUsize::new(0));
+    let seen_names = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+    let active_srv = active.clone();
+    let peak_srv = peak.clone();
+    let hold_rel_srv = hold_release.clone();
+    let held_64_srv = held_64.clone();
+    let held_cnt_srv = held_count.clone();
+    let seen_srv = seen_names.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let plugin_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let active = active_srv.clone();
+            let peak = peak_srv.clone();
+            let hold_rel = hold_rel_srv.clone();
+            let held_64 = held_64_srv.clone();
+            let held_cnt = held_cnt_srv.clone();
+            let seen = seen_srv.clone();
+            tokio::spawn(async move {
+                while let Some(body) = read_raw_http_json_request(&mut sock).await {
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(cur, Ordering::SeqCst);
+
+                    let name = body["content"]["proxy_name"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    seen.lock().unwrap().push(name.clone());
+
+                    if name.starts_with("hold-") {
+                        let waiter = hold_rel.notified();
+                        if held_cnt.fetch_add(1, Ordering::SeqCst) + 1 == 64 {
+                            held_64.notify_one();
+                        }
+                        waiter.await;
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    let ok_json = b"{\"reject\":false,\"unchange\":true}";
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                        ok_json.len()
+                    );
+                    if sock.write_all(hdr.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    if sock.write_all(ok_json).await.is_err() {
+                        break;
+                    }
+                    let _ = sock.flush().await;
+                }
+            });
+        }
+    });
+
+    let mut pcfg = plugin_cfg(plugin_port, vec!["NewProxy"], false);
+    pcfg.timeout = 15;
+    let cfg = ServerConfig {
+        bind_addr: "127.0.0.1".into(),
+        bind_port: allocate_port(),
+        allow_port_start: 35000,
+        allow_port_end: 45000,
+        auth: test_auth_cfg(),
+        http_plugins: vec![pcfg],
+        ..Default::default()
+    };
+    let addr: SocketAddr = format!("127.0.0.1:{}", cfg.bind_port).parse().unwrap();
+    let (_handle, _) = start_test_server(cfg).await;
+
+    // ── Part 1: Pipeline 80 NewProxy frames back-to-back before reading responses ──
+    let (mut ctl, login) = login_with_test_token(addr).await.expect("login");
+    assert!(login.error.is_none());
+
+    const PIPELINED: usize = 80;
+    for i in 0..PIPELINED {
+        let mut np = full_new_proxy(&format!("pipe-{i}"), 0);
+        np.group = None;
+        np.group_key = None;
+        write_msg_v1(&mut ctl, &FrpMessage::NewProxy(Box::new(np)))
+            .await
+            .expect("pipeline NewProxy");
+    }
+
+    let mut succeeded = HashSet::with_capacity(PIPELINED);
+    for _ in 0..PIPELINED {
+        let frame = tokio::time::timeout(Duration::from_secs(10), read_msg_v1(&mut ctl))
+            .await
+            .expect("timed out reading pipelined NewProxyResp")
+            .expect("read NewProxyResp");
+        match frame {
+            FrpMessage::NewProxyResp(resp) => {
+                assert!(
+                    resp.error.is_none(),
+                    "pipelined proxy '{}' must not be rejected under >64 burst: {:?}",
+                    resp.proxy_name,
+                    resp.error
+                );
+                succeeded.insert(resp.proxy_name);
+            }
+            other => panic!("expected NewProxyResp, got {:?}", other.v1_type_byte()),
+        }
+    }
+    assert_eq!(succeeded.len(), PIPELINED, "all 80 proxies must register");
+    let observed_peak = peak.load(Ordering::SeqCst);
+    assert!(
+        observed_peak <= 64,
+        "HTTP plugin concurrency must stay capped at 64, observed peak {observed_peak}"
+    );
+    drop(ctl);
+
+    // ── Part 2: 65th queued NewProxy cancelled by CloseProxy before reaching HTTP slot ──
+    let (mut ctl2, login2) = login_with_test_token(addr).await.expect("ctl2 login");
+    assert!(login2.error.is_none());
+    let wait_64 = held_64.notified();
+    for i in 0..64 {
+        let mut np = full_new_proxy(&format!("hold-{i}"), 0);
+        np.group = None;
+        np.group_key = None;
+        write_msg_v1(&mut ctl2, &FrpMessage::NewProxy(Box::new(np)))
+            .await
+            .expect("send hold NewProxy");
+    }
+    tokio::time::timeout(Duration::from_secs(5), wait_64)
+        .await
+        .expect("64 hold NewProxy requests must be in flight");
+
+    let pruned_port = allocate_port();
+    let mut np_queued = full_new_proxy("queued-then-closed", pruned_port as i32);
+    np_queued.group = None;
+    np_queued.group_key = None;
+    write_msg_v1(&mut ctl2, &FrpMessage::NewProxy(Box::new(np_queued)))
+        .await
+        .expect("send 65th queued NewProxy");
+    write_msg_v1(
+        &mut ctl2,
+        &FrpMessage::CloseProxy(msg::CloseProxy {
+            proxy_name: "queued-then-closed".into(),
+        }),
+    )
+    .await
+    .expect("send CloseProxy for queued-then-closed");
+
+    // Give the control loop a brief moment to read both frames while 64 hooks are held,
+    // then release all 64 held hooks.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    hold_release.notify_waiters();
+
+    for _ in 0..64 {
+        let frame = tokio::time::timeout(Duration::from_secs(5), read_msg_v1(&mut ctl2))
+            .await
+            .expect("read hold NewProxyResp")
+            .expect("frame");
+        match frame {
+            FrpMessage::NewProxyResp(resp) => {
+                assert!(resp.proxy_name.starts_with("hold-"));
+                assert!(resp.error.is_none(), "unexpected err: {:?}", resp.error);
+            }
+            other => panic!("expected NewProxyResp, got {:?}", other.v1_type_byte()),
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !seen_names
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| n == "queued-then-closed"),
+        "pruned queued NewProxy must never hit the plugin server"
+    );
+    let probe_bind = tokio::net::TcpListener::bind(("127.0.0.1", pruned_port)).await;
+    assert!(
+        probe_bind.is_ok(),
+        "pruned queued NewProxy must not bind port {pruned_port}: {probe_bind:?}"
+    );
+    drop(probe_bind);
+    drop(ctl2);
 }

@@ -159,7 +159,7 @@ pub async fn start_tls2raw_plugin(cfg: &PluginConfig) -> Result<PluginHandle, fr
             // (audit round-8 P1: relay_plain_pooled keeps
             // copy_bidirectional semantics without the per-conn pair).
             if let Err(e) =
-                frp_core::bridge::relay_plain_pooled(tls_stream, raw_conn).await
+                frp_core::bridge::relay_plain_pooled(tls_stream, raw_conn, None).await
             {
                 tracing::debug!(error = %e, "plugin relay error: {}", e);
             }

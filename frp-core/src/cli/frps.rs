@@ -607,7 +607,7 @@ impl FrpsArgs {
         // (printed, never merged), `allow_unsafe` at `frps/src/main.rs:651`,
         // `disable_log_color` at `frps/src/main.rs:606`, and
         // `dashboard_tls_mode`, which has no effective field:
-        // `web_server.tls.enable` is inert (`frp-core/src/config/server.rs:975`)
+        // `web_server.tls.enable` is inert (`frp-core/src/config/server.rs:979`)
         // and TLS is decided by the two files
         // (`frp-server/src/dashboard.rs:3166`).
         let Self {

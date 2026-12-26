@@ -1,6 +1,5 @@
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use tokio::net::TcpStream;
@@ -395,58 +394,39 @@ pub async fn bridge_streams(params: BridgeStreamsParams<'_>) {
 }
 
 /// Relay plain traffic between the local service and the work connection.
-/// On Linux, tries the zero-copy splice(2) relay when the work connection
-/// is a raw TCP stream; otherwise uses copy_bidirectional.
+/// When both sides are raw TCP, uses `relay_tcp_fast` (zero-copy `splice(2)`
+/// on Linux with automatic pooled fallback; lock-free `into_split()` pooled
+/// buffers elsewhere); otherwise uses `relay_plain_pooled`.
 async fn relay_plain_fast(
     local: tokio::net::TcpStream,
     work: IoStream,
     name: &str,
     metrics: &Arc<frp_core::metrics::ProxyMetrics>,
 ) {
-    relay_plain_fast_inner(local, work, name, metrics).await
-}
-
-/// Linux: try splice(2) zero-copy relay when both sides are raw TCP.
-#[cfg(target_os = "linux")]
-async fn relay_plain_fast_inner(
-    local: tokio::net::TcpStream,
-    work: IoStream,
-    name: &str,
-    metrics: &Arc<frp_core::metrics::ProxyMetrics>,
-) {
-    // Two-arm dispatch so the Tcp arm consumes the streams while the other
-    // arm binds fresh mutable variables for the copy fallthrough.
-    // try_tcp() (borrow check) then into_tcp() (owned) — no await between,
-    // so the transport cannot change.
     if work.try_tcp().is_some() {
         let work = work.into_tcp().expect("try_tcp confirmed raw TCP above");
-        match frp_core::splice::bridge_splice(local, work).await {
+        match frp_core::bridge::relay_tcp_fast(local, work, Some(metrics)).await {
             Ok((to_work, to_local)) => {
-                metrics.bytes_in.fetch_add(to_work, Ordering::Relaxed);
-                metrics.bytes_out.fetch_add(to_local, Ordering::Relaxed);
                 debug!(name = %name, to_work = %to_work, to_local = %to_local, "Proxy {} closed: {}B to server, {}B to local", name, to_work, to_local);
             }
             Err(e) => {
-                // splice(2) consumed the streams, so a fallback copy is not
-                // possible (partially-moved bytes would be lost); surface
-                // abnormal termination at warn level (audit D1-10).
-                warn!(name = %name, error = %e, "Proxy {} splice bridge closed with error: {}", name, e);
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::NotConnected
+                        | std::io::ErrorKind::UnexpectedEof
+                ) {
+                    debug!(name = %name, error = %e, "Proxy {} bridge error: {}", name, e);
+                } else {
+                    warn!(name = %name, error = %e, "Proxy {} fast TCP bridge closed with error: {}", name, e);
+                }
             }
         }
     } else {
         copy_bidirectional_sized(local, work, name, metrics).await;
     }
-}
-
-/// Non-Linux: just use copy_bidirectional.
-#[cfg(not(target_os = "linux"))]
-async fn relay_plain_fast_inner(
-    local: tokio::net::TcpStream,
-    work: IoStream,
-    name: &str,
-    metrics: &Arc<frp_core::metrics::ProxyMetrics>,
-) {
-    copy_bidirectional_sized(local, work, name, metrics).await;
 }
 
 /// Bidirectional copy with pooled FRP_BRIDGE_BUF_KB-sized buffers so the
@@ -459,10 +439,8 @@ async fn copy_bidirectional_sized(
     name: &str,
     metrics: &Arc<frp_core::metrics::ProxyMetrics>,
 ) {
-    match frp_core::bridge::relay_plain_pooled(local, work).await {
+    match frp_core::bridge::relay_plain_pooled(local, work, Some(metrics)).await {
         Ok((to_work, to_local)) => {
-            metrics.bytes_in.fetch_add(to_work, Ordering::Relaxed);
-            metrics.bytes_out.fetch_add(to_local, Ordering::Relaxed);
             debug!(name = %name, to_work = %to_work, to_local = %to_local, "Proxy {} closed: {}B to server, {}B to local", name, to_work, to_local);
         }
         Err(e) => {
@@ -476,6 +454,7 @@ mod tests {
     use super::*;
     use md5::Digest;
     use std::io::{self, Write};
+    use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
 
     #[tokio::test]
@@ -829,5 +808,128 @@ mod tests {
             }
             _ => panic!("expected NewVisitorConn variant"),
         }
+    }
+
+    #[tokio::test]
+    async fn bridge_streams_fast_relay_reports_live_traffic_without_double_count_and_preserves_on_cancel(
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let registry = Arc::new(ProxyMetricsRegistry::new());
+
+        // 1. Live open reporting + clean EOF (zero double-counting).
+        let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut local_peer, local_srv) = {
+            let c = TcpStream::connect(l1.local_addr().unwrap()).await.unwrap();
+            let s = l1.accept().await.unwrap().0;
+            (c, s)
+        };
+        let (mut work_peer, work_srv) = {
+            let c = TcpStream::connect(l2.local_addr().unwrap()).await.unwrap();
+            let s = l2.accept().await.unwrap().0;
+            (c, s)
+        };
+
+        let reg1 = registry.clone();
+        let bridge1 = tokio::spawn(async move {
+            bridge_streams(BridgeStreamsParams {
+                local: local_srv,
+                work: IoStream::Tcp(work_srv),
+                name: "client-fast-tcp",
+                use_encryption: false,
+                use_compression: false,
+                enc_key: None,
+                bw_limiter: None,
+                metrics: reg1,
+            })
+            .await;
+        });
+
+        let out_payload = vec![0x11u8; 64 * 1024];
+        let in_payload = vec![0x22u8; 16 * 1024];
+        local_peer.write_all(&out_payload).await.unwrap();
+        work_peer.write_all(&in_payload).await.unwrap();
+
+        let mut got_work = vec![0u8; out_payload.len()];
+        work_peer.read_exact(&mut got_work).await.unwrap();
+        assert_eq!(got_work, out_payload);
+
+        let mut got_local = vec![0u8; in_payload.len()];
+        local_peer.read_exact(&mut got_local).await.unwrap();
+        assert_eq!(got_local, in_payload);
+
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        let pm = registry.get_or_create("client-fast-tcp");
+        assert_eq!(
+            pm.bytes_in(),
+            65_536,
+            "client fast relay must report live bytes_in while open"
+        );
+        assert_eq!(
+            pm.bytes_out(),
+            16_384,
+            "client fast relay must report live bytes_out while open"
+        );
+
+        local_peer.shutdown().await.unwrap();
+        work_peer.shutdown().await.unwrap();
+        drop(local_peer);
+        drop(work_peer);
+        tokio::time::timeout(std::time::Duration::from_secs(2), bridge1)
+            .await
+            .expect("bridge1 must exit cleanly")
+            .unwrap();
+
+        assert_eq!(
+            pm.bytes_in(),
+            65_536,
+            "client fast relay must not double-count bytes_in on clean close"
+        );
+        assert_eq!(
+            pm.bytes_out(),
+            16_384,
+            "client fast relay must not double-count bytes_out on clean close"
+        );
+
+        // 2. Mid-stream abort preserves transferred bytes.
+        let l3 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut local_peer2, local_srv2) = {
+            let c = TcpStream::connect(l3.local_addr().unwrap()).await.unwrap();
+            let s = l3.accept().await.unwrap().0;
+            (c, s)
+        };
+        let (mut work_peer2, work_srv2) = tokio::io::duplex(128 * 1024);
+        let reg2 = registry.clone();
+        let bridge2 = tokio::spawn(async move {
+            bridge_streams(BridgeStreamsParams {
+                local: local_srv2,
+                work: IoStream::SshChannel(Box::new(work_srv2)),
+                name: "client-fast-tcp",
+                use_encryption: false,
+                use_compression: false,
+                enc_key: None,
+                bw_limiter: None,
+                metrics: reg2,
+            })
+            .await;
+        });
+
+        let extra = vec![0x44u8; 32 * 1024];
+        local_peer2.write_all(&extra).await.unwrap();
+        let mut got_extra = vec![0u8; extra.len()];
+        work_peer2.read_exact(&mut got_extra).await.unwrap();
+        assert_eq!(got_extra, extra);
+
+        bridge2.abort();
+        let _ = bridge2.await;
+
+        assert_eq!(
+            pm.bytes_in(),
+            65_536 + 32_768,
+            "client non-TCP fast relay must preserve bytes_in on mid-stream abort"
+        );
     }
 }

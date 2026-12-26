@@ -11423,7 +11423,7 @@ fn test_legacy_ini_slice_values_use_go_strings_semantics() {
 /// `pkg/auth/legacy/legacy.go:25,28` bools read with `Key.Bool()`) accepts Go's
 /// wider `parseBool` spelling set for **`.ini` only**.
 ///
-/// The server enforces these scopes (`frp-server/src/control/proxy.rs:408-415`),
+/// The server enforces these scopes (`frp-server/src/control/proxy.rs:565-572`),
 /// so applying the wider set in every format — as the first cut of this fix did
 /// through a format-agnostic `ini_truthy` — silently changed the meaning of a
 /// TOML/JSON/YAML config that base ignored. These rows go through the **real
@@ -17066,4 +17066,123 @@ fn normalization_consumes(
     // structs are covered by `strict_array_element_keys_match_struct_fields` and
     // the deliberate no-ops are lowercase keys, which this loop never inspects.
     true
+}
+
+#[test]
+fn http_plugin_timeout_seconds_defaults_30_validates_negative_and_keeps_legacy_timeout() {
+    use std::io::Write;
+
+    let load_strict = |body: &str| {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        f.write_all(body.as_bytes()).unwrap();
+        load_server_config(f.path().to_str().unwrap(), true)
+    };
+
+    // 1. Strict mode accepts `timeoutSeconds = 15` and completes to 15s.
+    let cfg = load_strict(
+        r#"bindPort = 7000
+[[httpPlugins]]
+name = "hook-explicit"
+addr = "127.0.0.1:4000"
+path = "/handler"
+ops = ["Login"]
+timeoutSeconds = 15
+"#,
+    )
+    .expect("strict mode must accept timeoutSeconds = 15");
+    assert_eq!(cfg.http_plugins[0].timeout_seconds, Some(15));
+    assert_eq!(cfg.http_plugins[0].timeout, 15);
+    assert_eq!(cfg.http_plugins[0].effective_timeout_secs(), 15);
+
+    // 2. `timeoutSeconds = 0` completes to 30s (Go EmptyOr default).
+    let cfg = load_strict(
+        r#"bindPort = 7000
+[[httpPlugins]]
+name = "hook-zero"
+addr = "127.0.0.1:4000"
+path = "/handler"
+ops = ["Login"]
+timeoutSeconds = 0
+"#,
+    )
+    .expect("strict mode must accept timeoutSeconds = 0");
+    assert_eq!(cfg.http_plugins[0].timeout_seconds, Some(30));
+    assert_eq!(cfg.http_plugins[0].timeout, 30);
+    assert_eq!(cfg.http_plugins[0].effective_timeout_secs(), 30);
+
+    // 3. Omitted timeout completes to 30s.
+    let cfg = load_strict(
+        r#"bindPort = 7000
+[[httpPlugins]]
+name = "hook-omitted"
+addr = "127.0.0.1:4000"
+path = "/handler"
+ops = ["Login"]
+"#,
+    )
+    .expect("omitted timeout must load");
+    assert_eq!(cfg.http_plugins[0].timeout_seconds, Some(30));
+    assert_eq!(cfg.http_plugins[0].timeout, 30);
+    assert_eq!(cfg.http_plugins[0].effective_timeout_secs(), 30);
+
+    // 4. Legacy `timeout = 4` (with `timeoutSeconds` omitted) completes to 4s.
+    let cfg = load_strict(
+        r#"bindPort = 7000
+[[httpPlugins]]
+name = "hook-legacy"
+addr = "127.0.0.1:4000"
+path = "/handler"
+ops = ["Login"]
+timeout = 4
+"#,
+    )
+    .expect("legacy timeout = 4 must remain supported in strict mode");
+    assert_eq!(cfg.http_plugins[0].timeout_seconds, Some(4));
+    assert_eq!(cfg.http_plugins[0].timeout, 4);
+    assert_eq!(cfg.http_plugins[0].effective_timeout_secs(), 4);
+
+    // 5. `timeoutSeconds = -1` fails validation with Go's exact error message.
+    let err = load_strict(
+        r#"bindPort = 7000
+[[httpPlugins]]
+name = "hook-neg"
+addr = "127.0.0.1:4000"
+path = "/handler"
+ops = ["Login"]
+timeoutSeconds = -1
+"#,
+    )
+    .expect_err("negative timeoutSeconds must fail validation")
+    .to_string();
+    assert!(
+        err.contains("invalid httpPlugins[0].timeoutSeconds, must be non-negative"),
+        "expected Go validation error, got: {err}"
+    );
+
+    // 6. Calling `complete()` BEFORE `validate_server_config()` preserves
+    // negative `timeoutSeconds = -1` so validation still rejects it.
+    let mut cfg = ServerConfig {
+        http_plugins: vec![crate::config::HttpPluginConfig {
+            name: "hook-neg-direct".into(),
+            addr: "127.0.0.1:4000".into(),
+            path: "/handler".into(),
+            ops: vec!["Login".into()],
+            timeout_seconds: Some(-1),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    cfg.complete();
+    assert_eq!(
+        cfg.http_plugins[0].timeout_seconds,
+        Some(-1),
+        "complete() must preserve negative timeout_seconds instead of overwriting with 30"
+    );
+    let err = super::loader::validate_server_config(&mut cfg).expect_err(
+        "validate_server_config after complete() must still reject timeoutSeconds = -1",
+    );
+    assert!(
+        err.contains("invalid httpPlugins[0].timeoutSeconds, must be non-negative"),
+        "expected Go validation error after complete(), got: {err}"
+    );
 }

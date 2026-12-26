@@ -400,12 +400,16 @@ fn build_tls_config_from_store(
 pub struct HttpClient {
     inner: HttpsClient,
     timeout: Duration,
+    max_response_body_size: usize,
+    strict_ok_error_drain: Option<usize>,
 }
 
 impl std::fmt::Debug for HttpClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HttpClient")
             .field("timeout", &self.timeout)
+            .field("max_response_body_size", &self.max_response_body_size)
+            .field("strict_ok_error_drain", &self.strict_ok_error_drain)
             .finish_non_exhaustive()
     }
 }
@@ -415,6 +419,8 @@ impl Clone for HttpClient {
         Self {
             inner: self.inner.clone(),
             timeout: self.timeout,
+            max_response_body_size: self.max_response_body_size,
+            strict_ok_error_drain: self.strict_ok_error_drain,
         }
     }
 }
@@ -425,6 +431,9 @@ pub struct HttpClientBuilder {
     skip_verify: bool,
     ca_cert_pem: Option<Vec<u8>>,
     proxy_url: Option<String>,
+    max_response_body_size: usize,
+    strict_ok_error_drain: Option<usize>,
+    pool_max_idle_per_host: Option<usize>,
 }
 
 impl HttpClientBuilder {
@@ -434,6 +443,9 @@ impl HttpClientBuilder {
             skip_verify: false,
             ca_cert_pem: None,
             proxy_url: None,
+            max_response_body_size: MAX_RESPONSE_BODY_SIZE,
+            strict_ok_error_drain: None,
+            pool_max_idle_per_host: None,
         }
     }
 
@@ -441,6 +453,28 @@ impl HttpClientBuilder {
     /// (equivalent to reqwest's total-request deadline semantics).
     pub fn timeout(mut self, d: Duration) -> Self {
         self.timeout = d;
+        self
+    }
+
+    /// Override the maximum response body size in bytes (default: 16 MiB).
+    pub fn max_response_body_size(mut self, max: usize) -> Self {
+        self.max_response_body_size = max;
+        self
+    }
+
+    /// When enabled, only `200 OK` response bodies are buffered (up to
+    /// [`Self::max_response_body_size`]); any non-`200` response drains at
+    /// most `drain_bytes` bytes (preserving HTTP/1.1 keep-alive reuse on small
+    /// error payloads while closing oversized error bodies early) and returns
+    /// an empty body with the non-200 status.
+    pub fn strict_ok_with_error_drain(mut self, drain_bytes: usize) -> Self {
+        self.strict_ok_error_drain = Some(drain_bytes);
+        self
+    }
+
+    /// Set the maximum idle HTTP/1.1 connections retained per host in the pool.
+    pub fn pool_max_idle_per_host(mut self, max_idle: usize) -> Self {
+        self.pool_max_idle_per_host = Some(max_idle);
         self
     }
 
@@ -480,11 +514,17 @@ impl HttpClientBuilder {
             tls_config: Arc::new(LazyTlsConfig::new(self.skip_verify, custom_store)),
             dial_timeout: self.timeout,
         };
-        let client: HttpsClient = Client::builder(TokioExecutor::new()).build(connector);
+        let mut client_builder = Client::builder(TokioExecutor::new());
+        if let Some(max_idle) = self.pool_max_idle_per_host {
+            client_builder.pool_max_idle_per_host(max_idle);
+        }
+        let client: HttpsClient = client_builder.build(connector);
 
         Ok(HttpClient {
             inner: client,
             timeout: self.timeout,
+            max_response_body_size: self.max_response_body_size,
+            strict_ok_error_drain: self.strict_ok_error_drain,
         })
     }
 }
@@ -626,14 +666,22 @@ impl HttpClient {
 
             if !is_redirect(resp.status()) {
                 let status = resp.status();
+                if let Some(drain_bytes) = self.strict_ok_error_drain {
+                    if status != StatusCode::OK {
+                        drain_body_at_most(resp.into_body(), drain_bytes).await;
+                        return Ok(HttpResponse {
+                            status,
+                            body: Bytes::new(),
+                        });
+                    }
+                }
                 // Bound the response body: an unbounded `collect()` lets a
                 // malicious/compromised endpoint (OIDC discovery, plugin
                 // backends, proxyURL JWT fetch) stream arbitrary data into
                 // memory — OOM under panic=abort kills the whole process
-                // (MED: http_client unbounded response body). The cap is 16
-                // MiB — see `MAX_RESPONSE_BODY_SIZE` for the Go-divergence
-                // rationale (large JWKS must not fail-closed).
-                let body = Limited::new(resp.into_body(), MAX_RESPONSE_BODY_SIZE)
+                // (MED: http_client unbounded response body). The default cap
+                // is 16 MiB (OIDC JWKS); HTTP plugins override to 4 MiB.
+                let body = Limited::new(resp.into_body(), self.max_response_body_size)
                     .collect()
                     .await
                     .map_err(|e| format!("failed to read response body: {e}"))?
@@ -652,9 +700,13 @@ impl HttpClient {
             // Drain the redirect response body before following (bounded —
             // a hostile endpoint must not force us to buffer more than the
             // cap we would accept as a real response).
-            let _ = Limited::new(resp.into_body(), MAX_RESPONSE_BODY_SIZE)
-                .collect()
-                .await;
+            if let Some(drain_bytes) = self.strict_ok_error_drain {
+                drain_body_at_most(resp.into_body(), drain_bytes).await;
+            } else {
+                let _ = Limited::new(resp.into_body(), self.max_response_body_size)
+                    .collect()
+                    .await;
+            }
 
             // Resolve relative Location against the current URI.
             current_uri = resolve_uri(&current_uri, &loc)?;
@@ -675,6 +727,24 @@ impl HttpClient {
 }
 
 // ── Redirect helpers ────────────────────────────────────────────────────
+
+/// Drain at most `drain_bytes` of an HTTP response body (Go `#5696`
+/// `io.CopyN(io.Discard, res.Body, 4096)` parity). Small error payloads reach
+/// EOF so hyper returns HTTP/1.1 keep-alive connections to the idle pool,
+/// while oversized/stalled error bodies stop at `drain_bytes` and drop.
+async fn drain_body_at_most(mut body_stream: hyper::body::Incoming, drain_bytes: usize) {
+    let mut drained = 0usize;
+    while drained < drain_bytes && !hyper::body::Body::is_end_stream(&body_stream) {
+        match body_stream.frame().await {
+            Some(Ok(frame)) => {
+                if let Some(data) = frame.data_ref() {
+                    drained = drained.saturating_add(data.len());
+                }
+            }
+            Some(Err(_)) | None => break,
+        }
+    }
+}
 
 /// Follow 301, 302, 303, 307, 308. Pass through 300, 304, 305, 306
 /// (matching reqwest's redirect policy).
@@ -1161,6 +1231,8 @@ mod tests {
         let client = HttpClient {
             inner: Client::builder(TokioExecutor::new()).build(connector),
             timeout: Duration::from_secs(5),
+            max_response_body_size: MAX_RESPONSE_BODY_SIZE,
+            strict_ok_error_drain: None,
         };
 
         let resp = client.get(&format!("http://{addr}/plain")).await.unwrap();
@@ -1182,5 +1254,89 @@ mod tests {
             "failed HTTPS requests must abort before opening a TCP socket"
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn max_response_body_size_and_strict_ok_error_drain_keep_default_16mib_untouched() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let five_mib = vec![b'j'; 5 * 1024 * 1024];
+        let server = tokio::spawn(async move {
+            for idx in 0..3usize {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await.unwrap();
+                match idx {
+                    0 => {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                            five_mib.len()
+                        );
+                        sock.write_all(hdr.as_bytes()).await.unwrap();
+                        sock.write_all(&five_mib).await.unwrap();
+                    }
+                    1 => {
+                        sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1025\r\n\r\n")
+                            .await
+                            .unwrap();
+                        sock.write_all(&[b'a'; 1025]).await.unwrap();
+                    }
+                    _ => {
+                        // Non-200 with 8 KiB Content-Length, sending only 64 bytes then stalling.
+                        sock.write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 8192\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                        sock.write_all(&[b'e'; 64]).await.unwrap();
+                        sock.flush().await.unwrap();
+                        let mut probe = [0u8; 16];
+                        let _ = sock.read(&mut probe).await;
+                    }
+                }
+            }
+        });
+
+        // 1. Default OIDC client preserves the 16 MiB cap (5 MiB succeeds).
+        let default_client = HttpClientBuilder::new()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let resp = default_client
+            .get(&format!("http://{addr}/jwks"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.text().await.unwrap().len(), 5 * 1024 * 1024);
+
+        // 2. Custom body cap (1024 B) + strict_ok_with_error_drain(64 B).
+        let capped_client = HttpClientBuilder::new()
+            .timeout(Duration::from_secs(3))
+            .pool_max_idle_per_host(100)
+            .max_response_body_size(1024)
+            .strict_ok_with_error_drain(64)
+            .build()
+            .unwrap();
+        let err = capped_client
+            .get(&format!("http://{addr}/too-big"))
+            .await
+            .err()
+            .expect("1025 B 200 OK must exceed 1024 B cap");
+        assert!(
+            err.contains("failed to read response body"),
+            "unexpected cap error: {err}"
+        );
+
+        // 3. 503 with 8 KiB Content-Length stops after draining 64 B and returns status 503.
+        let non_ok = capped_client
+            .get(&format!("http://{addr}/err"))
+            .await
+            .expect("non-200 response must return status after 64 B drain");
+        assert_eq!(non_ok.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(non_ok.text().await.unwrap(), "");
+
+        server.await.unwrap();
     }
 }

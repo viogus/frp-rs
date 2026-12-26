@@ -122,12 +122,14 @@ impl TcpMuxManager {
         let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let current = self.snapshot();
 
-        // Go frp compat (pkg/util/vhost/router.go): domains are stored
-        // lowercased (`Routers.Add` → strings.ToLower), so CONNECT Host
-        // lookups are case-insensitive. Lowercase each domain ONCE, before
-        // the conflict check, the insert, and the by_proxy bookkeeping,
-        // keeping register/unregister symmetric.
-        let domains: Vec<String> = domains.iter().map(|d| d.to_lowercase()).collect();
+        // Go frp compat (pkg/util/vhost/router.go, #5674): lowercase and strip
+        // at most one trailing `.` (`example.com..` -> `example.com.`), then
+        // drop empty results (`""` / `"."`) before dedup, conflict, and insert.
+        let domains: Vec<String> = domains
+            .iter()
+            .map(|d| normalize_vhost_domain(d))
+            .filter(|d| !d.is_empty())
+            .collect();
 
         // Same-call duplicate detection (Go parity): Go's registration loop
         // calls `Routers.Add` once per domain, and the SECOND Add of a
@@ -277,7 +279,7 @@ impl TcpMuxManager {
         let host_key: &str = if hostname.bytes().all(|b| !b.is_ascii_uppercase()) {
             hostname
         } else {
-            lowered = hostname.to_lowercase();
+            lowered = hostname.to_ascii_lowercase();
             &lowered
         };
 
@@ -812,9 +814,9 @@ async fn read_http_headers(
 }
 
 /// Canonicalize a routing host (Go frp `CanonicalHost`,
-/// pkg/util/http/http.go). Lowercasing happens in `lookup`; registration
-/// is NOT canonicalized — a registered "example.com." is unroutable in Go
-/// too (CanonicalHost applies at lookup only).
+/// pkg/util/http/http.go). Lowercasing happens in `lookup`; route
+/// registration also normalizes case and strips at most one trailing dot
+/// (Go #5674 `normalizeDomain` parity).
 ///
 /// Port handling follows Go's `hasPort` gate: the port is split only when
 /// the value has exactly one colon (host:port / IPv4:port) or is a
@@ -879,6 +881,17 @@ pub(crate) fn canonicalize_host(host: &str, strict_port: bool) -> Option<&str> {
 /// `TrimSuffix(host, ".")`).
 fn trim_trailing_dot(host: &str) -> &str {
     host.strip_suffix('.').unwrap_or(host)
+}
+
+/// Normalize a configured or lookup VHost/TCPMux domain name (Go frp `#5674`
+/// `normalizeDomain` parity): trim surrounding whitespace, lowercase ASCII
+/// letters, and strip **at most one** trailing `.` (DNS root dot).
+/// Multi-dot suffixes such as `"example.com.."` retain the remaining
+/// trailing dot (`-> "example.com."`), matching Go's
+/// `strings.TrimSuffix(strings.ToLower(domain), ".")`.
+pub(crate) fn normalize_vhost_domain(d: &str) -> String {
+    let lower = d.trim().to_ascii_lowercase();
+    lower.strip_suffix('.').unwrap_or(&lower).to_owned()
 }
 
 /// Extract the Host header value from an HTTP request (hostname only, no
@@ -1922,10 +1935,9 @@ mod tests {
             .is_some_and(|r| r.proxy_name == "p2"));
     }
 
-    /// Go CanonicalHost: lookup trims exactly one trailing dot, so
-    /// "example.com." and "example.com.:443" route to "example.com"
-    /// (registration is not canonicalized — a registered "example.com."
-    /// stays unroutable, matching Go).
+    /// Go CanonicalHost + #5674 router parity: lookup trims at most one
+    /// trailing dot, so "example.com." and "example.com.:443" route to
+    /// "example.com", while "example.com.." retains one trailing dot.
     #[tokio::test]
     async fn test_tcpmux_lookup_trailing_dot() {
         let mgr = TcpMuxManager::new();
@@ -2241,5 +2253,243 @@ mod tests {
         assert!(validate_connect_head_shape(
             "CONNECT a.com:80 HTTP/1.1\r\nX-Bad: aé b\r\n\r\n"
         ));
+    }
+
+    #[tokio::test]
+    async fn tcpmux_register_normalizes_single_trailing_dot() {
+        let mgr = TcpMuxManager::new();
+
+        mgr.register(
+            "mux-p1",
+            &["Mux.Example.com.".into()],
+            "run-1",
+            "",
+            "",
+            "",
+            &[],
+            "",
+        )
+        .await
+        .expect("tcpmux registration with trailing dot must succeed");
+        mgr.register(
+            "mux-wild",
+            &["*.WildMux.Example.com.".into()],
+            "run-1",
+            "",
+            "",
+            "",
+            &[],
+            "",
+        )
+        .await
+        .expect("tcpmux wildcard registration with trailing dot must succeed");
+        assert_eq!(mgr.snapshot().wildcard_count, 1);
+
+        // CONNECT to mux.example.com and mux.example.com. must both route to mux-p1.
+        for raw_req in [
+            "CONNECT mux.example.com:443 HTTP/1.1\r\n\r\n",
+            "CONNECT mux.example.com.:443 HTTP/1.1\r\n\r\n",
+            "CONNECT MUX.EXAMPLE.COM.:443 HTTP/1.1\r\n\r\n",
+        ] {
+            let host = extract_route_host(raw_req).expect("valid CONNECT authority");
+            let r = mgr
+                .lookup(host, "")
+                .await
+                .unwrap_or_else(|| panic!("CONNECT host '{host}' must match trailing-dot route"));
+            assert_eq!(r.proxy_name, "mux-p1");
+        }
+        assert_eq!(
+            mgr.lookup("MUX.EXAMPLE.COM.", "")
+                .await
+                .expect("direct lookup with trailing dot must match")
+                .proxy_name,
+            "mux-p1"
+        );
+        assert_eq!(
+            mgr.lookup("api.wildmux.example.com.:443", "")
+                .await
+                .expect("wildcard lookup with trailing dot must match")
+                .proxy_name,
+            "mux-wild"
+        );
+
+        // Conflict with bare "mux.example.com" across calls, and same-call duplicate rejection.
+        let err = mgr
+            .register(
+                "mux-p2",
+                &["mux.example.com".into()],
+                "run-2",
+                "",
+                "",
+                "",
+                &[],
+                "",
+            )
+            .await
+            .expect_err("bare domain must conflict with registered trailing-dot domain");
+        assert!(err.contains("mux.example.com"), "got: {err}");
+
+        assert!(
+            mgr.register(
+                "mux-dup",
+                &["d.example.com".into(), "D.EXAMPLE.COM.".into()],
+                "run-2",
+                "",
+                "",
+                "",
+                &[],
+                "",
+            )
+            .await
+            .is_err(),
+            "same-call trailing-dot duplicate must be rejected"
+        );
+
+        // Multi-dot preservation: "mux.example.com.." strips at most ONE dot ("mux.example.com.").
+        assert!(mgr.lookup("mux.example.com..", "").await.is_none());
+
+        // Unregister removes both exact and wildcard routes cleanly.
+        mgr.unregister("mux-p1").await;
+        mgr.unregister("mux-wild").await;
+        assert!(mgr.lookup("mux.example.com", "").await.is_none());
+        assert_eq!(mgr.snapshot().wildcard_count, 0);
+
+        // End-to-end TCPMux group matching through handle_new_proxy:
+        let cfg = frp_core::config::ServerConfig::default();
+        let state = Arc::new(AppState::new(
+            frp_core::auth::AuthConfig::with_token("test-token"),
+            "127.0.0.1".into(),
+            frp_core::encryption::derive_key("test-token"),
+            vec![frp_core::config::PortsRange {
+                start: 1,
+                end: u16::MAX,
+                single: 0,
+            }],
+            String::new(),
+            true,
+            30,
+            None,
+            7200,
+            0,
+            0,
+            90,
+            1500,
+            false,
+            None,
+            0,
+            60,
+            10,
+            false,
+            String::new(),
+            Arc::new(crate::plugin::HttpPluginManager::new(Vec::new())),
+            0,
+            0,
+            0,
+            168,
+            true,
+            0,
+            0,
+            frp_core::config::ServerConfigSnapshot::from_config(&cfg),
+        ));
+        let (itx, _irx) = tokio::sync::mpsc::channel(16);
+        let mut handles = std::collections::HashMap::new();
+        let mut udp_sockets = std::collections::HashMap::new();
+        let make_mux_np = |name: &str, domain: &str| frp_core::msg::NewProxy {
+            proxy_name: name.to_string(),
+            proxy_type: "tcpmux".to_string(),
+            use_encryption: None,
+            use_compression: None,
+            group: Some("gmux".to_string()),
+            group_key: Some("k1".to_string()),
+            local_str: None,
+            remote_port: None,
+            sk: None,
+            custom_domains: Some(vec![domain.to_string()]),
+            subdomain: None,
+            locations: None,
+            http_user: None,
+            http_pwd: None,
+            host_header_rewrite: None,
+            headers: None,
+            response_headers: None,
+            route_by_http_user: None,
+            allow_users: None,
+            bandwidth_limit: None,
+            bandwidth_limit_mode: None,
+            annotations: None,
+            metas: None,
+            multiplexer: Some("httpconnect".to_string()),
+            virtual_net: None,
+            proxy_protocol_version: None,
+            advertise_subnet: None,
+            vnet_ip: None,
+            vnet_netmask: None,
+            vnet_mtu: None,
+        };
+
+        let mut w = Vec::new();
+        assert!(
+            crate::control::proxy_ops::handle_new_proxy(
+                make_mux_np("gmux-1", "GrpMux.Example.com."),
+                "run-1",
+                1,
+                &state,
+                &mut w,
+                &itx,
+                &mut handles,
+                &mut udp_sockets,
+                false,
+            )
+            .await
+        );
+        w.clear();
+        assert!(
+            crate::control::proxy_ops::handle_new_proxy(
+                make_mux_np("gmux-2", "grpmux.example.com"),
+                "run-2",
+                2,
+                &state,
+                &mut w,
+                &itx,
+                &mut handles,
+                &mut udp_sockets,
+                false,
+            )
+            .await,
+            "second tcpmux group member without trailing dot must join: {}",
+            String::from_utf8_lossy(&w)
+        );
+        assert_eq!(
+            state
+                .tcpmux_group_ctl
+                .choose_endpoint("gmux")
+                .await
+                .as_deref(),
+            Some("gmux-1")
+        );
+        assert_eq!(
+            state
+                .tcpmux_group_ctl
+                .choose_endpoint("gmux")
+                .await
+                .as_deref(),
+            Some("gmux-2")
+        );
+        w.clear();
+        assert!(
+            !crate::control::proxy_ops::handle_new_proxy(
+                make_mux_np("gmux-bad", "grpmux.example.com.."),
+                "run-3",
+                3,
+                &state,
+                &mut w,
+                &itx,
+                &mut handles,
+                &mut udp_sockets,
+                false,
+            )
+            .await,
+            "double-dot domain must not join single-dot tcpmux group"
+        );
     }
 }

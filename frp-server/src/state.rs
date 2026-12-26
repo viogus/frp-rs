@@ -477,6 +477,11 @@ pub struct ControlTx {
     /// so cleanup (registrations, bridges, conn_semaphore) runs at wedge-end
     /// instead of after the heartbeat timeout (round-7 review finding).
     pub superseded: Arc<AtomicBool>,
+    /// Control-session lifecycle cancellation token (child of
+    /// `AppState::shutdown_token`). Cancelled on control disconnect or
+    /// supersession to abort in-flight `NewProxy`, `Ping`, `NewWorkConn`,
+    /// and child per-proxy `NewUserConn` HTTP plugin webhooks.
+    pub ctl_cancel: CancellationToken,
 }
 
 /// Hot-reloadable server configuration subset, updated atomically on SIGUSR1.
@@ -889,6 +894,10 @@ impl HttpGroupController {
         route_by_http_user: &str,
         proxy_name: &str,
     ) -> Result<(Arc<HttpGroup>, bool), String> {
+        let domain = crate::tcpmux::normalize_vhost_domain(domain);
+        if domain.is_empty() {
+            return Err("group params invalid".to_string());
+        }
         let mut groups = self.http_groups.write().await;
         if let Some(g) = groups.get(group) {
             // Existing http-kind group: validate the routing params (Go
@@ -911,7 +920,7 @@ impl HttpGroupController {
         }
         let g = Arc::new(HttpGroup {
             group_key: group_key.to_string(),
-            domain: domain.to_string(),
+            domain,
             location: location.to_string(),
             route_by_http_user: route_by_http_user.to_string(),
             members: RwLock::new(vec![proxy_name.to_string()]),
@@ -941,6 +950,10 @@ impl HttpGroupController {
         domain: &str,
         proxy_name: &str,
     ) -> Result<(Arc<HttpGroup>, bool), String> {
+        let domain = crate::tcpmux::normalize_vhost_domain(domain);
+        if domain.is_empty() {
+            return Err("group params invalid".to_string());
+        }
         let mut groups = self.https_groups.write().await;
         if let Some(g) = groups.get(group) {
             // Go HTTPSGroup.Listen (https.go): route config in the same
@@ -959,7 +972,7 @@ impl HttpGroupController {
         }
         let g = Arc::new(HttpGroup {
             group_key: group_key.to_string(),
-            domain: domain.to_string(),
+            domain,
             location: String::new(),
             route_by_http_user: String::new(),
             members: RwLock::new(vec![proxy_name.to_string()]),
@@ -1086,6 +1099,10 @@ impl TcpMuxGroupController {
         http_pwd: &str,
         proxy_name: &str,
     ) -> Result<(Arc<TcpMuxGroup>, bool), String> {
+        let domain = crate::tcpmux::normalize_vhost_domain(domain);
+        if domain.is_empty() {
+            return Err("group params invalid".to_string());
+        }
         let mut groups = self.groups.write().await;
         if let Some(g) = groups.get(group) {
             // Existing group: validate routing params first, then the
@@ -1116,7 +1133,7 @@ impl TcpMuxGroupController {
         }
         let g = Arc::new(TcpMuxGroup {
             group_key: group_key.to_string(),
-            domain: domain.to_string(),
+            domain,
             route_by_http_user: route_by_http_user.to_string(),
             http_user: http_user.to_string(),
             http_pwd: http_pwd.to_string(),
