@@ -4,7 +4,6 @@ use tokio::sync::mpsc;
 use tracing::{info, instrument, warn};
 
 use frp_core::msg::{self, FrpMessage};
-use frp_core::protocol::write_msg;
 
 use crate::lock::RwLockExt;
 use crate::proxy::ProxyInfo;
@@ -66,10 +65,10 @@ pub(crate) fn err_msg(detailed: bool, detail: String, generic: &str) -> String {
     }
 }
 
-/// Protocol-aware write helper: dispatches to V1 or V2 framing via
-/// `frp_core::protocol::write_msg`, logging errors (connection likely dead).
+/// Protocol-aware write helper: dispatches to V1 or V2 framing bounded by
+/// `CTL_WRITE_TIMEOUT` via `crate::control::write_ctl_msg`.
 async fn write_resp(writer: &mut (impl AsyncWriteExt + Unpin), msg: &FrpMessage, v2: bool) {
-    if let Err(e) = write_msg(writer, msg, v2).await {
+    if let Err(e) = crate::control::write_ctl_msg(writer, msg, v2).await {
         warn!(error = %e, "Failed to write response: {e}");
     }
 }

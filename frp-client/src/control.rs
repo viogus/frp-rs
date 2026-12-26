@@ -235,7 +235,7 @@ impl ControlConnection {
             kcp_sender_thread: self.kcp_sender_thread,
             proxy_url: opt_if_empty!(self.proxy_url),
             v2: self.v2,
-            dial_timeout_secs: self.dial_server_timeout as u64,
+            dial_timeout_secs: self.dial_server_timeout.max(1) as u64,
         };
 
         // Establish transport connection.
@@ -248,13 +248,15 @@ impl ControlConnection {
             Option<QuicConnection>,
         ) = {
             if self.transport_protocol == TransportProtocol::Quic {
-                let addr = format!("{}:{}", self.server_addr, self.server_port);
+                let addr = frp_core::format_socket_addr(&self.server_addr, self.server_port);
                 let server_name = if !self.tls_server_name.is_empty() {
                     &self.tls_server_name
                 } else {
                     &self.server_addr
                 };
                 let ca_file = self.tls_ca_file.as_deref();
+                let quic_dial_timeout =
+                    (self.dial_server_timeout > 0).then_some(self.dial_server_timeout as u64);
                 let (stream, qc) = frp_core::quic::dial_quic_with_params(
                     &addr,
                     server_name,
@@ -262,7 +264,7 @@ impl ControlConnection {
                     self.tls_cert_file.as_deref(),
                     self.tls_key_file.as_deref(),
                     self.quic_params.clone(),
-                    Some(self.dial_server_timeout as u64),
+                    quic_dial_timeout,
                     self.tls_use_system_ca,
                     self.tls_skip_verify,
                 )

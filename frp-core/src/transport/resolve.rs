@@ -79,9 +79,27 @@ pub(crate) async fn resolve_peers(addr: &str) -> std::io::Result<Vec<SocketAddr>
         return Ok(cached);
     }
     let mut peers: Vec<SocketAddr> = Vec::new();
-    for peer in tokio::net::lookup_host(addr).await? {
-        if !peers.contains(&peer) {
-            peers.push(peer);
+    // Standard `<str as ToSocketAddrs>` passes `[fe80::1%lo0]` with brackets to
+    // `getaddrinfo`, which rejects the brackets. Strip `[host]:port` when the
+    // bracketed body contains `:` so scoped link-local IPv6 resolves cleanly.
+    if let Some((bracketed_host, port_str)) = addr
+        .strip_prefix('[')
+        .and_then(|rest| rest.rsplit_once("]:"))
+        .filter(|(h, _)| h.contains(':'))
+    {
+        if let Ok(port) = port_str.parse::<u16>() {
+            for peer in tokio::net::lookup_host((bracketed_host, port)).await? {
+                if !peers.contains(&peer) {
+                    peers.push(peer);
+                }
+            }
+        }
+    }
+    if peers.is_empty() {
+        for peer in tokio::net::lookup_host(addr).await? {
+            if !peers.contains(&peer) {
+                peers.push(peer);
+            }
         }
     }
     if peers.is_empty() {
@@ -381,5 +399,38 @@ mod tests {
         let guard = cache.lock().unwrap();
         assert_eq!(guard.len(), MAX_DNS_CACHE_ENTRIES);
         assert!(!guard.iter().any(|(k, _, _)| k == "example.com:7000"));
+    }
+
+    #[tokio::test]
+    async fn resolve_peers_handles_bracketed_link_local_ipv6_with_interface_zone() {
+        // Probe which loopback interface name the host OS recognizes for RFC 4007 zones.
+        let mut usable_iface = None;
+        for cand in ["lo0", "lo"] {
+            if tokio::net::lookup_host((format!("fe80::1%{cand}").as_str(), 7000))
+                .await
+                .is_ok()
+            {
+                usable_iface = Some(cand);
+                break;
+            }
+        }
+        let Some(iface) = usable_iface else {
+            return;
+        };
+        let bracketed = format!("[fe80::1%{iface}]:7000");
+        let peers = resolve_peers(&bracketed)
+            .await
+            .expect("bracketed link-local IPv6 with interface zone must resolve cleanly");
+        assert!(!peers.is_empty());
+        match peers[0] {
+            SocketAddr::V6(v6) => {
+                assert_eq!(v6.port(), 7000);
+                assert!(
+                    v6.scope_id() != 0,
+                    "resolved link-local IPv6 must preserve non-zero scope_id"
+                );
+            }
+            other => panic!("expected SocketAddr::V6, got {other:?}"),
+        }
     }
 }

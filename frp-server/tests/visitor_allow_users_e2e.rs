@@ -5,11 +5,11 @@
 //!
 //! Server sites exercised, each with its exact denial text asserted:
 //!   STCP fresh-conn NewVisitorConn            frp-server/src/handlers/dispatch.rs:225   -> "visitor not allowed"
-//!   XTCP control-channel NewVisitorConn       frp-server/src/control/nathole.rs:443     -> "auth failed"
+//!   XTCP control-channel NewVisitorConn       frp-server/src/control/nathole.rs:454     -> "auth failed"
 //!   XTCP control-channel NatHoleVisitor       control/nathole.rs pre_check gate -> Go literal "xtcp visitor user [{user}] not allowed for [{proxy}]" (controller.go:163, one text for owner-only + allow-list denials)
 //!   XTCP control-channel NatHoleVisitor full arm -> Go v0.72.1 #5656: verifies sk first ("xtcp connection of [{proxy}] auth failed"), THEN allow_users ("xtcp visitor user [{user}] not allowed for [{proxy}]")
-//!   XTCP control-channel NatHoleVisitor ghost (unregistered proxy name) frp-server/src/control/nathole.rs:479 -> Go literal "xtcp server for [{proxy}] doesn't exist" (controller.go:159/187)
-//!   XTCP control-channel NatHoleVisitor full path, wrong sk frp-server/src/control/nathole.rs:537/548 -> Go literal "xtcp connection of [{proxy}] auth failed" (controller.go:189-191)
+//!   XTCP control-channel NatHoleVisitor ghost (unregistered proxy name) frp-server/src/control/nathole.rs:490 -> Go literal "xtcp server for [{proxy}] doesn't exist" (controller.go:159/187)
+//!   XTCP control-channel NatHoleVisitor full path, wrong sk frp-server/src/control/nathole.rs:548/559 -> Go literal "xtcp connection of [{proxy}] auth failed" (controller.go:189-191)
 //!   XTCP fresh-conn NatHoleVisitor (precheck) frp-server/src/handlers/dispatch.rs:475-493 -> "access denied: restricted to authenticated users"
 //!   XTCP fresh-conn NatHoleVisitor (full)     frp-server/src/handlers/dispatch.rs:613-621 -> "access denied: use control channel for user-based auth"
 //!
@@ -58,14 +58,14 @@ fn xtcp_ctl_allow_denied(visitor_user: &str, proxy_name: &str) -> String {
 }
 
 /// Go literal for a NatHoleVisitor naming a proxy this server never
-/// registered (frp-server/src/control/nathole.rs:479 — controller.go:159/187 both check
+/// registered (frp-server/src/control/nathole.rs:490 — controller.go:159/187 both check
 /// proxy-exists with this text before any user/sk auth).
 fn xtcp_ctl_ghost_does_not_exist(proxy_name: &str) -> String {
     format!("xtcp server for [{proxy_name}] doesn't exist")
 }
 
 /// Go literal for a full-path (non-pre_check) NatHoleVisitor whose sign_key
-/// does not match the registered proxy's sk (frp-server/src/control/nathole.rs:537/548 —
+/// does not match the registered proxy's sk (frp-server/src/control/nathole.rs:548/559 —
 /// controller.go:189-191 ConstantTimeEqString parity; a missing sign_key
 /// fails the equality just like a wrong one).
 fn xtcp_ctl_full_auth_failed(proxy_name: &str) -> String {

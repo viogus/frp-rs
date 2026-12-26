@@ -109,20 +109,29 @@ pub(crate) async fn handle_sid_on_work_conn<W: AsyncWriteExt + Unpin>(
             },
         )
         .await;
-        // Replenish the work connection pool: after consuming a pooled
-        // work conn, tell the client to send a replacement.
-        // Matches Go frp v0.70 GetWorkConn behavior (server/control.go:264).
-        if let Err(e) = super::write_req_work_conn(writer, ctx.v2).await {
-            warn!(error = %e, "Failed to send ReqWorkConn for NatHoleSid pool replenish: {}", e);
+        // Replenish the work connection pool only when it drops below the
+        // client-requested size; let surplus late arrivals drain
+        // (Go frp #5662 GetWorkConn).
+        let replace = ctl.work_pool.len() < ctx.pool_count;
+        if replace {
+            if let Err(e) = super::write_req_work_conn(writer, ctx.v2).await {
+                warn!(error = %e, "Failed to send ReqWorkConn for NatHoleSid pool replenish: {}", e);
+                return Err(());
+            }
         }
+        pool::note_refill(ctx, ctl, replace);
         // Connection consumed — Go frp doesn't reuse after NatHoleSid.
         drop(work_conn);
     } else {
         ctx.state.pool.misses.fetch_add(1, Ordering::Relaxed);
         // No pooled work conn — request one, queue sid.
         debug!(sid = %sid, "No pooled work conn for NatHoleSid {}, requesting via ReqWorkConn", sid);
+        // The queued sid owns one active-request token until served/expired.
+        ctl.active_work_conn_requests += 1;
         if let Err(e) = super::write_req_work_conn(writer, ctx.v2).await {
             warn!(error = %e, "Failed to send ReqWorkConn for NatHoleSid: {}", e);
+            ctl.active_work_conn_requests = ctl.active_work_conn_requests.saturating_sub(1);
+            return Err(());
         }
         ctl.pending_nat_hole_sids
             .push_back((sid, proxy_name, Instant::now()));
@@ -135,7 +144,9 @@ pub(crate) async fn handle_sid_on_work_conn<W: AsyncWriteExt + Unpin>(
                 pending = %ctl.pending_nat_hole_sids.len(),
                 "pending_nat_hole_sids queue full (>{MAX_PENDING_REQUESTS}), dropping oldest"
             );
-            ctl.pending_nat_hole_sids.pop_front();
+            if ctl.pending_nat_hole_sids.pop_front().is_some() {
+                pool::finish_work_conn_request(ctx, ctl, true);
+            }
         }
     }
     Ok(())
@@ -1516,6 +1527,7 @@ mod vnet_route_tests {
             run_id: run_id.to_string(),
             control_id: 1,
             pool_cap: 0,
+            pool_count: 0,
             internal_tx,
             peer: None,
             authenticated_user: String::new(),
@@ -1533,6 +1545,8 @@ mod vnet_route_tests {
             pending_requests: VecDeque::new(),
             pending_udp: VecDeque::new(),
             pending_nat_hole_sids: VecDeque::new(),
+            active_work_conn_requests: 0,
+            refill_after: None,
             listener_handles: HashMap::new(),
             udp_sockets: HashMap::new(),
             last_ping: Instant::now(),
@@ -2155,5 +2169,218 @@ mod vnet_route_tests {
             "100.86.0.1/32"
         ));
         assert!(!crate::control::nathole::is_route_hijack_prefix("fd00::/8"));
+    }
+}
+
+#[cfg(test)]
+mod sid_pool_tests {
+    use super::*;
+    use std::collections::{HashMap, VecDeque};
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::task::{Context, Poll};
+    use tokio::sync::mpsc;
+
+    use crate::state::{AppState, PoolStats};
+    use frp_core::transport::{IoStream, Transport};
+
+    struct DummyWorkTransport;
+
+    impl tokio::io::AsyncRead for DummyWorkTransport {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl tokio::io::AsyncWrite for DummyWorkTransport {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Transport for DummyWorkTransport {
+        fn debug_name(&self) -> &'static str {
+            "DummyWorkTransport"
+        }
+    }
+
+    struct FailingWriter;
+
+    impl tokio::io::AsyncWrite for FailingWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "broken control",
+            )))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "broken control",
+            )))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn dummy_io() -> IoStream {
+        IoStream::from(Box::new(DummyWorkTransport) as Box<dyn Transport>)
+    }
+
+    fn make_ctx_ctl(pool_count: usize) -> (ControlContext, ControlState) {
+        let cfg = frp_core::config::ServerConfig::default();
+        let state = Arc::new(AppState::new(
+            frp_core::auth::AuthConfig::with_token("test-token"),
+            "127.0.0.1".into(),
+            frp_core::encryption::derive_key("test-token"),
+            vec![],
+            String::new(),
+            true,
+            30,
+            None,
+            7200,
+            0,
+            0,
+            90,
+            1500,
+            false,
+            None,
+            0,
+            60,
+            10,
+            false,
+            String::new(),
+            Arc::new(crate::plugin::HttpPluginManager::new(Vec::new())),
+            0,
+            0,
+            0,
+            168,
+            true,
+            0,
+            0,
+            frp_core::config::ServerConfigSnapshot::from_config(&cfg),
+        ));
+        let (_, run_mu_guard) = state.get_run_mu("run-sid");
+        let (internal_tx, _internal_rx) = mpsc::channel(16);
+        let reloadable = state
+            .reloadable
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let ctx = ControlContext {
+            state,
+            pool_stats: Arc::new(PoolStats::default()),
+            reloadable,
+            v2: false,
+            run_id: "run-sid".into(),
+            control_id: 1,
+            pool_cap: pool_count + pool::WORK_POOL_EXTRA,
+            pool_count,
+            internal_tx,
+            peer: None,
+            authenticated_user: String::new(),
+            udp_packet_codec: String::new(),
+            _run_mu_guard: run_mu_guard,
+        };
+        let (retry_tx, retry_rx) = mpsc::channel(64);
+        let ctl = ControlState {
+            shutting_down: false,
+            shutdown_done: None,
+            udp_cancel: tokio_util::sync::CancellationToken::new(),
+            udp_cancels: HashMap::new(),
+            bridge_cancel: tokio_util::sync::CancellationToken::new(),
+            work_pool: VecDeque::new(),
+            pending_requests: VecDeque::new(),
+            pending_udp: VecDeque::new(),
+            pending_nat_hole_sids: VecDeque::new(),
+            active_work_conn_requests: 0,
+            refill_after: None,
+            listener_handles: HashMap::new(),
+            udp_sockets: HashMap::new(),
+            last_ping: Instant::now(),
+            superseded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            retry_tx,
+            retry_rx,
+            reject_sem: Arc::new(tokio::sync::Semaphore::new(16)),
+        };
+        (ctx, ctl)
+    }
+
+    #[tokio::test]
+    async fn nat_hole_sid_pool_hit_replenishes_only_below_pool_count_and_propagates_write_err() {
+        let (mut ctx, mut ctl) = make_ctx_ctl(1);
+        // 2 pooled conns for pool_count = 1: popping first leaves 1 >= 1 -> no replenish.
+        ctl.work_pool
+            .push_back(pool::PoolEntry { conn: dummy_io() });
+        ctl.work_pool
+            .push_back(pool::PoolEntry { conn: dummy_io() });
+        let mut writer = Vec::new();
+        handle_sid_on_work_conn(&mut ctx, &mut ctl, &mut writer, "sid-1".into(), "px".into())
+            .await
+            .unwrap();
+        assert!(
+            writer.is_empty(),
+            "surplus drain must not write ReqWorkConn"
+        );
+
+        // Second pop leaves 0 < 1 -> must attempt replenish; failing writer returns Err(()).
+        let mut bad_writer = FailingWriter;
+        let res = handle_sid_on_work_conn(
+            &mut ctx,
+            &mut ctl,
+            &mut bad_writer,
+            "sid-2".into(),
+            "px".into(),
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "failed control replenish write must fail session"
+        );
+    }
+
+    #[tokio::test]
+    async fn nat_hole_sid_miss_and_eviction_keep_active_token_count_exact() {
+        let (mut ctx, mut ctl) = make_ctx_ctl(2);
+        let mut writer = Vec::new();
+        for i in 0..(MAX_PENDING_REQUESTS + 20) {
+            handle_sid_on_work_conn(
+                &mut ctx,
+                &mut ctl,
+                &mut writer,
+                format!("sid-{i}"),
+                "px".into(),
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(ctl.pending_nat_hole_sids.len(), MAX_PENDING_REQUESTS);
+        assert_eq!(
+            ctl.active_work_conn_requests, MAX_PENDING_REQUESTS,
+            "evicting oldest NatHoleSid must release its active_work_conn_requests token"
+        );
     }
 }

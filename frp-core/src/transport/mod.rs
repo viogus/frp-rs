@@ -1160,7 +1160,10 @@ async fn connect_direct_any(
     opts: &DialOptions,
 ) -> Result<(tokio::net::TcpStream, SocketAddr), crate::Error> {
     let ordered = resolve::dial_order(peers);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(opts.dial_timeout_secs);
+    let now_start = tokio::time::Instant::now();
+    let deadline = now_start
+        .checked_add(Duration::from_secs(opts.dial_timeout_secs))
+        .unwrap_or_else(|| now_start + Duration::from_secs(3600));
     let mut first_error: Option<crate::Error> = None;
     for (index, peer) in ordered.iter().enumerate() {
         let now = tokio::time::Instant::now();
@@ -1734,7 +1737,7 @@ pub async fn dial_server(opts: &DialOptions) -> Result<IoStream, crate::Error> {
     } else {
         opts.server_addr.clone()
     };
-    let addr = format!("{target_ip}:{}", opts.server_port);
+    let addr = crate::format_socket_addr(&target_ip, opts.server_port);
     // Resolve once and keep every address. Go's `net.Dial` tries all of them
     // (`net/dial.go:552-560`, `:659-745`), and a name such as `localhost` on
     // macOS answers `[::1]` first — so taking only `.next()` left an IPv4-only

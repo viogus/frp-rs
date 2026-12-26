@@ -655,10 +655,9 @@ async fn test_tcpmux_proxy_auth() {
         .expect("send NewProxy");
     let _ = read_msg_v1(&mut provider).await.expect("read NewProxyResp");
 
-    // Test 1: Without auth → Go successHook-before-checkAuth order
-    // (vhost.go handle:192-209): "200 OK" first, then the 407 — both on the
-    // same conn, then close (probe vs Go v0.71.0). 407 realm is
-    // "Restricted" (Go ProxyUnauthorizedResponse).
+    // Test 1: Without auth → checkAuth runs BEFORE the successHook 200
+    // (Go frp commit 435405bc / #5664): a bare 407, no preceding 200.
+    // 407 realm is "Restricted" (Go ProxyUnauthorizedResponse).
     {
         let mut client = tokio::net::TcpStream::connect(tcpmux_addr)
             .await
@@ -685,8 +684,13 @@ async fn test_tcpmux_proxy_auth() {
         }
         let text = String::from_utf8_lossy(&bytes);
         assert!(
-            text.starts_with("HTTP/1.1 200 OK\r\n"),
-            "the 200 OK success hook must precede the 407 (Go order): {}",
+            text.starts_with("HTTP/1.1 407 Proxy Authentication Required\r\n"),
+            "auth failure must answer 407 first (no successHook 200 before checkAuth): {}",
+            text
+        );
+        assert!(
+            !text.contains("HTTP/1.1 200 OK"),
+            "no 200 OK may precede the 407 on an auth failure: {}",
             text
         );
         // Go raw Response.Write header order for the CL==0 407 (probe vs
@@ -702,10 +706,10 @@ async fn test_tcpmux_proxy_auth() {
                  Content-Length: 0\r\n"
             ),
             "expected the Go-parity 407 head (Proxy-Authenticate before \
-             Content-Length: 0) after the 200, got: {}",
+             Content-Length: 0) with no preceding 200, got: {}",
             text
         );
-        println!("Auth required: 200 OK then 407 received (Go parity)");
+        println!("Auth required: bare 407 received (checkAuth before successHook)");
     }
 
     // Test 2: With correct auth → 200 (admin:secret = YWRtaW46c2VjcmV0)
@@ -962,36 +966,41 @@ async fn test_tcpmux_password_only_and_user_only_auth() {
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
-    // Password-only rejects missing and wrong credentials with 407.
+    const EXPECTED_407: &str = "HTTP/1.1 407 Proxy Authentication Required\r\n\
+         Proxy-Authenticate: Basic realm=\"Restricted\"\r\n\
+         Content-Length: 0\r\n\r\n";
+
+    // Password-only rejects missing and wrong credentials with a bare 407
+    // (never a preceding 200, and no trailing bytes).
     let no_auth = send_connect_and_read(tcpmux_addr, "pwdonly.example.com", None).await;
-    assert!(
-        no_auth.contains("407 Proxy Authentication Required"),
-        "password-only must reject missing auth, got: {no_auth:?}"
+    assert_eq!(
+        no_auth, EXPECTED_407,
+        "password-only must reject missing auth with exact bare 407"
     );
     let wrong_pwd =
         send_connect_and_read(tcpmux_addr, "pwdonly.example.com", Some(("", "wrong"))).await;
-    assert!(
-        wrong_pwd.contains("407 Proxy Authentication Required"),
-        "password-only must reject wrong password, got: {wrong_pwd:?}"
+    assert_eq!(
+        wrong_pwd, EXPECTED_407,
+        "password-only must reject wrong password with exact bare 407"
     );
     let wrong_user =
         send_connect_and_read(tcpmux_addr, "pwdonly.example.com", Some(("bob", "secret"))).await;
-    assert!(
-        wrong_user.contains("407 Proxy Authentication Required"),
-        "password-only must reject non-empty username, got: {wrong_user:?}"
+    assert_eq!(
+        wrong_user, EXPECTED_407,
+        "password-only must reject non-empty username with exact bare 407"
     );
 
-    // User-only rejects missing and non-empty-password credentials with 407.
+    // User-only rejects missing and non-empty-password credentials with bare 407.
     let no_auth_u = send_connect_and_read(tcpmux_addr, "useronly.example.com", None).await;
-    assert!(
-        no_auth_u.contains("407 Proxy Authentication Required"),
-        "user-only must reject missing auth, got: {no_auth_u:?}"
+    assert_eq!(
+        no_auth_u, EXPECTED_407,
+        "user-only must reject missing auth with exact bare 407"
     );
     let non_empty_pwd =
         send_connect_and_read(tcpmux_addr, "useronly.example.com", Some(("alice", "nope"))).await;
-    assert!(
-        non_empty_pwd.contains("407 Proxy Authentication Required"),
-        "user-only must reject non-empty password, got: {non_empty_pwd:?}"
+    assert_eq!(
+        non_empty_pwd, EXPECTED_407,
+        "user-only must reject non-empty password with exact bare 407"
     );
 
     // Valid empty-username / configured-password ("": "secret") forwards data cleanly.
@@ -1107,4 +1116,147 @@ async fn test_tcpmux_password_only_and_user_only_auth() {
     drop(client);
     drop(client2);
     drop(provider);
+}
+
+/// Go frp #5664 parity (`TestHTTPConnectAuthResponses` passthrough arms):
+/// With `tcp_mux_passthrough = true` and credentials configured:
+///   1. Missing or wrong credentials return ONLY a bare 407 + EOF and never
+///      consume/dispatch to the backend work connection.
+///   2. Valid credentials send NO `200 OK` from the muxer and forward the
+///      raw `CONNECT` request head directly to the backend work connection.
+#[tokio::test]
+async fn test_tcpmux_passthrough_proxy_auth() {
+    let bind_port = allocate_port();
+    let tcpmux_port = allocate_port();
+    let cfg = ServerConfig {
+        bind_addr: "127.0.0.1".into(),
+        bind_port,
+        tcpmux_httpconnect_port: tcpmux_port,
+        tcp_mux_passthrough: true,
+        auth: test_auth_cfg(),
+        ..Default::default()
+    };
+    let (_handle, _) = start_test_server(cfg).await;
+    let addr: SocketAddr = format!("127.0.0.1:{bind_port}").parse().unwrap();
+    let tcpmux_addr: SocketAddr = format!("127.0.0.1:{tcpmux_port}").parse().unwrap();
+
+    let (mut provider, resp) = login_with_test_token(addr).await.expect("provider login");
+    let run_id = resp.run_id.expect("run_id");
+
+    let mut np = tcpmux_proxy(
+        "pass-auth",
+        vec!["secret-pass.example.com".into()],
+        "127.0.0.1:443",
+    );
+    np.http_user = Some("alice".into());
+    np.http_pwd = Some("correct-password".into());
+    write_msg_v1(&mut provider, &FrpMessage::NewProxy(Box::new(np)))
+        .await
+        .expect("send NewProxy");
+    match read_msg_v1(&mut provider).await.expect("read NewProxyResp") {
+        FrpMessage::NewProxyResp(r) => assert!(r.error.is_none(), "{:?}", r.error),
+        other => panic!("expected NewProxyResp, got {:?}", other.v1_type_byte()),
+    }
+
+    // Pool one work connection BEFORE the unauthorized attempts: if an
+    // unauthorized attempt mistakenly dispatched, it would consume this
+    // work connection and emit StartWorkConn on it.
+    let mut work_conn = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("work conn");
+    write_msg_v1(
+        &mut work_conn,
+        &FrpMessage::NewWorkConn(frp_core::msg::NewWorkConn {
+            run_id: Some(run_id.clone()),
+            timestamp: None,
+            privilege_key: None,
+        }),
+    )
+    .await
+    .expect("send NewWorkConn");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    const EXPECTED_407: &[u8] = b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+        Proxy-Authenticate: Basic realm=\"Restricted\"\r\n\
+        Content-Length: 0\r\n\r\n";
+
+    // 1. Wrong credentials in passthrough mode -> bare 407 + EOF.
+    {
+        let mut bad_client = tokio::net::TcpStream::connect(tcpmux_addr)
+            .await
+            .expect("connect bad client");
+        let wrong = frp_core::base64::encode(b"alice:wrong-password");
+        let req = format!(
+            "CONNECT secret-pass.example.com:443 HTTP/1.1\r\n\
+             Host: secret-pass.example.com:443\r\n\
+             Proxy-Authorization: Basic {wrong}\r\n\r\n"
+        );
+        bad_client
+            .write_all(req.as_bytes())
+            .await
+            .expect("write bad req");
+        let reply = read_until_eof(&mut bad_client).await;
+        assert_eq!(reply, EXPECTED_407);
+    }
+
+    // Verify the pooled work connection was untouched by the rejected request.
+    let mut probe = [0u8; 16];
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(150),
+            work_conn.read(&mut probe)
+        )
+        .await
+        .is_err(),
+        "rejected passthrough auth must never dispatch to the pooled work conn"
+    );
+
+    // 2. Valid credentials in passthrough mode -> NO 200 OK from muxer;
+    // raw CONNECT head forwarded verbatim to the backend work conn.
+    let mut good_client = tokio::net::TcpStream::connect(tcpmux_addr)
+        .await
+        .expect("connect good client");
+    let valid = frp_core::base64::encode(b"alice:correct-password");
+    let raw_req = format!(
+        "CONNECT secret-pass.example.com:443 HTTP/1.1\r\n\
+         Host: secret-pass.example.com:443\r\n\
+         Proxy-Authorization: Basic {valid}\r\n\r\n"
+    );
+    good_client
+        .write_all(raw_req.as_bytes())
+        .await
+        .expect("write valid req");
+
+    let mut unexpected = [0u8; 128];
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            good_client.read(&mut unexpected)
+        )
+        .await
+        .is_err(),
+        "passthrough valid auth must not emit a muxer 200 OK"
+    );
+
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        read_msg_v1(&mut work_conn),
+    )
+    .await
+    .expect("StartWorkConn timeout")
+    .expect("read StartWorkConn")
+    {
+        FrpMessage::StartWorkConn(swc) => assert_eq!(swc.proxy_name, "pass-auth"),
+        other => panic!("expected StartWorkConn, got {:?}", other.v1_type_byte()),
+    }
+
+    let mut forwarded = vec![0u8; raw_req.len()];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        work_conn.read_exact(&mut forwarded),
+    )
+    .await
+    .expect("forwarded CONNECT timeout")
+    .expect("read forwarded CONNECT");
+    assert_eq!(forwarded, raw_req.as_bytes());
 }

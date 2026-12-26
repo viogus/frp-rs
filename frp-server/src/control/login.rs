@@ -1047,9 +1047,9 @@ pub(crate) async fn authenticate(
     // CipherStream block (before split); for V2+AEAD it was missing.
     // Sending ReqWorkConn now, after encryption setup (split), ensures
     // both protocols benefit from pre-warmed work connections.
+    let max_pool = state.server_config_snapshot.max_pool_count;
+    let pool_count = capped_pool_count(login.pool_count, max_pool);
     {
-        let max_pool = state.server_config_snapshot.max_pool_count;
-        let pool_count = capped_pool_count(login.pool_count, max_pool);
         info!(peer = ?peer, pool_count = pool_count, max_pool_count = max_pool, "Sending ReqWorkConn x{} through encrypted stream", pool_count);
         if let Err(e) = send_req_work_conn_batch(&mut writer, pool_count, v2).await {
             // A failed or timed-out batch write can leave CipherStream/AeadStream
@@ -1064,10 +1064,7 @@ pub(crate) async fn authenticate(
     }
 
     // --- Per-client state ---
-    let pool_cap = capped_pool_count(
-        login.pool_count,
-        state.server_config_snapshot.max_pool_count,
-    ) + WORK_POOL_EXTRA;
+    let pool_cap = pool_count + WORK_POOL_EXTRA;
     let work_pool: VecDeque<PoolEntry> = VecDeque::new();
     let pending_requests: VecDeque<PendingRequest> = VecDeque::new();
     let pending_udp: VecDeque<(String, Instant)> = VecDeque::new();
@@ -1089,6 +1086,7 @@ pub(crate) async fn authenticate(
             run_id,
             control_id,
             pool_cap,
+            pool_count,
             internal_tx: internal_tx.clone(),
             peer,
             authenticated_user,
@@ -1114,6 +1112,18 @@ pub(crate) async fn authenticate(
                 pending_requests,
                 pending_udp,
                 pending_nat_hole_sids,
+                // Initial batch already sent above: Go frp's deferred
+                // finishWorkConnRequest(true) records a refill deadline of
+                // now + user_conn_timeout so a client whose work-conn dials
+                // fail silently gets one idle top-up once the timeout passes.
+                active_work_conn_requests: 0,
+                refill_after: if pool_count > 0 {
+                    Instant::now().checked_add(super::pool::pending_request_timeout(
+                        state.user_conn_timeout,
+                    ))
+                } else {
+                    None
+                },
                 listener_handles,
                 udp_sockets,
                 last_ping,

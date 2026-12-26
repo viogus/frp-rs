@@ -509,6 +509,8 @@ pub fn new_uuid_v4() -> String {
 pub fn format_socket_addr(host: &str, port: u16) -> String {
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         std::net::SocketAddr::new(ip, port).to_string()
+    } else if !host.starts_with('[') && host.contains(':') {
+        format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")
     }
@@ -537,5 +539,27 @@ mod uuid_tests {
             .enumerate()
             .filter(|(i, _)| !matches!(i, 8 | 13 | 18 | 23))
             .all(|(_, b)| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+    }
+
+    #[test]
+    fn format_socket_addr_brackets_ipv6_with_zone_id() {
+        assert_eq!(
+            super::format_socket_addr("127.0.0.1", 7000),
+            "127.0.0.1:7000"
+        );
+        assert_eq!(super::format_socket_addr("::1", 7000), "[::1]:7000");
+        assert_eq!(super::format_socket_addr("[::1]", 7000), "[::1]:7000");
+        assert_eq!(
+            super::format_socket_addr("fe80::1%lo0", 7000),
+            "[fe80::1%lo0]:7000"
+        );
+        assert_eq!(
+            super::format_socket_addr("[fe80::1%lo0]", 7000),
+            "[fe80::1%lo0]:7000"
+        );
+        assert_eq!(
+            super::format_socket_addr("example.com", 7000),
+            "example.com:7000"
+        );
     }
 }

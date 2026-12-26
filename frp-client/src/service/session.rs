@@ -619,6 +619,8 @@ impl Service {
         let wc_bind_addr = opt_if_empty!(cfg_local.connect_server_local_ip);
         let wc_proxy_url = cfg_local.proxy_url.clone();
         let wc_dial_timeout_secs = cfg_local.dial_server_timeout.max(1) as u64;
+        let wc_quic_open_bi_timeout = (cfg_local.dial_server_timeout > 0)
+            .then(|| Duration::from_secs(cfg_local.dial_server_timeout as u64));
 
         let mut ctl = ControlConnection::new(
             cfg_local.server_addr.clone(),
@@ -812,6 +814,7 @@ impl Service {
             bind_addr: wc_bind_addr,
             proxy_url: wc_proxy_url,
             dial_timeout_secs: wc_dial_timeout_secs,
+            quic_open_bi_timeout: wc_quic_open_bi_timeout,
             xtcp_tx: self.xtcp_tx.clone(),
             session_alive: session_alive.clone(),
             udp_packet_codec: udp_codec.clone(),

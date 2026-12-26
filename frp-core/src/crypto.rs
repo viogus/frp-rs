@@ -251,12 +251,11 @@ struct AeadWriteState {
     max_frame_count: Option<u64>,
     pending: Vec<u8>,
     pending_pos: usize,
-    /// Bytes claimed from the caller's buf by the frame currently being
-    /// flushed. Set at frame build (== the chunk size); returned by the next
-    /// `poll_write` once the flush completes, instead of re-encrypting the
-    /// same buf into a duplicate frame. Cleared when the claim is delivered.
-    /// Mirrors `CipherWriterState`'s `first_write_data_len` accounting.
-    claimed: Option<usize>,
+    /// Bytes (and up to 16 leading bytes of plaintext identity) claimed from
+    /// the caller's buf by the frame currently being flushed. Returned once
+    /// the flush completes without re-encrypting the same buf, while rejecting
+    /// a cancelled write followed by a different buffer.
+    claimed: Option<(usize, [u8; 16])>,
     err: Option<io::Error>,
     /// Reusable AAD buffer: stream_nonce || frame_header (4 bytes).
     /// Allocated once, reused per frame.
@@ -639,6 +638,19 @@ impl AsyncWrite for AeadStream {
 
         let this = &mut *self;
 
+        // Validate caller buffer identity before continuing a parked flush: if
+        // a previous `poll_write` was cancelled (e.g. write timeout) and a new
+        // caller polls with a shorter or different buffer, poison the stream
+        // immediately instead of truncating the new frame's leading bytes.
+        if let Some((claimed, ref prefix)) = this.write.claimed {
+            let check_len = claimed.min(prefix.len());
+            if buf.len() < claimed || buf[..check_len] != prefix[..check_len] {
+                let msg = "AEAD stream polled with a different buffer after an incomplete write";
+                this.write.err = Some(io::Error::new(io::ErrorKind::InvalidInput, msg));
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidInput, msg)));
+            }
+        }
+
         // If we have pending data to flush, try flushing first
         if this.write.pending_pos < this.write.pending.len() {
             match this.poll_flush_pending(cx) {
@@ -655,7 +667,7 @@ impl AsyncWrite for AeadStream {
         // re-polls with the same buf per the AsyncWrite contract, and
         // re-encrypting it with the next nonce would emit a duplicate frame
         // (both decrypt at the peer). Mirrors CipherWriterState.
-        if let Some(claimed) = this.write.claimed.take() {
+        if let Some((claimed, _)) = this.write.claimed.take() {
             return Poll::Ready(Ok(claimed));
         }
 
@@ -761,7 +773,10 @@ impl AsyncWrite for AeadStream {
 
         // Claim this chunk: the flush below may park (Pending) mid-frame; on
         // the re-poll the claim is returned in place of a duplicate frame.
-        this.write.claimed = Some(chunk_size);
+        let mut prefix = [0u8; 16];
+        let prefix_len = chunk_size.min(prefix.len());
+        prefix[..prefix_len].copy_from_slice(&buf[..prefix_len]);
+        this.write.claimed = Some((chunk_size, prefix));
 
         // Flush the pending data
         match this.poll_flush_pending(cx) {
@@ -1341,5 +1356,92 @@ mod tests {
         reader.read_exact(&mut got_large).await.unwrap();
         assert_eq!(got_large, large);
         assert!(reader.read.buf.len() >= large.len());
+    }
+
+    #[tokio::test]
+    async fn test_aead_stream_smaller_write_after_cancelled_pending_write_errors_without_panic() {
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+        let key = generate_random(32).unwrap();
+        // Tiny duplex capacity so the first AEAD frame (nonce + header + 12B + tag)
+        // parks in Poll::Pending mid-flush.
+        let (a, mut b) = tokio::io::duplex(8);
+        let mut writer =
+            AeadStream::new(Box::new(a), AeadAlgorithm::Aes256Gcm, &key, &key).unwrap();
+
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let first_frame = [0x42u8; 12];
+        assert!(matches!(
+            Pin::new(&mut writer).poll_write(&mut cx, &first_frame),
+            Poll::Pending
+        ));
+
+        // Drain the peer so the buffered pending bytes can flush on the next poll,
+        // then simulate a caller that cancelled the 12B write and issued a smaller
+        // 4B write_all (must error or clamp, NEVER slice-panic inside WriteAll).
+        let drain_task = tokio::spawn(async move {
+            let mut sink = [0u8; 256];
+            while let Ok(n) = b.read(&mut sink).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+
+        let res = writer.write_all(b"tiny").await;
+        assert!(
+            res.is_err(),
+            "re-polling AeadStream with a shorter buffer after a cancelled write must return Err, got: {res:?}"
+        );
+        // Once poisoned, subsequent writes must fail with BrokenPipe.
+        let poisoned = writer.write_all(b"after-poison").await.unwrap_err();
+        assert_eq!(poisoned.kind(), io::ErrorKind::BrokenPipe);
+        drop(writer);
+        let _ = drain_task.await;
+    }
+
+    #[tokio::test]
+    async fn test_aead_stream_larger_different_write_after_cancelled_pending_write_errors_and_poisons(
+    ) {
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+        let key = generate_random(32).unwrap();
+        let (a, mut b) = tokio::io::duplex(8);
+        let mut writer =
+            AeadStream::new(Box::new(a), AeadAlgorithm::Aes256Gcm, &key, &key).unwrap();
+
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let first_frame = [0x42u8; 12];
+        assert!(matches!(
+            Pin::new(&mut writer).poll_write(&mut cx, &first_frame),
+            Poll::Pending
+        ));
+
+        let drain_task = tokio::spawn(async move {
+            let mut sink = [0u8; 256];
+            while let Ok(n) = b.read(&mut sink).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+
+        // A LARGER (>= 12B) different control frame after a cancelled 12B write
+        // must ALSO be rejected and poison the stream instead of silently eating
+        // the new frame's first 12 bytes!
+        let second_frame = [0x99u8; 24];
+        let res = writer.write_all(&second_frame).await;
+        assert!(
+            res.is_err(),
+            "re-polling AeadStream with a different >= claimed buffer after a cancelled write must return Err, got: {res:?}"
+        );
+        let poisoned = writer.write_all(&second_frame).await.unwrap_err();
+        assert_eq!(poisoned.kind(), io::ErrorKind::BrokenPipe);
+        drop(writer);
+        let _ = drain_task.await;
     }
 }

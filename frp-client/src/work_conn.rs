@@ -349,6 +349,10 @@ pub(crate) struct WorkConnSessionConfig {
     pub bind_addr: Option<String>,
     pub proxy_url: String,
     pub dial_timeout_secs: u64,
+    /// Optional timeout for opening a QUIC work-conn bidirectional stream
+    /// (`Some` when `dial_server_timeout > 0`, `None` when `<= 0` disabled —
+    /// Go frp #5706 `quicConnector.Connect` parity).
+    pub quic_open_bi_timeout: Option<Duration>,
     pub xtcp_tx: mpsc::Sender<XtcpNotification>,
     pub session_alive: Arc<AtomicBool>,
     /// Negotiated UDPPacket codec for V2 data planes (`"binary-v1"` or
@@ -699,6 +703,8 @@ async fn run_work_conn(cfg: WorkConnConfig) {
         bind_addr: _,
         proxy_url: _,
         dial_timeout_secs,
+        #[cfg_attr(not(feature = "quic"), allow(unused_variables))]
+        quic_open_bi_timeout,
         xtcp_tx,
         session_alive,
         udp_packet_codec,
@@ -724,7 +730,25 @@ async fn run_work_conn(cfg: WorkConnConfig) {
     // existing QUIC connection (multi-stream-per-connection).
     #[cfg(feature = "quic")]
     let mut work = if let Some(ref quic) = *_quic_conn {
-        match quic.open_bi().await {
+        let open_res = match *quic_open_bi_timeout {
+            Some(stream_timeout) => {
+                match tokio::time::timeout(stream_timeout, quic.open_bi()).await {
+                    Ok(res) => res,
+                    Err(_) => {
+                        warn!(
+                            label = %label,
+                            timeout = ?stream_timeout,
+                            "Work conn {}: QUIC open_bi timed out after {:?}",
+                            label,
+                            stream_timeout
+                        );
+                        return;
+                    }
+                }
+            }
+            None => quic.open_bi().await,
+        };
+        match open_res {
             Ok(stream) => {
                 debug!(label = %label, "Work conn {} opened QUIC stream", label);
                 IoStream::Quic(stream)
@@ -1483,6 +1507,7 @@ mod tests {
                 bind_addr: None,
                 proxy_url: String::new(),
                 dial_timeout_secs: 1,
+                quic_open_bi_timeout: Some(Duration::from_secs(1)),
                 xtcp_tx,
                 session_alive,
                 udp_packet_codec: String::new(),
@@ -1526,6 +1551,95 @@ mod tests {
             "disabled/zero dial timeout must not permit an unbounded handshake"
         );
         assert_eq!(start_work_conn_timeout(7), Duration::from_secs(7));
+    }
+
+    #[cfg(feature = "quic")]
+    #[tokio::test]
+    async fn quic_work_conn_open_bi_respects_timeout_and_none_disables_clamp() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let tls_cfg = frp_core::transport::generate_self_signed_tls_config().expect("server tls");
+        let params = frp_core::quic::QuicTransportParams {
+            max_incoming_streams: 1,
+            ..Default::default()
+        };
+        let listener = frp_core::quic::QuicListener::new_with_tls_config(
+            "127.0.0.1:0".parse().unwrap(),
+            tls_cfg,
+            params,
+        )
+        .expect("bind quic listener");
+        let addr = listener.local_addr().expect("listener addr");
+
+        let server_task = tokio::spawn(async move {
+            let conn = listener.accept().await.expect("accept conn");
+            // Accept stream #1 (the control-equivalent stream holding the sole credit).
+            let _held_peer_stream = conn.accept_bi_owned().await.expect("accept stream 1");
+            // Keep remaining credit at 0 for 1.2s (> 1.0s): the 150ms-bounded work conn
+            // must time out, while the `None`-timeout work conn (`dial_server_timeout = -1`)
+            // must survive past 1.0s and succeed once credit is raised!
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            conn.set_max_concurrent_bi_streams(4);
+            let mut work_stream = conn.accept_bi_owned().await.expect("accept delayed stream");
+            let mut hdr = [0u8; 1];
+            work_stream
+                .read_exact(&mut hdr)
+                .await
+                .expect("read NewWorkConn type");
+            let _ = work_stream.shutdown().await;
+            conn
+        });
+
+        let (mut held_client_stream, client_conn) = frp_core::quic::dial_quic_with_params(
+            &addr.to_string(),
+            "localhost",
+            None,
+            None,
+            None,
+            frp_core::quic::QuicTransportParams::default(),
+            Some(5),
+            false,
+            true,
+        )
+        .await
+        .expect("dial quic with 1st stream");
+        // Write 1 byte so the peer observes stream #1 immediately and remaining credit is 0.
+        held_client_stream
+            .write_all(b"c")
+            .await
+            .expect("prime stream 1");
+        let shared_conn = Arc::new(client_conn);
+
+        // 1. Positive timeout (150ms): aborts promptly while credit is 0.
+        let (xtcp_tx1, _xtcp_rx1) = mpsc::channel(1);
+        let alive1 = Arc::new(AtomicBool::new(true));
+        let mut wc_bounded = test_work_conn_config(0, xtcp_tx1, alive1, None);
+        {
+            let s = Arc::get_mut(&mut wc_bounded.session).unwrap();
+            s.quic_conn = Some(shared_conn.clone());
+            s.quic_open_bi_timeout = Some(Duration::from_millis(150));
+        }
+        tokio::time::timeout(Duration::from_millis(600), spawn_work_conn(wc_bounded))
+            .await
+            .expect("bounded QUIC open_bi must time out within 600ms")
+            .expect("join bounded");
+
+        // 2. Disabled timeout (`None`, matching `dial_server_timeout = -1`):
+        // waits past 1.0s and opens the stream once the server grants credit at 1.2s.
+        let (xtcp_tx2, _xtcp_rx2) = mpsc::channel(1);
+        let alive2 = Arc::new(AtomicBool::new(true));
+        let mut wc_unbounded = test_work_conn_config(1, xtcp_tx2, alive2, None);
+        {
+            let s = Arc::get_mut(&mut wc_unbounded.session).unwrap();
+            s.quic_conn = Some(shared_conn);
+            s.quic_open_bi_timeout = None;
+        }
+        let handle = spawn_work_conn(wc_unbounded);
+        let _keep_server = tokio::time::timeout(Duration::from_secs(3), server_task)
+            .await
+            .expect("unbounded work conn must succeed after credit arrives at 1.2s")
+            .expect("server join");
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
     }
 
     #[tokio::test]

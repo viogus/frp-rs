@@ -1255,8 +1255,8 @@ impl Service {
             // the replay table's prune
             // (`frp-server/src/control/login/auth.rs:332-372`), the scoped-message
             // freshness gate (`frp-server/src/handlers/dispatch.rs:84`, `:589`)
-            // and the nathole pre-check (`frp-server/src/control/nathole.rs:368`,
-            // `:569`). Pre-fix the reload never compared them, so a change to
+            // and the nathole pre-check (`frp-server/src/control/nathole.rs:379`,
+            // `:580`). Pre-fix the reload never compared them, so a change to
             // one alone was `no changes detected`, and it moved only by
             // accident — when the token arm happened to replace the whole
             // struct. Refusing them as "restart required" would be false: a
