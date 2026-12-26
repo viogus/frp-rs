@@ -108,10 +108,10 @@ fn test_rewrite_host_header_does_not_touch_body() {
     );
 }
 
-/// Go frp CanonicalHost parity: port-strip, then TrimSuffix exactly one
-/// trailing dot, before the vhost lookup ("example.com." and
-/// "example.com" route identically; registration is not canonicalized,
-/// so a user-registered "example.com." is unroutable in Go too).
+/// Go frp CanonicalHost parity: port-strip, then TrimSuffix at most one
+/// trailing dot ("example.com." -> "example.com", while "example.com.."
+/// retains one trailing dot; Go #5674 also strips at most one trailing
+/// dot during vhost route registration and lookup).
 #[test]
 fn test_extract_host_header_trailing_dot() {
     assert_eq!(
@@ -3469,5 +3469,459 @@ X-Forwarded-For: 10.0.0.1\r\n\
     assert!(
         out_gzip.contains("Transfer-Encoding: chunked\r\n gzip\r\n"),
         "{out_gzip:?}"
+    );
+}
+
+#[tokio::test]
+async fn vhost_register_and_sni_lookup_normalize_single_trailing_dot() {
+    let mgr = VhostManager::new();
+
+    // Register exact HTTP + HTTPS SNI routes and wildcard routes with a single trailing dot.
+    mgr.register(
+        "http-p1",
+        &["App.Example.com.".into()],
+        "http",
+        &["/".into()],
+        "run-1",
+        "",
+        "",
+        "",
+        "",
+        &[],
+        "",
+    )
+    .await
+    .expect("HTTP registration with trailing dot must succeed");
+    mgr.register(
+        "https-p1",
+        &["App.Example.com.".into()],
+        "https",
+        &[],
+        "run-1",
+        "",
+        "",
+        "",
+        "",
+        &[],
+        "",
+    )
+    .await
+    .expect("HTTPS SNI registration with trailing dot must succeed");
+    mgr.register(
+        "wild-http",
+        &["*.Wild.Example.com.".into()],
+        "http",
+        &["/api".into()],
+        "run-1",
+        "",
+        "",
+        "",
+        "",
+        &[],
+        "",
+    )
+    .await
+    .expect("HTTP wildcard registration with trailing dot must succeed");
+    mgr.register(
+        "wild-https",
+        &["*.Wild.Example.com.".into()],
+        "https",
+        &[],
+        "run-1",
+        "",
+        "",
+        "",
+        "",
+        &[],
+        "",
+    )
+    .await
+    .expect("HTTPS wildcard registration with trailing dot must succeed");
+
+    // Inbound HTTP Host: app.example.com and Host: app.example.com. must both route.
+    for raw_req in [
+        "GET / HTTP/1.1\r\nHost: app.example.com\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: app.example.com.\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: App.Example.COM.:8080\r\n\r\n",
+    ] {
+        let host = extract_host_header(raw_req).expect("host header present");
+        let r = mgr
+            .lookup_combined(host, "/", "", "http")
+            .await
+            .unwrap_or_else(|| {
+                panic!("HTTP host '{host}' must match registered trailing-dot route")
+            });
+        assert_eq!(r.proxy_name.as_ref(), "http-p1");
+    }
+
+    // Direct exact lookup (Routers.Get parity) normalizes a single trailing dot too.
+    assert_eq!(
+        mgr.lookup("APP.EXAMPLE.COM.", "/", "", "http")
+            .await
+            .expect("exact lookup with trailing dot must resolve")
+            .proxy_name
+            .as_ref(),
+        "http-p1"
+    );
+
+    // Inbound HTTPS SNI (raw ClientHello ServerName, not pre-canonicalized by head.rs):
+    // both "app.example.com" and "app.example.com." (and mixed case) must route.
+    for sni in ["app.example.com", "app.example.com.", "APP.EXAMPLE.COM."] {
+        let r = mgr
+            .lookup_combined(sni, "/", "", "https")
+            .await
+            .unwrap_or_else(|| {
+                panic!("HTTPS SNI '{sni}' must match registered trailing-dot route")
+            });
+        assert_eq!(r.proxy_name.as_ref(), "https-p1");
+    }
+
+    // Wildcard trailing-dot routes match both bare and single-trailing-dot hosts/SNIs.
+    for sub in [
+        "www.wild.example.com",
+        "www.wild.example.com.",
+        "WWW.WILD.EXAMPLE.COM.",
+    ] {
+        assert_eq!(
+            mgr.lookup_combined(sub, "/api/users", "", "http")
+                .await
+                .unwrap_or_else(|| panic!("wildcard HTTP '{sub}' must match"))
+                .proxy_name
+                .as_ref(),
+            "wild-http"
+        );
+        assert_eq!(
+            mgr.lookup_combined(sub, "/", "", "https")
+                .await
+                .unwrap_or_else(|| panic!("wildcard HTTPS SNI '{sub}' must match"))
+                .proxy_name
+                .as_ref(),
+            "wild-https"
+        );
+    }
+    // 2-label host with trailing dot ("wild.example.com." has 3 labels, so test 2-label "*.com." guard):
+    assert!(
+        mgr.lookup_combined("wild.example.com.", "/api/users", "", "http")
+            .await
+            .is_none(),
+        "base domain itself must not match its own *.wild.example.com wildcard"
+    );
+
+    // Conflict detection: "app.example.com" conflicts with "App.Example.com.",
+    // and same-call ["d.example.com", "D.EXAMPLE.COM."] is rejected.
+    assert!(
+        mgr.register(
+            "http-conflict",
+            &["app.example.com".into()],
+            "http",
+            &["/".into()],
+            "run-2",
+            "",
+            "",
+            "",
+            "",
+            &[],
+            "",
+        )
+        .await
+        .is_err(),
+        "bare domain must conflict with trailing-dot registration"
+    );
+    assert!(
+        mgr.register(
+            "https-conflict",
+            &["app.example.com".into()],
+            "https",
+            &[],
+            "run-2",
+            "",
+            "",
+            "",
+            "",
+            &[],
+            "",
+        )
+        .await
+        .is_err(),
+        "bare HTTPS SNI domain must conflict with trailing-dot registration"
+    );
+    assert!(
+        mgr.register(
+            "same-call-dup",
+            &["dup.example.com".into(), "DUP.EXAMPLE.COM.".into()],
+            "http",
+            &["/".into()],
+            "run-2",
+            "",
+            "",
+            "",
+            "",
+            &[],
+            "",
+        )
+        .await
+        .is_err(),
+        "same-call trailing-dot variant must be rejected as duplicate"
+    );
+
+    // Multi-dot preservation: at most ONE trailing dot is stripped ("app.example.com.." -> "app.example.com.").
+    assert!(
+        mgr.lookup("app.example.com..", "/", "", "http")
+            .await
+            .is_none(),
+        "two trailing dots must keep one dot and NOT match exact lookup"
+    );
+    assert!(
+        mgr.lookup_combined("app.example.com..", "/", "", "https")
+            .await
+            .is_none(),
+        "two trailing dots in SNI must keep one dot and NOT match"
+    );
+    assert!(
+        mgr.lookup_combined("www.wild.example.com..", "/", "", "https")
+            .await
+            .is_none(),
+        "two trailing dots must NOT match wildcard route"
+    );
+
+    // Unregister removes normalized routes cleanly.
+    mgr.unregister("http-p1").await;
+    mgr.unregister("https-p1").await;
+    mgr.unregister("wild-http").await;
+    mgr.unregister("wild-https").await;
+    assert!(mgr
+        .lookup_combined("app.example.com", "/", "", "http")
+        .await
+        .is_none());
+    assert!(mgr
+        .lookup_combined("app.example.com.", "/", "", "https")
+        .await
+        .is_none());
+    assert_eq!(
+        mgr.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .wildcard_count,
+        0
+    );
+
+    // End-to-end HTTP & HTTPS group matching and sub_domain_host trailing-dot expansion
+    // through handle_new_proxy:
+    let mut state = test_app_state();
+    Arc::get_mut(&mut state).unwrap().sub_domain_host = "sub.example.com.".to_string();
+    let (itx, _irx) = tokio::sync::mpsc::channel(16);
+    let mut handles = std::collections::HashMap::new();
+    let mut udp_sockets = std::collections::HashMap::new();
+    let make_np = |name: &str,
+                   ptype: &str,
+                   domains: Option<Vec<&str>>,
+                   sub: Option<&str>,
+                   grp: Option<&str>| {
+        frp_core::msg::NewProxy {
+            proxy_name: name.to_string(),
+            proxy_type: ptype.to_string(),
+            use_encryption: None,
+            use_compression: None,
+            group: grp.map(str::to_string),
+            group_key: grp.map(|_| "gk".to_string()),
+            local_str: None,
+            remote_port: None,
+            sk: None,
+            custom_domains: domains.map(|ds| ds.into_iter().map(str::to_string).collect()),
+            subdomain: sub.map(str::to_string),
+            locations: None,
+            http_user: None,
+            http_pwd: None,
+            host_header_rewrite: None,
+            headers: None,
+            response_headers: None,
+            route_by_http_user: None,
+            allow_users: None,
+            bandwidth_limit: None,
+            bandwidth_limit_mode: None,
+            annotations: None,
+            metas: None,
+            multiplexer: None,
+            virtual_net: None,
+            proxy_protocol_version: None,
+            advertise_subnet: None,
+            vnet_ip: None,
+            vnet_netmask: None,
+            vnet_mtu: None,
+        }
+    };
+
+    // HTTP group: member 1 has "Grp.Example.com.", member 2 has "grp.example.com" -> joins!
+    let mut w = Vec::new();
+    assert!(
+        crate::control::proxy_ops::handle_new_proxy(
+            make_np(
+                "hg-1",
+                "http",
+                Some(vec!["Grp.Example.com."]),
+                None,
+                Some("g-http")
+            ),
+            "run-1",
+            1,
+            &state,
+            &mut w,
+            &itx,
+            &mut handles,
+            &mut udp_sockets,
+            false,
+        )
+        .await
+    );
+    w.clear();
+    assert!(
+        crate::control::proxy_ops::handle_new_proxy(
+            make_np(
+                "hg-2",
+                "http",
+                Some(vec!["grp.example.com"]),
+                None,
+                Some("g-http")
+            ),
+            "run-2",
+            2,
+            &state,
+            &mut w,
+            &itx,
+            &mut handles,
+            &mut udp_sockets,
+            false,
+        )
+        .await,
+        "HTTP group second member without trailing dot must join trailing-dot group: {}",
+        String::from_utf8_lossy(&w)
+    );
+    assert_eq!(
+        state
+            .http_group_ctl
+            .choose_endpoint("g-http", false)
+            .await
+            .as_deref(),
+        Some("hg-1")
+    );
+    assert_eq!(
+        state
+            .http_group_ctl
+            .choose_endpoint("g-http", false)
+            .await
+            .as_deref(),
+        Some("hg-2")
+    );
+    // Two trailing dots ("grp.example.com..") strips only ONE dot ("grp.example.com.") and must NOT join "grp.example.com".
+    w.clear();
+    assert!(
+        !crate::control::proxy_ops::handle_new_proxy(
+            make_np(
+                "hg-bad",
+                "http",
+                Some(vec!["grp.example.com.."]),
+                None,
+                Some("g-http")
+            ),
+            "run-3",
+            3,
+            &state,
+            &mut w,
+            &itx,
+            &mut handles,
+            &mut udp_sockets,
+            false,
+        )
+        .await,
+        "double-dot domain must not join single-dot HTTP group"
+    );
+
+    // HTTPS group: member 1 lists ["SniGrp.Example.com.", "snigrp.example.com"] (dedups to 1), member 2 joins with "snigrp.example.com".
+    w.clear();
+    assert!(
+        crate::control::proxy_ops::handle_new_proxy(
+            make_np(
+                "hsg-1",
+                "https",
+                Some(vec!["SniGrp.Example.com.", "snigrp.example.com"]),
+                None,
+                Some("g-https"),
+            ),
+            "run-1",
+            1,
+            &state,
+            &mut w,
+            &itx,
+            &mut handles,
+            &mut udp_sockets,
+            false,
+        )
+        .await,
+        "HTTPS group repeated trailing-dot/bare domain must collapse to 1: {}",
+        String::from_utf8_lossy(&w)
+    );
+    w.clear();
+    assert!(
+        crate::control::proxy_ops::handle_new_proxy(
+            make_np(
+                "hsg-2",
+                "https",
+                Some(vec!["snigrp.example.com"]),
+                None,
+                Some("g-https")
+            ),
+            "run-2",
+            2,
+            &state,
+            &mut w,
+            &itx,
+            &mut handles,
+            &mut udp_sockets,
+            false,
+        )
+        .await
+    );
+    assert_eq!(
+        state
+            .http_group_ctl
+            .choose_endpoint("g-https", true)
+            .await
+            .as_deref(),
+        Some("hsg-1")
+    );
+    assert_eq!(
+        state
+            .http_group_ctl
+            .choose_endpoint("g-https", true)
+            .await
+            .as_deref(),
+        Some("hsg-2")
+    );
+
+    // Subdomain expansion when sub_domain_host has a trailing dot ("sub.example.com."):
+    w.clear();
+    assert!(
+        crate::control::proxy_ops::handle_new_proxy(
+            make_np("sub-p1", "https", None, Some("portal"), None),
+            "run-1",
+            1,
+            &state,
+            &mut w,
+            &itx,
+            &mut handles,
+            &mut udp_sockets,
+            false,
+        )
+        .await
+    );
+    assert_eq!(
+        state
+            .vhost_manager
+            .lookup_combined("portal.sub.example.com", "/", "", "https")
+            .await
+            .expect("subdomain under trailing-dot sub_domain_host must route")
+            .proxy_name
+            .as_ref(),
+        "sub-p1"
     );
 }

@@ -14,7 +14,9 @@ use tracing::{info, warn};
 use frp_core::msg;
 
 use crate::service::AppState;
+use crate::tcpmux::normalize_vhost_domain;
 
+use super::validate::collect_domains;
 use super::{err_msg, reject_new_proxy, rollback_vhost_conflict};
 
 /// Register HTTP vhost routes for an http proxy (domains + locations,
@@ -30,39 +32,19 @@ pub(super) async fn register_http_vhost(
     writer: &mut (impl AsyncWriteExt + Unpin),
     v2: bool,
 ) -> bool {
-    let mut domains: Vec<String> = np.custom_domains.clone().unwrap_or_default();
-
-    // Subdomain routing: {subdomain}.{sub_domain_host}
-    if let Some(ref subdomain) = np.subdomain {
-        if !subdomain.is_empty() {
-            let sub_host = &state.sub_domain_host;
-            if sub_host.is_empty() {
-                // Go frp validateDomainConfigForServer rejects a subdomain
-                // when SubDomainHost is unset (HTTP/HTTPS/tcpmux all route
-                // through it) — mirror the tcpmux accept/reject decision
-                // instead of silently dropping the route.
-                rollback_vhost_conflict(state, run_id, port, false).await;
-                reject_new_proxy(
-                    writer,
-                    &np.proxy_name,
-                    "subdomain is not supported because this feature is not enabled in server"
-                        .into(),
-                    v2,
-                )
-                .await;
-                state.proxy_manager.remove(&np.proxy_name).await;
-                return false;
-            }
-            let full_domain = format!("{}.{}", subdomain, sub_host);
-            info!(full_domain = %full_domain, proxy_name = %np.proxy_name, "Subdomain route: {} → {}", full_domain, np.proxy_name);
-            // Go frp v0.71.0 parity: buildDomains (proxy.go:218-229) does NO
-            // dedup — a subdomain expansion colliding with a custom_domains
-            // entry produces a duplicate domain, and the registration loop's
-            // repeated (domain, location, routeByHTTPUser) triple is then
-            // rejected as a router config conflict by VhostManager::register
-            // (Go: ErrRouterConfigConflict on the second Routers.Add).
-            domains.push(full_domain);
+    let (domains, expanded_subdomain) = match collect_domains(np, &state.sub_domain_host) {
+        Ok(res) => res,
+        Err(msg) => {
+            // Go frp validateDomainConfigForServer rejects a subdomain when
+            // SubDomainHost is unset (HTTP/HTTPS/tcpmux all route through it).
+            rollback_vhost_conflict(state, run_id, port, false).await;
+            reject_new_proxy(writer, &np.proxy_name, msg.into(), v2).await;
+            state.proxy_manager.remove(&np.proxy_name).await;
+            return false;
         }
+    };
+    if let Some(ref full_domain) = expanded_subdomain {
+        info!(full_domain = %full_domain, proxy_name = %np.proxy_name, "Subdomain route: {} → {}", full_domain, np.proxy_name);
     }
 
     let locations: Vec<String> = np.locations.clone().unwrap_or_default();
@@ -108,15 +90,20 @@ pub(super) async fn register_http_vhost(
             // produce the repeat shape via buildDomains, proxy.go:218-229.)
             // frp-rs gates both shapes before any registration side effect
             // — same net rejection, with the matching wire text.
-            let first_pair = (domains[0].as_str(), locations[0].as_str());
+            let first_domain = domains
+                .first()
+                .map(|d| normalize_vhost_domain(d))
+                .unwrap_or_default();
+            let first_loc = locations.first().map(String::as_str).unwrap_or("");
             // Pair order is domain-major, location-minor; the second pair
             // is (domains[0], locations[1]) when locations repeat.
-            let second_pair = if locations.len() > 1 {
-                (domains[0].as_str(), locations[1].as_str())
+            let repeated = if domains.is_empty() {
+                false
+            } else if locations.len() > 1 {
+                locations[1].as_str() == first_loc
             } else {
-                (domains[1].as_str(), locations[0].as_str())
+                normalize_vhost_domain(&domains[1]) == first_domain
             };
-            let repeated = second_pair == first_pair;
             reject_new_proxy(
                 writer,
                 &np.proxy_name,
@@ -127,7 +114,7 @@ pub(super) async fn register_http_vhost(
                             "http group proxy '{}' repeats the (custom_domain, location) pair \
                              ('{}', '{}') — the identical triple re-enters HTTPGroup.Register \
                              under the same proxy name (Go: ErrProxyRepeated)",
-                            np.proxy_name, first_pair.0, first_pair.1
+                            np.proxy_name, first_domain, first_loc
                         ),
                         "group proxy repeated",
                     )
@@ -283,36 +270,18 @@ pub(super) async fn register_https_vhost(
     writer: &mut (impl AsyncWriteExt + Unpin),
     v2: bool,
 ) -> bool {
-    let mut domains: Vec<String> = np.custom_domains.clone().unwrap_or_default();
-
-    // Subdomain routing: {subdomain}.{sub_domain_host}
-    if let Some(ref subdomain) = np.subdomain {
-        if !subdomain.is_empty() {
-            let sub_host = &state.sub_domain_host;
-            if sub_host.is_empty() {
-                // Go frp validateDomainConfigForServer rejects a subdomain
-                // when SubDomainHost is unset — mirror the HTTP/tcpmux
-                // accept/reject decision instead of silently dropping it.
-                rollback_vhost_conflict(state, run_id, port, false).await;
-                reject_new_proxy(
-                    writer,
-                    &np.proxy_name,
-                    "subdomain is not supported because this feature is not enabled in server"
-                        .into(),
-                    v2,
-                )
-                .await;
-                state.proxy_manager.remove(&np.proxy_name).await;
-                return false;
-            }
-            let full_domain = format!("{}.{}", subdomain, sub_host);
-            // No dedup (Go buildDomains parity): a subdomain expansion
-            // colliding with a custom_domains entry is a duplicate domain,
-            // and VhostManager::register rejects the repeated
-            // (domain, "", routeByHTTPUser) SNI triple as a config conflict.
-            domains.push(full_domain);
+    let (domains, _expanded_subdomain) = match collect_domains(np, &state.sub_domain_host) {
+        Ok(res) => res,
+        Err(msg) => {
+            // Go frp validateDomainConfigForServer rejects a subdomain when
+            // SubDomainHost is unset — mirror the HTTP/tcpmux accept/reject
+            // decision instead of silently dropping it.
+            rollback_vhost_conflict(state, run_id, port, false).await;
+            reject_new_proxy(writer, &np.proxy_name, msg.into(), v2).await;
+            state.proxy_manager.remove(&np.proxy_name).await;
+            return false;
         }
-    }
+    };
 
     if domains.is_empty() {
         warn!(proxy_name = %np.proxy_name, "HTTPS proxy '{}' has no custom_domains — SNI routing won't work", np.proxy_name);
@@ -336,7 +305,7 @@ pub(super) async fn register_https_vhost(
         // the first-member route registration is not handed duplicates.
         let mut group_domains: Vec<String> = domains.clone();
         let mut seen = std::collections::HashSet::new();
-        group_domains.retain(|d| seen.insert(d.clone()));
+        group_domains.retain(|d| seen.insert(normalize_vhost_domain(d)));
         if group_domains.len() != 1 {
             rollback_vhost_conflict(state, run_id, port, false).await;
             state.proxy_manager.remove(&np.proxy_name).await;

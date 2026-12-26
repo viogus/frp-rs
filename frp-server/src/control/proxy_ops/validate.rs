@@ -12,14 +12,46 @@
 
 use frp_core::msg;
 
-/// First duplicated domain in a list, compared case-insensitively (Go's
-/// `Routers.Add` lowercases the domain before `exist()`, so a case-only
-/// variant of an earlier entry is a duplicate). Returns the lowercased
-/// duplicate, or None when every entry is distinct.
+use crate::tcpmux::normalize_vhost_domain;
+
+pub(super) const SUBDOMAIN_NOT_SUPPORTED_ERR: &str =
+    "subdomain is not supported because this feature is not enabled in server";
+
+/// Build the raw domain list (`custom_domains` + `{subdomain}.{sub_domain_host}`)
+/// mirroring Go `BaseProxy.buildDomains` (`server/proxy/proxy.go:218-229`).
+///
+/// Single trailing-dot + case normalization (`#5674`) is applied once by each
+/// leaf consumer (`duplicate_domain`, `HttpGroupController`,
+/// `TcpMuxGroupController`, `VhostManager::register`, `TcpMuxManager::register`)
+/// rather than pre-stripping here, so multi-dot inputs like `"example.com.."`
+/// are stripped at most once (`-> "example.com."`) across both `handle_new_proxy`
+/// and direct manager calls.
+pub(super) fn collect_domains(
+    np: &msg::NewProxy,
+    sub_domain_host: &str,
+) -> Result<(Vec<String>, Option<String>), &'static str> {
+    let mut domains: Vec<String> = np.custom_domains.clone().unwrap_or_default();
+    let mut expanded_subdomain = None;
+    if let Some(ref subdomain) = np.subdomain {
+        if !subdomain.is_empty() {
+            if sub_domain_host.is_empty() {
+                return Err(SUBDOMAIN_NOT_SUPPORTED_ERR);
+            }
+            let full_domain = format!("{subdomain}.{sub_domain_host}");
+            domains.push(full_domain.clone());
+            expanded_subdomain = Some(full_domain);
+        }
+    }
+    Ok((domains, expanded_subdomain))
+}
+
+/// First duplicated domain in a list, compared after Go `#5674`
+/// `normalizeDomain` (lowercased, at most one trailing `.` stripped). Returns
+/// the normalized duplicate, or None when every entry is distinct.
 pub(super) fn duplicate_domain(domains: &[String]) -> Option<String> {
     let mut seen = std::collections::HashSet::with_capacity(domains.len());
     for d in domains {
-        let lowered = d.to_lowercase();
+        let lowered = normalize_vhost_domain(d);
         if !seen.insert(lowered.clone()) {
             return Some(lowered);
         }
@@ -81,25 +113,25 @@ pub(super) fn validate_new_proxy(np: &msg::NewProxy, sub_domain_host: &str) -> R
             ));
         }
     }
-    // Case-insensitive custom_domains vs subDomainHost conflict check
-    // (Go frp v0.71.0 fix: a mixed-case domain under the configured
-    // subDomainHost previously bypassed validation). A custom domain that
-    // ends with "." + subDomainHost (more labels than the host itself) is
-    // rejected, mirroring Go validateDomainConfigForServer.
+    // Case-insensitive + single-trailing-dot custom_domains vs subDomainHost
+    // conflict check (Go frp v0.71.0 + #5674 `validateDomainConfigForServer`):
+    // both `subDomainHost` and each custom domain are lowercased and stripped
+    // of at most one trailing `.` before comparing label count and suffix.
     if !sub_domain_host.is_empty() {
-        let sub_host_lower = sub_domain_host.to_ascii_lowercase();
-        let sub_host_labels = sub_host_lower.split('.').count();
-        if let Some(ref domains) = np.custom_domains {
-            for domain in domains {
-                let canonical = domain.to_ascii_lowercase();
-                let domain_labels = canonical.split('.').count();
-                if domain_labels > sub_host_labels
-                    && canonical.ends_with(&format!(".{sub_host_lower}"))
-                {
-                    return Err(format!(
-                        "custom domain '{}' should not belong to subdomain host '{}'",
-                        domain, sub_domain_host
-                    ));
+        let sub_host_lower = normalize_vhost_domain(sub_domain_host);
+        if !sub_host_lower.is_empty() {
+            let sub_host_labels = sub_host_lower.split('.').count();
+            let suffix = format!(".{sub_host_lower}");
+            if let Some(ref domains) = np.custom_domains {
+                for domain in domains {
+                    let canonical = normalize_vhost_domain(domain);
+                    let domain_labels = canonical.split('.').count();
+                    if domain_labels > sub_host_labels && canonical.ends_with(&suffix) {
+                        return Err(format!(
+                            "custom domain '{}' should not belong to subdomain host '{}'",
+                            domain, sub_domain_host
+                        ));
+                    }
                 }
             }
         }

@@ -153,3 +153,49 @@ fn wildcard_unrelated_host_allowed() {
     let np = np_with_domains(vec!["*.other.net"], None);
     assert!(validate_new_proxy(&np, "example.com").is_ok());
 }
+
+#[test]
+fn validate_new_proxy_rejects_custom_domain_with_trailing_dot_under_subdomain_host() {
+    // Go frp #5674: validateDomainConfigForServer strips at most one trailing
+    // dot (and lowercases) on both customDomains and subDomainHost before the
+    // subdomain-host conflict check.
+    for (sub_host, custom) in [
+        ("frp.example.com", "app.frp.example.com."),
+        ("frp.example.com.", "app.frp.example.com"),
+        ("frp.example.com", "*.frp.example.com."),
+        ("FRP.Example.Com.", "victim.FRP.example.com."),
+    ] {
+        let np = np_with_domains(vec![custom], None);
+        let err = validate_new_proxy(&np, sub_host).unwrap_err();
+        assert!(
+            err.contains("should not belong to subdomain host"),
+            "expected rejection for custom='{custom}' sub_host='{sub_host}', got: {err}"
+        );
+    }
+
+    // Exact sub_domain_host itself (with trailing dot) and external trailing-dot
+    // domains remain allowed, and a lone "." sub_domain_host normalizes to ""
+    // rather than matching every multi-dot domain.
+    let np_exact = np_with_domains(vec!["frp.example.com."], None);
+    assert!(validate_new_proxy(&np_exact, "frp.example.com").is_ok());
+    let np_external = np_with_domains(vec!["victim.example.net."], None);
+    assert!(validate_new_proxy(&np_external, "frp.example.com").is_ok());
+    let np_lone_dot_host = np_with_domains(vec!["a.b.."], None);
+    assert!(validate_new_proxy(&np_lone_dot_host, ".").is_ok());
+
+    // duplicate_domain strips at most one trailing dot case-insensitively.
+    assert_eq!(
+        validate::duplicate_domain(&["a.example.com".to_string(), "a.example.com.".to_string()]),
+        Some("a.example.com".to_string())
+    );
+    assert_eq!(
+        validate::duplicate_domain(&["A.Example.Com.".to_string(), "a.example.com".to_string()]),
+        Some("a.example.com".to_string())
+    );
+    // Multi-dot preservation: "a.example.com.." normalizes to "a.example.com.",
+    // which is distinct from "a.example.com".
+    assert_eq!(
+        validate::duplicate_domain(&["a.example.com.".to_string(), "a.example.com..".to_string()]),
+        None
+    );
+}

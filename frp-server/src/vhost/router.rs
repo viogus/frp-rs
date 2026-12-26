@@ -8,6 +8,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 
+use crate::tcpmux::normalize_vhost_domain;
+
 use super::sanitize_rewrite_host;
 
 /// Pre-compiled `request_headers` rules for the VHost HTTP forwarding path.
@@ -258,6 +260,10 @@ pub(super) fn find_matching_route(
 /// Find best matching route for a given host, path, httpUser, and scheme.
 /// Corresponds to Go frp's `getLocked` + calls through `getExactOrAllUsersLocked`:
 /// tries httpUser-specific routes first, then falls back to empty-string httpUser.
+/// Callers (`lookup` and `lookup_wildcard`) strip at most one trailing `.` once
+/// at entry (matching Go `Routers.Get` / `Routers.getByRoute` -> `getLocked`,
+/// `#5674`) so multi-dot inputs like `"example.com.."` are never double-stripped
+/// across `lookup_wildcard` -> `get_locked`.
 /// `scheme` is the route-scheme key ("http"/"https") — see find_matching_route.
 fn get_locked(
     routes: &HashMap<String, HashMap<String, Vec<VhostRoute>>>,
@@ -266,18 +272,16 @@ fn get_locked(
     http_user: &str,
     scheme: &str,
 ) -> Option<VhostRouteMatch> {
-    // Go frp compat (pkg/util/vhost/router.go): `Get` does
-    // `strings.ToLower(host)` before lookup — domains are stored lowercased
-    // at register, so a mixed-case Host/SNI must resolve case-insensitively.
-    // Alloc-free ASCII fast path (Go's strings.ToLower avoids allocating for
-    // all-lowercase input); Unicode case mapping can expand length (İ → "i̇")
-    // vs Go's single-rune map, but real hostnames are IDNA/punycode ASCII —
-    // divergence accepted.
+    // Go frp compat (pkg/util/vhost/router.go, #5674): `normalizeDomain`
+    // lowercases `host` (and entry points stripped at most one trailing `.`)
+    // before lookup — domains are stored normalized at register, so a
+    // mixed-case Host/SNI resolves case-insensitively with zero allocation on
+    // the lowercase ASCII fast path.
     let lowered;
     let host_key: &str = if host.bytes().all(|b| !b.is_ascii_uppercase()) {
         host
     } else {
-        lowered = host.to_lowercase();
+        lowered = host.to_ascii_lowercase();
         &lowered
     };
     let user_map = routes.get(host_key)?;
@@ -406,24 +410,21 @@ impl VhostManager {
         let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let current = self.snapshot();
 
-        // Go frp compat (pkg/util/vhost/router.go): `Routers.Add` does
-        // `strings.ToLower(domain)` — domains are stored lowercased, so
-        // lookups are case-insensitive. Lowercase each domain ONCE, before
-        // the conflict check, the routes insert, and the by_proxy
-        // bookkeeping, keeping register/unregister symmetric (unregister
-        // looks up by the same lowered key).
+        // Go frp compat (pkg/util/vhost/router.go, #5674): `Routers.Add`
+        // runs `normalizeDomain` (lowercasing and stripping at most one
+        // trailing `.`), so `example.com.` and `example.com` map to the same
+        // route key while `example.com..` retains one trailing dot. Normalize
+        // each domain ONCE before the conflict check, the routes insert, and
+        // the by_proxy bookkeeping so register/unregister stay symmetric.
         //
         // Go buildDomains parity (server/proxy/proxy.go:218-229): empty
         // custom_domains entries are SKIPPED (`if d != ""`) — so
         // custom_domains=["",""] yields ZERO domains, the register loop
-        // never runs, and the proxy is accepted (listening nothing). The
-        // skip happens before lowercasing in Go; filtering here is
-        // equivalent. An empty domains list also keeps the same-call
-        // dedup from tripping on the ("","") duplicate.
+        // never runs, and the proxy is accepted (listening nothing).
         let domains: Vec<String> = domains
             .iter()
             .filter(|d| !d.is_empty())
-            .map(|d| d.to_lowercase())
+            .map(|d| normalize_vhost_domain(d))
             .collect();
 
         // Effective location set for conflict checking. HTTPS/SNI (and the
@@ -587,6 +588,7 @@ impl VhostManager {
         http_user: &str,
         scheme: &str,
     ) -> Option<VhostRouteMatch> {
+        let domain = domain.strip_suffix('.').unwrap_or(domain);
         let tables = self.snapshot();
         get_locked(&tables.routes, domain, path, http_user, scheme)
     }
@@ -610,6 +612,10 @@ impl VhostManager {
         http_user: &str,
         scheme: &str,
     ) -> Option<VhostRouteMatch> {
+        // Go #5674 (`Routers.getByRoute` -> `normalizeDomain`): strip at most
+        // one trailing `.` once at entry before both exact `get_locked` and the
+        // `domain.split('.')` wildcard walk.
+        let domain = domain.strip_suffix('.').unwrap_or(domain);
         let tables = self.snapshot();
 
         // Fast exit: no wildcard routes registered — the exact match IS the
