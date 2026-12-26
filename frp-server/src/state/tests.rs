@@ -94,6 +94,7 @@ async fn insert_control(state: &Arc<AppState>, run_id: &str) -> mpsc::Receiver<I
             udp_packet_codec: String::new(),
             wire_v2: false,
             superseded: Arc::new(AtomicBool::new(false)),
+            ctl_cancel: CancellationToken::new(),
         },
     );
     rx

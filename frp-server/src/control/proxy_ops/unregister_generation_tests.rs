@@ -64,6 +64,7 @@ async fn insert_control_rx(
             udp_packet_codec: String::new(),
             wire_v2: false,
             superseded: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ctl_cancel: tokio_util::sync::CancellationToken::new(),
         },
     );
     rx

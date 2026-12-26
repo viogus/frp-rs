@@ -74,7 +74,7 @@ async fn write_resp(writer: &mut (impl AsyncWriteExt + Unpin), msg: &FrpMessage,
 }
 
 /// Build and send a `NewProxyResp` rejecting a proxy with `error`.
-async fn reject_new_proxy(
+pub(crate) async fn reject_new_proxy(
     writer: &mut (impl AsyncWriteExt + Unpin),
     proxy_name: &str,
     error: String,
@@ -86,6 +86,72 @@ async fn reject_new_proxy(
         error: Some(error),
     });
     write_resp(writer, &resp, v2).await;
+}
+
+/// Emit dashboard `ServerEvent::Error` (when compiled) and send `NewProxyResp` rejection.
+pub(crate) async fn notify_and_reject_new_proxy(
+    state: &Arc<AppState>,
+    writer: &mut (impl AsyncWriteExt + Unpin),
+    proxy_name: &str,
+    reason: String,
+    v2: bool,
+) {
+    let _ = state;
+    #[cfg(feature = "dashboard")]
+    {
+        let _ = state.event_tx.send(crate::event::ServerEvent::Error {
+            message: format!("Plugin 'new_proxy' rejected proxy '{proxy_name}': {reason}"),
+            context: Some("new_proxy".into()),
+        });
+    }
+    reject_new_proxy(writer, proxy_name, reason, v2).await;
+}
+
+/// Run the `new_proxy` HTTP plugin hook under `cancel` (Go ordering: BEFORE
+/// validation and port allocation).
+pub(crate) async fn run_new_proxy_plugin(
+    mut np: msg::NewProxy,
+    run_id: &str,
+    state: &Arc<AppState>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<msg::NewProxy, crate::plugin::NotifyError> {
+    if !state.plugin_manager.has_op("new_proxy") {
+        return Ok(np);
+    }
+    let user_info = state.plugin_manager.user_info(run_id).unwrap_or_default();
+    let mut np_content = match serde_json::to_value(&np) {
+        Ok(v) => v,
+        Err(e) => {
+            warn!(proxy_name = %np.proxy_name, error = %e, "Server plugin new_proxy content serialize error for '{}': {}", np.proxy_name, e);
+            return Err(crate::plugin::NotifyError::Rejected(format!(
+                "server plugin new_proxy content error: {e}"
+            )));
+        }
+    };
+    if let Some(obj) = np_content.as_object_mut() {
+        obj.insert(
+            "user".into(),
+            serde_json::to_value(&user_info).unwrap_or_default(),
+        );
+        obj.insert("run_id".into(), serde_json::json!(run_id));
+    }
+    match state
+        .plugin_manager
+        .notify_cancellable("new_proxy", np_content, cancel)
+        .await?
+    {
+        Some(mutated) => match crate::plugin::apply_plugin_mutation(&np, mutated) {
+            Ok(m) => {
+                np = m;
+                Ok(np)
+            }
+            Err(e) => {
+                warn!(proxy_name = %np.proxy_name, error = %e, "NewProxy plugin returned invalid content for '{}': {}", np.proxy_name, e);
+                Err(crate::plugin::NotifyError::Rejected(e))
+            }
+        },
+        None => Ok(np),
+    }
 }
 
 /// Check whether a UDP port is available at the OS level by attempting a bind.
@@ -126,10 +192,11 @@ async fn is_udp_port_bindable_async(bind_addr: &str, port: u16) -> bool {
 /// uses this to attach per-proxy side state only to successful
 /// registrations (a rejected duplicate must not replace the live side state
 /// of a running proxy).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 #[instrument(skip(state, writer, internal_tx, listener_handles, udp_sockets), fields(proxy_name = %np.proxy_name, proxy_type = %np.proxy_type, run_id = %run_id))]
 pub(crate) async fn handle_new_proxy(
-    mut np: msg::NewProxy,
+    np: msg::NewProxy,
     run_id: &str,
     control_id: u64,
     state: &Arc<AppState>,
@@ -139,79 +206,44 @@ pub(crate) async fn handle_new_proxy(
     udp_sockets: &mut std::collections::HashMap<String, std::sync::Arc<tokio::net::UdpSocket>>,
     v2: bool,
 ) -> bool {
-    // Server plugin: new_proxy hook — Go ordering (server/control.go
-    // handleNewProxy): the plugin runs BEFORE validation and port
-    // allocation, and a plugin's mutated content feeds registration.
-    if !state.plugin_manager.is_empty() {
-        // Go pkg/plugin/server/types.go NewProxyContent: the full flat
-        // NewProxy msg plus a `user` object (loginUserInfo). Serializing
-        // the struct guarantees every Go field is present with Go wire
-        // names; `run_id` stays as a frp-rs extra (additive).
-        let user_info = state.plugin_manager.user_info(run_id).unwrap_or_default();
-        let mut np_content = match serde_json::to_value(&np) {
-            Ok(v) => v,
-            Err(e) => {
-                warn!(proxy_name = %np.proxy_name, error = %e, "Server plugin new_proxy content serialize error for '{}': {}", np.proxy_name, e);
-                reject_new_proxy(
-                    writer,
-                    &np.proxy_name,
-                    format!("server plugin new_proxy content error: {e}"),
-                    v2,
-                )
-                .await;
-                return false;
-            }
-        };
-        if let Some(obj) = np_content.as_object_mut() {
-            obj.insert(
-                "user".into(),
-                serde_json::to_value(&user_info).unwrap_or_default(),
-            );
-            obj.insert("run_id".into(), serde_json::json!(run_id));
+    let orig_name = np.proxy_name.clone();
+    let np = match run_new_proxy_plugin(np, run_id, state, &state.shutdown_token).await {
+        Ok(np) => np,
+        Err(crate::plugin::NotifyError::Rejected(reason)) => {
+            notify_and_reject_new_proxy(state, writer, &orig_name, reason, v2).await;
+            return false;
         }
-        match state.plugin_manager.notify("new_proxy", np_content).await {
-            Err(reason) => {
-                // Emit WebSocket event for dashboard subscribers
-                #[cfg(feature = "dashboard")]
-                {
-                    let _ = state.event_tx.send(crate::event::ServerEvent::Error {
-                        message: format!(
-                            "Plugin 'new_proxy' rejected proxy '{}': {}",
-                            np.proxy_name, reason
-                        ),
-                        context: Some("new_proxy".into()),
-                    });
-                }
-                reject_new_proxy(writer, &np.proxy_name, reason, v2).await;
-                return false;
-            }
-            Ok(Some(mutated)) => {
-                // Go handleMutableContent (manager.go:75-96): a plugin with
-                // unchange:false replaces the typed NewProxy before
-                // registration. Fail closed on invalid content.
-                match crate::plugin::apply_plugin_mutation(&np, mutated) {
-                    Ok(m) => np = m,
-                    Err(e) => {
-                        warn!(proxy_name = %np.proxy_name, error = %e, "NewProxy plugin returned invalid content for '{}': {}", np.proxy_name, e);
-                        #[cfg(feature = "dashboard")]
-                        {
-                            let _ = state.event_tx.send(crate::event::ServerEvent::Error {
-                                message: format!(
-                                    "Plugin 'new_proxy' invalid mutation for proxy '{}': {}",
-                                    np.proxy_name, e
-                                ),
-                                context: Some("new_proxy".into()),
-                            });
-                        }
-                        reject_new_proxy(writer, &np.proxy_name, e, v2).await;
-                        return false;
-                    }
-                }
-            }
-            Ok(None) => {}
-        }
-    }
+        Err(crate::plugin::NotifyError::Cancelled) => return false,
+    };
+    register_new_proxy_post_plugin(
+        np,
+        run_id,
+        control_id,
+        state,
+        writer,
+        internal_tx,
+        listener_handles,
+        udp_sockets,
+        v2,
+    )
+    .await
+}
 
+/// Complete `NewProxy` validation, port allocation, registration, and
+/// `NewProxyResp` after the `new_proxy` plugin hook has succeeded.
+#[allow(clippy::too_many_arguments)]
+#[instrument(skip(state, writer, internal_tx, listener_handles, udp_sockets), fields(proxy_name = %np.proxy_name, proxy_type = %np.proxy_type, run_id = %run_id))]
+pub(crate) async fn register_new_proxy_post_plugin(
+    np: msg::NewProxy,
+    run_id: &str,
+    control_id: u64,
+    state: &Arc<AppState>,
+    writer: &mut (impl AsyncWriteExt + Unpin),
+    internal_tx: &mpsc::Sender<InternalMsg>,
+    listener_handles: &mut std::collections::HashMap<String, tokio::task::JoinHandle<()>>,
+    udp_sockets: &mut std::collections::HashMap<String, std::sync::Arc<tokio::net::UdpSocket>>,
+    v2: bool,
+) -> bool {
     // Go parity ordering: validation runs on the post-plugin message (Go's
     // RegisterProxy validates after the plugin hook), so a plugin can fix
     // an otherwise-invalid proxy exactly as in Go.

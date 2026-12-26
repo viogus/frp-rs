@@ -8,10 +8,29 @@ use serde::Serialize;
 
 use frp_core::config::HttpPluginConfig;
 
-use super::UserInfo;
+use super::{NotifyError, UserInfo};
 
 /// Go frp v0.70.1 compat: pkg/plugin/server API version.
 const PLUGIN_API_VERSION: &str = "0.1.0";
+
+/// Go #5696: 4 MiB response body cap for HTTP plugin `200 OK` responses.
+const PLUGIN_MAX_RESPONSE_BODY_SIZE: usize = 4 * 1024 * 1024;
+
+/// Go #5696: 4 KiB max error drain on non-200 HTTP plugin responses so normal
+/// error payloads reach EOF and return keep-alive connections to the idle pool
+/// without buffering oversized error bodies.
+const PLUGIN_ERROR_BODY_DRAIN_BYTES: usize = 4096;
+
+/// Go #5696: `MaxIdleConnsPerHost: 100`.
+const PLUGIN_POOL_MAX_IDLE_PER_HOST: usize = 100;
+
+fn plugin_http_client_builder() -> frp_core::http_client::HttpClientBuilder {
+    frp_core::http_client::HttpClientBuilder::new()
+        .timeout(Duration::ZERO)
+        .pool_max_idle_per_host(PLUGIN_POOL_MAX_IDLE_PER_HOST)
+        .max_response_body_size(PLUGIN_MAX_RESPONSE_BODY_SIZE)
+        .strict_ok_with_error_drain(PLUGIN_ERROR_BODY_DRAIN_BYTES)
+}
 
 /// Map an op spelling to the Go wire name (pkg/plugin/server/manager.go).
 /// Both the call-site snake_case ("login") and the config-file Go name
@@ -140,17 +159,16 @@ impl HttpPluginManager {
             };
         }
         // Per-plugin timeout is enforced by tokio::time::timeout below.
-        // No client-level timeout — the tokio wrapper covers connect + full
-        // request lifecycle and respects per-plugin timeout config.
-        let default_client = frp_core::http_client::HttpClientBuilder::new()
-            .build()
-            .map_err(|e| {
-                tracing::error!(
-                    "Failed to build default HTTP plugin client: {e}. \
-                     HTTP plugin notifications will fail closed."
-                );
-                e
-            });
+        // Client-level timeout is disabled (Duration::ZERO) so the tokio wrapper
+        // covers connect + full request lifecycle and respects per-plugin
+        // `timeoutSeconds` / `timeout` config (default 30s, Go #5696).
+        let default_client = plugin_http_client_builder().build().map_err(|e| {
+            tracing::error!(
+                "Failed to build default HTTP plugin client: {e}. \
+                 HTTP plugin notifications will fail closed."
+            );
+            e
+        });
         let plugins = configs
             .into_iter()
             .map(|mut cfg| {
@@ -164,7 +182,7 @@ impl HttpPluginManager {
                 let base = join_plugin_base(&cfg.addr, &cfg.path);
                 let client = if base.starts_with("https://") && !cfg.tls_verify {
                     // Go compat: tlsVerify=false → InsecureSkipVerify.
-                    frp_core::http_client::HttpClientBuilder::new()
+                    plugin_http_client_builder()
                         .tls_skip_verify(true)
                         .build()
                         .map_err(|e| {
@@ -192,6 +210,18 @@ impl HttpPluginManager {
     /// loop entirely when this is true.
     pub fn is_empty(&self) -> bool {
         self.plugins.is_empty()
+    }
+
+    /// True when at least one configured plugin subscribes to `op` (or has an
+    /// empty `ops` list, meaning all operations).
+    pub fn has_op(&self, op: &str) -> bool {
+        if self.plugins.is_empty() {
+            return false;
+        }
+        let go_op = go_op_name(op);
+        self.plugins
+            .iter()
+            .any(|p| p.cfg.ops.is_empty() || ops_match(&p.cfg.ops, &go_op))
     }
 
     /// Record the (possibly plugin-mutated) login identity for later hooks'
@@ -252,6 +282,22 @@ impl HttpPluginManager {
         op: &str,
         content: serde_json::Value,
     ) -> Result<Option<serde_json::Value>, String> {
+        let never_cancel = tokio_util::sync::CancellationToken::new();
+        self.notify_cancellable(op, content, &never_cancel)
+            .await
+            .map_err(|err| match err {
+                NotifyError::Rejected(reason) => reason,
+                NotifyError::Cancelled => "operation cancelled".to_string(),
+            })
+    }
+
+    /// Cancellation-aware plugin notification (Go `#5696` `ctx` propagation).
+    pub async fn notify_cancellable(
+        &self,
+        op: &str,
+        content: serde_json::Value,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<Option<serde_json::Value>, NotifyError> {
         let go_op = go_op_name(op);
         // Go handleMutableContent (manager.go:79-83) reassigns `content`
         // after every unchange:false plugin, so plugin N receives plugin
@@ -269,22 +315,25 @@ impl HttpPluginManager {
             if !plugin.cfg.ops.is_empty() && !ops_match(&plugin.cfg.ops, &go_op) {
                 continue;
             }
+            if cancel.is_cancelled() {
+                return Err(NotifyError::Cancelled);
+            }
 
             let event = PluginEvent {
                 version: PLUGIN_API_VERSION,
                 op: go_op.clone(),
                 content: cur.clone(),
             };
-            let timeout = Duration::from_secs(plugin.cfg.timeout.max(1));
+            let timeout = Duration::from_secs(plugin.cfg.effective_timeout_secs().max(1));
 
             let body = match serde_json::to_string(&event) {
                 Ok(b) => b,
                 Err(e) => {
                     tracing::warn!(plugin_name = %plugin.cfg.name, error = %e, "Server plugin '{}' JSON serialize error: {}", plugin.cfg.name, e);
-                    return Err(format!(
+                    return Err(NotifyError::Rejected(format!(
                         "send {op} request to plugin [{}] error: {e}",
                         plugin.cfg.name
-                    ));
+                    )));
                 }
             };
 
@@ -302,7 +351,8 @@ impl HttpPluginManager {
             let mut headers = HeaderMap::new();
             headers.insert(
                 "X-Frp-Reqid",
-                HeaderValue::from_str(&reqid).map_err(|e| format!("invalid reqid header: {e}"))?,
+                HeaderValue::from_str(&reqid)
+                    .map_err(|e| NotifyError::Rejected(format!("invalid reqid header: {e}")))?,
             );
             headers.insert("Content-Type", HeaderValue::from_static("application/json"));
             // Fail closed if the HTTP client failed to initialize: a broken
@@ -319,14 +369,28 @@ impl HttpPluginManager {
                         op,
                         e
                     );
-                    return Err(format!(
+                    return Err(NotifyError::Rejected(format!(
                         "send {op} request to plugin [{}] client unavailable",
                         plugin.cfg.name
-                    ));
+                    )));
                 }
             };
-            let result =
-                tokio::time::timeout(timeout, client.post_with_headers(&url, headers, body)).await;
+            let req_fut =
+                tokio::time::timeout(timeout, client.post_with_headers(&url, headers, body));
+            let result = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    tracing::debug!(
+                        plugin_name = %plugin.cfg.name,
+                        op = %op,
+                        "Server plugin '{}' request cancelled for op '{}'",
+                        plugin.cfg.name,
+                        op
+                    );
+                    return Err(NotifyError::Cancelled);
+                }
+                res = req_fut => res,
+            };
 
             let resp = match result {
                 Ok(Ok(resp)) => resp,
@@ -336,11 +400,11 @@ impl HttpPluginManager {
                         "Server plugin '{}' HTTP error for op '{}': {}",
                         plugin.cfg.name, op, e
                     );
-                    // Fail closed: plugin unreachable ⇒ reject the operation.
-                    return Err(format!(
+                    // Fail closed: plugin unreachable or body over 4 MiB cap ⇒ reject.
+                    return Err(NotifyError::Rejected(format!(
                         "send {op} request to plugin [{}] error",
                         plugin.cfg.name
-                    ));
+                    )));
                 }
                 Err(_) => {
                     tracing::warn!(
@@ -348,35 +412,36 @@ impl HttpPluginManager {
                         "Server plugin '{}' timeout for op '{}'",
                         plugin.cfg.name, op
                     );
-                    return Err(format!(
+                    return Err(NotifyError::Rejected(format!(
                         "send {op} request to plugin [{}] timeout",
                         plugin.cfg.name
-                    ));
+                    )));
                 }
             };
 
-            // Go http.go: non-200 status is a hard error (fail-closed).
-            if !resp.status().is_success() {
+            // Go http.go (#5696): strict HTTP 200 OK is required; any other
+            // status (including 201/204) is a hard error (fail-closed).
+            if resp.status() != http::StatusCode::OK {
                 let status = resp.status();
                 tracing::warn!(
                     plugin_name = %plugin.cfg.name, op = %op, status = %status,
                     "Server plugin '{}' returned HTTP {} for op '{}'",
                     plugin.cfg.name, status, op
                 );
-                return Err(format!(
+                return Err(NotifyError::Rejected(format!(
                     "send {op} request to plugin [{}] error code: {status}",
                     plugin.cfg.name
-                ));
+                )));
             }
 
             let resp_text = match resp.text().await {
                 Ok(t) => t,
                 Err(e) => {
                     tracing::warn!(plugin_name = %plugin.cfg.name, error = %e, "Server plugin '{}' read response error: {}", plugin.cfg.name, e);
-                    return Err(format!(
+                    return Err(NotifyError::Rejected(format!(
                         "send {op} request to plugin [{}] read response error",
                         plugin.cfg.name
-                    ));
+                    )));
                 }
             };
             // Fail closed on malformed plugin responses (Go handleMutableContent
@@ -394,10 +459,10 @@ impl HttpPluginManager {
                         op,
                         e
                     );
-                    return Err(format!(
+                    return Err(NotifyError::Rejected(format!(
                         "send {op} request to plugin [{}] invalid response",
                         plugin.cfg.name
-                    ));
+                    )));
                 }
             };
 
@@ -412,7 +477,7 @@ impl HttpPluginManager {
                     "Server plugin '{}' rejected op '{}': {}",
                     plugin.cfg.name, op, reason
                 );
-                return Err(reason);
+                return Err(NotifyError::Rejected(reason));
             }
             if !pr.unchange {
                 // Go http.go:78 pre-sets `res.Content = reflect.New(T)`, so
@@ -574,6 +639,7 @@ mod tests {
                     addr: "http://127.0.0.1:1".into(),
                     path: "/handler".into(),
                     ops: vec!["Login".into()],
+                    timeout_seconds: None,
                     timeout: 5,
                     enable_control: true,
                     tls_verify: true,
@@ -590,6 +656,75 @@ mod tests {
         assert!(
             err.contains("client unavailable"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn notify_cancellable_aborts_in_flight_request_and_honors_timeout_seconds() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let entered = super::Arc::new(tokio::sync::Notify::new());
+        let entered_srv = entered.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let entered_conn = entered_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    if sock.read(&mut buf).await.is_ok() {
+                        entered_conn.notify_one();
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    }
+                });
+            }
+        });
+
+        let manager = HttpPluginManager::new(vec![frp_core::config::HttpPluginConfig {
+            name: "slow-hook".into(),
+            addr: format!("http://127.0.0.1:{port}"),
+            path: "/handler".into(),
+            ops: vec!["Login".into()],
+            timeout_seconds: Some(1),
+            timeout: 30,
+            enable_control: true,
+            tls_verify: true,
+        }]);
+        assert!(manager.has_op("login"));
+        assert!(!manager.has_op("ping"));
+
+        // 1. CancellationToken aborts in-flight HTTP call immediately.
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        let wait_enter = entered.notified();
+        let cancel_fut = async move {
+            wait_enter.await;
+            cancel_trigger.cancel();
+        };
+        let started = std::time::Instant::now();
+        let (_, res) = tokio::join!(
+            cancel_fut,
+            manager.notify_cancellable("login", serde_json::json!({}), &cancel),
+        );
+        assert_eq!(res, Err(super::NotifyError::Cancelled));
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(800),
+            "cancellation must abort immediately"
+        );
+
+        // 2. Uncancelled call honors `timeout_seconds = Some(1)` over legacy `timeout = 30`.
+        let uncanceled = tokio_util::sync::CancellationToken::new();
+        let started = std::time::Instant::now();
+        let timeout_res = manager
+            .notify_cancellable("login", serde_json::json!({}), &uncanceled)
+            .await;
+        assert!(
+            matches!(timeout_res, Err(super::NotifyError::Rejected(ref s)) if s.contains("timeout")),
+            "expected timeout rejection, got: {timeout_res:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "timeoutSeconds = 1 must take precedence over legacy timeout = 30"
         );
     }
 }

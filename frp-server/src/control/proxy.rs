@@ -11,6 +11,23 @@ use super::{write_ctl_msg, ControlContext, ControlState};
 
 // ── FrpMessage handlers ────────────────────────────────────────────
 
+/// Remove a completed in-flight `NewProxy` hook token from `ctl`.
+pub(crate) fn remove_pending_new_proxy_cancel(
+    ctl: &mut ControlState,
+    orig_name: &str,
+    hook_id: u64,
+) {
+    let remove_entry = if let Some(list) = ctl.pending_new_proxy_cancels.get_mut(orig_name) {
+        list.retain(|(id, _)| *id != hook_id);
+        list.is_empty()
+    } else {
+        false
+    };
+    if remove_entry {
+        ctl.pending_new_proxy_cancels.remove(orig_name);
+    }
+}
+
 /// Register a new proxy and start listening on its assigned port.
 pub(crate) async fn handle_new_proxy<W: AsyncWriteExt + Unpin>(
     ctx: &mut ControlContext,
@@ -19,11 +36,40 @@ pub(crate) async fn handle_new_proxy<W: AsyncWriteExt + Unpin>(
     np: msg::NewProxy,
 ) -> Result<(), ()> {
     info!(proxy_name = %np.proxy_name, "NewProxy: received NewProxy for {}", np.proxy_name);
+    let orig_name = np.proxy_name.clone();
+    let np = match proxy_ops::run_new_proxy_plugin(np, &ctx.run_id, &ctx.state, &ctx.ctl_cancel)
+        .await
+    {
+        Ok(np) => np,
+        Err(crate::plugin::NotifyError::Rejected(reason)) => {
+            proxy_ops::notify_and_reject_new_proxy(&ctx.state, writer, &orig_name, reason, ctx.v2)
+                .await;
+            return Ok(());
+        }
+        Err(crate::plugin::NotifyError::Cancelled) => {
+            debug!(
+                proxy_name = %orig_name,
+                run_id = %ctx.run_id,
+                "NewProxy plugin hook cancelled; skipping registration and response"
+            );
+            return Ok(());
+        }
+    };
+    handle_new_proxy_post_plugin(ctx, ctl, writer, np).await
+}
+
+/// Finish `NewProxy` registration after the `new_proxy` plugin hook succeeded.
+pub(crate) async fn handle_new_proxy_post_plugin<W: AsyncWriteExt + Unpin>(
+    ctx: &mut ControlContext,
+    ctl: &mut ControlState,
+    writer: &mut W,
+    np: msg::NewProxy,
+) -> Result<(), ()> {
     let is_udp_proxy = np.proxy_type == "udp" || np.proxy_type == "sudp";
-    // np is moved into the callee — capture the name for the
-    // post-registration token insert below.
+    // np is moved into the callee — capture the post-plugin name for the
+    // post-registration token inserts below.
     let proxy_name = np.proxy_name.clone();
-    let registered = proxy_ops::handle_new_proxy(
+    let registered = proxy_ops::register_new_proxy_post_plugin(
         np,
         &ctx.run_id,
         ctx.control_id,
@@ -35,18 +81,22 @@ pub(crate) async fn handle_new_proxy<W: AsyncWriteExt + Unpin>(
         ctx.v2,
     )
     .await;
-    // Per-proxy UDP bridge cancellation (low finding 5): each UDP/SUDP
-    // proxy gets a child token of the control's udp_cancel so
-    // handle_close_proxy can cancel a wedged per-proxy bridge without
-    // waiting for control teardown. Inserted ONLY after registration
-    // succeeded — a rejected duplicate NewProxy ("already registered")
-    // must not replace the live token without cancelling it, which would
-    // sever the cancel link to a running wedged bridge (it would then
-    // linger until control teardown). A failed registration leaves no
-    // token behind at all.
-    if registered && is_udp_proxy {
-        ctl.udp_cancels
-            .insert(proxy_name, ctl.udp_cancel.child_token());
+    // Per-proxy lifecycle tokens: each registered proxy gets a `proxy_cancel`
+    // child of `ctx.ctl_cancel` (cancelling in-flight `NewUserConn` webhooks on
+    // `CloseProxy` or control exit) and, for UDP/SUDP, a `udp_cancel` child.
+    // Inserted ONLY after registration succeeded so a rejected duplicate
+    // `NewProxy` never replaces a live proxy's token.
+    if registered {
+        if let Some(old) = ctl
+            .proxy_cancels
+            .insert(proxy_name.clone(), ctx.ctl_cancel.child_token())
+        {
+            old.cancel();
+        }
+        if is_udp_proxy {
+            ctl.udp_cancels
+                .insert(proxy_name, ctl.udp_cancel.child_token());
+        }
     }
     Ok(())
 }
@@ -58,6 +108,13 @@ pub(crate) async fn handle_close_proxy<W: AsyncWriteExt + Unpin>(
     _writer: &mut W,
     cp: msg::CloseProxy,
 ) -> Result<(), ()> {
+    // Cancel any in-flight `NewProxy` plugin hooks for this name on this control
+    // so a slow webhook cannot register a zombie proxy after `CloseProxy`.
+    if let Some(pending) = ctl.pending_new_proxy_cancels.remove(&cp.proxy_name) {
+        for (_, token) in pending {
+            token.cancel();
+        }
+    }
     // Verify the proxy belongs to this client
     let owner_run_id = ctx.state.proxy_manager.get_run_id(&cp.proxy_name).await;
     if owner_run_id.as_ref() != Some(&ctx.run_id) {
@@ -68,6 +125,10 @@ pub(crate) async fn handle_close_proxy<W: AsyncWriteExt + Unpin>(
             "CloseProxy rejected: proxy belongs to different client"
         );
         return Ok(());
+    }
+    // Cancel in-flight `NewUserConn` plugin calls for this proxy immediately.
+    if let Some(cancel) = ctl.proxy_cancels.remove(&cp.proxy_name) {
+        cancel.cancel();
     }
     let info = ctx.state.proxy_manager.get(&cp.proxy_name).await;
     // TCP group proxies share one port + a shared listener across members
@@ -201,12 +262,15 @@ pub(crate) async fn handle_close_proxy<W: AsyncWriteExt + Unpin>(
     // Remove the proxy from the registry and release the counters + metrics it
     // owns ONLY when this call actually performed the removal, so a losing
     // racer against dashboard delete cannot wipe a surviving proxy's metrics.
-    match info {
+    let removed_from_registry = match info {
         Some(i) => {
             if proxy_ops::remove_proxy_and_release_client_counts(&ctx.state, &i).await {
                 ctx.state.proxy_metrics.remove(&cp.proxy_name);
                 #[cfg(feature = "dashboard")]
                 crate::metrics::prom::proxy_removed(&cp.proxy_name).await;
+                true
+            } else {
+                false
             }
         }
         None => {
@@ -214,9 +278,12 @@ pub(crate) async fn handle_close_proxy<W: AsyncWriteExt + Unpin>(
                 ctx.state.proxy_metrics.remove(&cp.proxy_name);
                 #[cfg(feature = "dashboard")]
                 crate::metrics::prom::proxy_removed(&cp.proxy_name).await;
+                true
+            } else {
+                false
             }
         }
-    }
+    };
     // Stop the shared TCP group listener when the last member closes so it
     // doesn't linger as a zombie holding the group port (remove_group cancels
     // the listener's token — same shutdown signal as `unregister_control`).
@@ -264,8 +331,9 @@ pub(crate) async fn handle_close_proxy<W: AsyncWriteExt + Unpin>(
             });
     }
     // Server plugin: close_proxy hook (fire-and-forget notify; Go CloseProxyContent
-    // `user` + `proxy_name`, plus additive `run_id`). Skip spawn when no plugins.
-    if !ctx.state.plugin_manager.is_empty() {
+    // `user` + `proxy_name`, plus additive `run_id`). Uses `state.shutdown_token`
+    // (NOT `ctl_cancel`) so `CloseProxy` survives control teardown.
+    if removed_from_registry && ctx.state.plugin_manager.has_op("close_proxy") {
         let plugin_state = ctx.state.clone();
         let pn = cp.proxy_name.clone();
         let rid = ctx.run_id.clone();
@@ -277,13 +345,14 @@ pub(crate) async fn handle_close_proxy<W: AsyncWriteExt + Unpin>(
         tokio::spawn(async move {
             let _ = plugin_state
                 .plugin_manager
-                .notify(
+                .notify_cancellable(
                     "close_proxy",
                     serde_json::json!({
                         "user": user_info,
                         "proxy_name": pn,
                         "run_id": rid,
                     }),
+                    &plugin_state.shutdown_token,
                 )
                 .await;
         });
@@ -301,10 +370,13 @@ pub(crate) async fn handle_close_proxy<W: AsyncWriteExt + Unpin>(
 /// down its proxy listener and local resources.
 pub(crate) async fn handle_write_close_proxy<W: AsyncWriteExt + Unpin>(
     ctx: &ControlContext,
-    _ctl: &mut ControlState,
+    ctl: &mut ControlState,
     writer: &mut W,
     proxy_name: String,
 ) {
+    if let Some(cancel) = ctl.proxy_cancels.remove(&proxy_name) {
+        cancel.cancel();
+    }
     debug!(
         proxy_name = %proxy_name,
         "Writing CloseProxy to client via control channel for {}",
@@ -320,6 +392,57 @@ pub(crate) async fn handle_write_close_proxy<W: AsyncWriteExt + Unpin>(
     }
 }
 
+/// Run the `ping` HTTP plugin hook under `cancel` (Go ordering: BEFORE ping auth).
+pub(crate) async fn run_ping_plugin(
+    mut ping_msg: msg::Ping,
+    run_id: &str,
+    peer: Option<std::net::SocketAddr>,
+    state: &std::sync::Arc<crate::state::AppState>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<msg::Ping, crate::plugin::NotifyError> {
+    if !state.plugin_manager.has_op("ping") {
+        return Ok(ping_msg);
+    }
+    let user_info = state.plugin_manager.user_info(run_id).unwrap_or_default();
+    let mut ping_content = match serde_json::to_value(&ping_msg) {
+        Ok(v) => v,
+        Err(e) => {
+            warn!(peer = ?peer, error = %e, "Ping plugin content serialize error for {:?}: {}", peer, e);
+            return Err(crate::plugin::NotifyError::Rejected(format!(
+                "server plugin ping content error: {e}"
+            )));
+        }
+    };
+    if let Some(obj) = ping_content.as_object_mut() {
+        obj.insert(
+            "user".into(),
+            serde_json::to_value(&user_info).unwrap_or_default(),
+        );
+        obj.insert("run_id".into(), serde_json::json!(run_id));
+        obj.insert(
+            "remote_addr".into(),
+            serde_json::json!(peer.map(|a| a.to_string()).unwrap_or_default()),
+        );
+    }
+    match state
+        .plugin_manager
+        .notify_cancellable("ping", ping_content, cancel)
+        .await?
+    {
+        Some(mutated) => match crate::plugin::apply_plugin_mutation(&ping_msg, mutated) {
+            Ok(m) => {
+                ping_msg = m;
+                Ok(ping_msg)
+            }
+            Err(e) => {
+                warn!(peer = ?peer, error = %e, "Ping plugin returned invalid content from {:?}: {}", peer, e);
+                Err(crate::plugin::NotifyError::Rejected(e))
+            }
+        },
+        None => Ok(ping_msg),
+    }
+}
+
 /// Handle a Ping from the frpc client: validate auth, update last_ping, send Pong.
 pub(crate) async fn handle_ping<W: AsyncWriteExt + Unpin>(
     ctx: &mut ControlContext,
@@ -327,83 +450,44 @@ pub(crate) async fn handle_ping<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     ping_msg: msg::Ping,
 ) -> Result<(), ()> {
-    // Go parity (server/control.go handlePing): the Ping plugin hook runs
-    // BEFORE ping auth verification. A plugin may reject the ping (Pong
-    // with an error, lastPing NOT updated — the control stays up, Go
-    // tolerates a failed ping) or mutate it (the mutation feeds
-    // VerifyPing below).
-    let mut ping_msg = ping_msg;
-    if !ctx.state.plugin_manager.is_empty() {
-        // Go pkg/plugin/server/types.go PingContent: `user` object + the
-        // flat Ping msg (privilege_key, timestamp); `run_id`/`remote_addr`
-        // stay as frp-rs extras (additive).
-        let user_info = ctx
-            .state
-            .plugin_manager
-            .user_info(&ctx.run_id)
-            .unwrap_or_default();
-        let mut ping_content = match serde_json::to_value(&ping_msg) {
-            Ok(v) => v,
-            Err(e) => {
-                warn!(peer = ?ctx.peer, error = %e, "Ping plugin content serialize error for {:?}: {}", ctx.peer, e);
-                let pong = FrpMessage::Pong(msg::Pong {
-                    error: Some(proxy_ops::err_msg(
-                        ctx.state.detailed_errors_to_client,
-                        format!("server plugin ping content error: {e}"),
-                        "invalid ping",
-                    )),
-                });
-                let _ = write_ctl_msg(writer, &pong, ctx.v2).await;
-                return Ok(());
-            }
-        };
-        if let Some(obj) = ping_content.as_object_mut() {
-            obj.insert(
-                "user".into(),
-                serde_json::to_value(&user_info).unwrap_or_default(),
-            );
-            obj.insert("run_id".into(), serde_json::json!(ctx.run_id));
-            obj.insert(
-                "remote_addr".into(),
-                serde_json::json!(ctx.peer.map(|a| a.to_string()).unwrap_or_default()),
-            );
+    let ping_msg = match run_ping_plugin(
+        ping_msg,
+        &ctx.run_id,
+        ctx.peer,
+        &ctx.state,
+        &ctx.ctl_cancel,
+    )
+    .await
+    {
+        Ok(m) => m,
+        Err(crate::plugin::NotifyError::Rejected(reason)) => {
+            warn!(peer = ?ctx.peer, reason = %reason, "Ping rejected by server plugin from {:?}: {}", ctx.peer, reason);
+            let pong = FrpMessage::Pong(msg::Pong {
+                error: Some(proxy_ops::err_msg(
+                    ctx.state.detailed_errors_to_client,
+                    reason,
+                    "invalid ping",
+                )),
+            });
+            let _ = write_ctl_msg(writer, &pong, ctx.v2).await;
+            return Ok(());
         }
-        match ctx.state.plugin_manager.notify("ping", ping_content).await {
-            Err(reason) => {
-                warn!(peer = ?ctx.peer, reason = %reason, "Ping rejected by server plugin from {:?}: {}", ctx.peer, reason);
-                let pong = FrpMessage::Pong(msg::Pong {
-                    error: Some(proxy_ops::err_msg(
-                        ctx.state.detailed_errors_to_client,
-                        reason,
-                        "invalid ping",
-                    )),
-                });
-                let _ = write_ctl_msg(writer, &pong, ctx.v2).await;
-                return Ok(());
-            }
-            Ok(Some(mutated)) => {
-                // Go handleMutableContent: the plugin's returned content
-                // replaces the typed Ping before VerifyPing. Fail closed on
-                // invalid content.
-                match crate::plugin::apply_plugin_mutation(&ping_msg, mutated) {
-                    Ok(m) => ping_msg = m,
-                    Err(e) => {
-                        warn!(peer = ?ctx.peer, error = %e, "Ping plugin returned invalid content from {:?}: {}", ctx.peer, e);
-                        let pong = FrpMessage::Pong(msg::Pong {
-                            error: Some(proxy_ops::err_msg(
-                                ctx.state.detailed_errors_to_client,
-                                e,
-                                "invalid ping",
-                            )),
-                        });
-                        let _ = write_ctl_msg(writer, &pong, ctx.v2).await;
-                        return Ok(());
-                    }
-                }
-            }
-            Ok(None) => {}
+        Err(crate::plugin::NotifyError::Cancelled) => {
+            debug!(run_id = %ctx.run_id, "Ping plugin hook cancelled; skipping Pong");
+            return Ok(());
         }
-    }
+    };
+    handle_ping_post_plugin(ctx, ctl, writer, ping_msg).await
+}
+
+/// Finish `Ping` auth verification, `last_ping` update, and `Pong` write after
+/// the `ping` plugin hook succeeded.
+pub(crate) async fn handle_ping_post_plugin<W: AsyncWriteExt + Unpin>(
+    ctx: &mut ControlContext,
+    ctl: &mut ControlState,
+    writer: &mut W,
+    ping_msg: msg::Ping,
+) -> Result<(), ()> {
     // Validate ping auth (Go frp v0.69.1 compat).
     // Only validate when "HeartBeats" is in additional_auth_scopes.
     let requires_ping_auth = ctx
@@ -486,15 +570,34 @@ pub(crate) async fn cleanup<W: AsyncWriteExt + Unpin>(
     ctl: &mut ControlState,
     _writer: &mut W,
 ) {
-    // Capture proxy names belonging to this client BEFORE any cleanup.
-    // During supersession, the new handler may have already registered
-    // proxies under the same run_id — we must only remove proxies that
-    // existed when THIS handler started shutting down.
+    // Capture proxy names and `user_info` BEFORE `unregister_control` runs:
+    // `unregister_control` removes the control's plugin `user_info` record,
+    // and during supersession the new handler may have already registered
+    // proxies under the same run_id.
     let proxy_names: Vec<String> = ctx
         .state
         .proxy_manager
         .list_client_proxy_names(&ctx.run_id)
         .await;
+    let has_close_proxy_plugin = ctx.state.plugin_manager.has_op("close_proxy");
+    let user_info = if has_close_proxy_plugin {
+        ctx.state
+            .plugin_manager
+            .user_info(&ctx.run_id)
+            .unwrap_or_default()
+    } else {
+        crate::plugin::UserInfo::default()
+    };
+
+    ctx.ctl_cancel.cancel();
+    for (_, cancel) in ctl.proxy_cancels.drain() {
+        cancel.cancel();
+    }
+    for (_, pending) in ctl.pending_new_proxy_cancels.drain() {
+        for (_, cancel) in pending {
+            cancel.cancel();
+        }
+    }
 
     for (_, handle) in ctl.listener_handles.drain() {
         handle.abort();
@@ -582,6 +685,29 @@ pub(crate) async fn cleanup<W: AsyncWriteExt + Unpin>(
             if removed.proxy_type == "https" {
                 ctx.state.dec_https_proxy_count();
             }
+            // Go #5696: fire `CloseProxy` on control disconnect for every proxy
+            // actually torn down by this control generation, under
+            // `state.shutdown_token` so it survives control teardown.
+            if has_close_proxy_plugin {
+                let plugin_state = ctx.state.clone();
+                let pn = removed.name.clone();
+                let rid = ctx.run_id.clone();
+                let ui = user_info.clone();
+                tokio::spawn(async move {
+                    let _ = plugin_state
+                        .plugin_manager
+                        .notify_cancellable(
+                            "close_proxy",
+                            serde_json::json!({
+                                "user": ui,
+                                "proxy_name": pn,
+                                "run_id": rid,
+                            }),
+                            &plugin_state.shutdown_token,
+                        )
+                        .await;
+                });
+            }
         }
     }
     info!(run_id = %ctx.run_id, "Control connection {} removed", ctx.run_id);
@@ -638,6 +764,7 @@ mod tests {
             peer: None,
             authenticated_user: String::new(),
             udp_packet_codec: String::new(),
+            ctl_cancel: tokio_util::sync::CancellationToken::new(),
             _run_mu_guard: run_mu_guard,
         };
         let (retry_tx, retry_rx) = tokio::sync::mpsc::channel(64);
@@ -646,6 +773,9 @@ mod tests {
             shutdown_done: None,
             udp_cancel: tokio_util::sync::CancellationToken::new(),
             udp_cancels: HashMap::new(),
+            proxy_cancels: HashMap::new(),
+            pending_new_proxy_cancels: HashMap::new(),
+            next_hook_id: 0,
             bridge_cancel: tokio_util::sync::CancellationToken::new(),
             work_pool: std::collections::VecDeque::new(),
             pending_requests: std::collections::VecDeque::new(),
@@ -716,6 +846,7 @@ mod tests {
             peer: None,
             authenticated_user: String::new(),
             udp_packet_codec: String::new(),
+            ctl_cancel: tokio_util::sync::CancellationToken::new(),
             _run_mu_guard: run_mu_guard,
         };
         let (retry_tx, retry_rx) = tokio::sync::mpsc::channel(64);
@@ -724,6 +855,9 @@ mod tests {
             shutdown_done: None,
             udp_cancel: tokio_util::sync::CancellationToken::new(),
             udp_cancels: HashMap::new(),
+            proxy_cancels: HashMap::new(),
+            pending_new_proxy_cancels: HashMap::new(),
+            next_hook_id: 0,
             bridge_cancel: tokio_util::sync::CancellationToken::new(),
             work_pool: std::collections::VecDeque::new(),
             pending_requests: std::collections::VecDeque::new(),
@@ -797,6 +931,7 @@ mod tests {
             peer: None,
             authenticated_user: String::new(),
             udp_packet_codec: String::new(),
+            ctl_cancel: tokio_util::sync::CancellationToken::new(),
             _run_mu_guard: run_mu_guard,
         };
         let (retry_tx, retry_rx) = tokio::sync::mpsc::channel(64);
@@ -805,6 +940,9 @@ mod tests {
             shutdown_done: None,
             udp_cancel: tokio_util::sync::CancellationToken::new(),
             udp_cancels: HashMap::new(),
+            proxy_cancels: HashMap::new(),
+            pending_new_proxy_cancels: HashMap::new(),
+            next_hook_id: 0,
             bridge_cancel: tokio_util::sync::CancellationToken::new(),
             work_pool: std::collections::VecDeque::new(),
             pending_requests: std::collections::VecDeque::new(),
@@ -898,6 +1036,7 @@ mod tests {
             peer: None,
             authenticated_user: String::new(),
             udp_packet_codec: String::new(),
+            ctl_cancel: tokio_util::sync::CancellationToken::new(),
             _run_mu_guard: run_mu_guard,
         };
         let (retry_tx, retry_rx) = tokio::sync::mpsc::channel(64);
@@ -906,6 +1045,9 @@ mod tests {
             shutdown_done: None,
             udp_cancel: tokio_util::sync::CancellationToken::new(),
             udp_cancels: HashMap::new(),
+            proxy_cancels: HashMap::new(),
+            pending_new_proxy_cancels: HashMap::new(),
+            next_hook_id: 0,
             bridge_cancel: tokio_util::sync::CancellationToken::new(),
             work_pool: std::collections::VecDeque::new(),
             pending_requests: std::collections::VecDeque::new(),

@@ -1507,6 +1507,7 @@ mod vnet_route_tests {
                 udp_packet_codec: String::new(),
                 wire_v2: false,
                 superseded: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                ctl_cancel: tokio_util::sync::CancellationToken::new(),
             },
         );
         rx
@@ -1532,6 +1533,7 @@ mod vnet_route_tests {
             peer: None,
             authenticated_user: String::new(),
             udp_packet_codec: String::new(),
+            ctl_cancel: tokio_util::sync::CancellationToken::new(),
             _run_mu_guard: run_mu_guard,
         };
         let (retry_tx, retry_rx) = tokio::sync::mpsc::channel(64);
@@ -1540,6 +1542,9 @@ mod vnet_route_tests {
             shutdown_done: None,
             udp_cancel: tokio_util::sync::CancellationToken::new(),
             udp_cancels: HashMap::new(),
+            proxy_cancels: HashMap::new(),
+            pending_new_proxy_cancels: HashMap::new(),
+            next_hook_id: 0,
             bridge_cancel: tokio_util::sync::CancellationToken::new(),
             work_pool: VecDeque::new(),
             pending_requests: VecDeque::new(),
@@ -2303,6 +2308,7 @@ mod sid_pool_tests {
             peer: None,
             authenticated_user: String::new(),
             udp_packet_codec: String::new(),
+            ctl_cancel: tokio_util::sync::CancellationToken::new(),
             _run_mu_guard: run_mu_guard,
         };
         let (retry_tx, retry_rx) = mpsc::channel(64);
@@ -2311,6 +2317,9 @@ mod sid_pool_tests {
             shutdown_done: None,
             udp_cancel: tokio_util::sync::CancellationToken::new(),
             udp_cancels: HashMap::new(),
+            proxy_cancels: HashMap::new(),
+            pending_new_proxy_cancels: HashMap::new(),
+            next_hook_id: 0,
             bridge_cancel: tokio_util::sync::CancellationToken::new(),
             work_pool: VecDeque::new(),
             pending_requests: VecDeque::new(),

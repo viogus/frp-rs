@@ -467,6 +467,8 @@ pub(super) const HTTP_PLUGIN_KNOWN_KEYS: &[&str] = &[
     "ops",
     "path",
     "timeout",
+    "timeoutSeconds",
+    "timeout_seconds",
     "tlsVerify",
     "tls_verify",
     "url",

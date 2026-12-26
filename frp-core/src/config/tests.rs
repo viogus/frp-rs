@@ -17067,3 +17067,95 @@ fn normalization_consumes(
     // the deliberate no-ops are lowercase keys, which this loop never inspects.
     true
 }
+
+#[test]
+fn http_plugin_timeout_seconds_defaults_30_validates_negative_and_keeps_legacy_timeout() {
+    use std::io::Write;
+
+    let load_strict = |body: &str| {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        f.write_all(body.as_bytes()).unwrap();
+        load_server_config(f.path().to_str().unwrap(), true)
+    };
+
+    // 1. Strict mode accepts `timeoutSeconds = 15` and completes to 15s.
+    let cfg = load_strict(
+        r#"bindPort = 7000
+[[httpPlugins]]
+name = "hook-explicit"
+addr = "127.0.0.1:4000"
+path = "/handler"
+ops = ["Login"]
+timeoutSeconds = 15
+"#,
+    )
+    .expect("strict mode must accept timeoutSeconds = 15");
+    assert_eq!(cfg.http_plugins[0].timeout_seconds, Some(15));
+    assert_eq!(cfg.http_plugins[0].timeout, 15);
+    assert_eq!(cfg.http_plugins[0].effective_timeout_secs(), 15);
+
+    // 2. `timeoutSeconds = 0` completes to 30s (Go EmptyOr default).
+    let cfg = load_strict(
+        r#"bindPort = 7000
+[[httpPlugins]]
+name = "hook-zero"
+addr = "127.0.0.1:4000"
+path = "/handler"
+ops = ["Login"]
+timeoutSeconds = 0
+"#,
+    )
+    .expect("strict mode must accept timeoutSeconds = 0");
+    assert_eq!(cfg.http_plugins[0].timeout_seconds, Some(30));
+    assert_eq!(cfg.http_plugins[0].timeout, 30);
+    assert_eq!(cfg.http_plugins[0].effective_timeout_secs(), 30);
+
+    // 3. Omitted timeout completes to 30s.
+    let cfg = load_strict(
+        r#"bindPort = 7000
+[[httpPlugins]]
+name = "hook-omitted"
+addr = "127.0.0.1:4000"
+path = "/handler"
+ops = ["Login"]
+"#,
+    )
+    .expect("omitted timeout must load");
+    assert_eq!(cfg.http_plugins[0].timeout_seconds, Some(30));
+    assert_eq!(cfg.http_plugins[0].timeout, 30);
+    assert_eq!(cfg.http_plugins[0].effective_timeout_secs(), 30);
+
+    // 4. Legacy `timeout = 4` (with `timeoutSeconds` omitted) completes to 4s.
+    let cfg = load_strict(
+        r#"bindPort = 7000
+[[httpPlugins]]
+name = "hook-legacy"
+addr = "127.0.0.1:4000"
+path = "/handler"
+ops = ["Login"]
+timeout = 4
+"#,
+    )
+    .expect("legacy timeout = 4 must remain supported in strict mode");
+    assert_eq!(cfg.http_plugins[0].timeout_seconds, Some(4));
+    assert_eq!(cfg.http_plugins[0].timeout, 4);
+    assert_eq!(cfg.http_plugins[0].effective_timeout_secs(), 4);
+
+    // 5. `timeoutSeconds = -1` fails validation with Go's exact error message.
+    let err = load_strict(
+        r#"bindPort = 7000
+[[httpPlugins]]
+name = "hook-neg"
+addr = "127.0.0.1:4000"
+path = "/handler"
+ops = ["Login"]
+timeoutSeconds = -1
+"#,
+    )
+    .expect_err("negative timeoutSeconds must fail validation")
+    .to_string();
+    assert!(
+        err.contains("invalid httpPlugins[0].timeoutSeconds, must be non-negative"),
+        "expected Go validation error, got: {err}"
+    );
+}

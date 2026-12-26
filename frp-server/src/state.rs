@@ -477,6 +477,11 @@ pub struct ControlTx {
     /// so cleanup (registrations, bridges, conn_semaphore) runs at wedge-end
     /// instead of after the heartbeat timeout (round-7 review finding).
     pub superseded: Arc<AtomicBool>,
+    /// Control-session lifecycle cancellation token (child of
+    /// `AppState::shutdown_token`). Cancelled on control disconnect or
+    /// supersession to abort in-flight `NewProxy`, `Ping`, `NewWorkConn`,
+    /// and child per-proxy `NewUserConn` HTTP plugin webhooks.
+    pub ctl_cancel: CancellationToken,
 }
 
 /// Hot-reloadable server configuration subset, updated atomically on SIGUSR1.

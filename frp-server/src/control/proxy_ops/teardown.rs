@@ -57,6 +57,7 @@ pub(crate) async fn unregister_control(
         };
         match removed {
             Some((_, removed)) => {
+                removed.ctl_cancel.cancel();
                 // Mark the client offline in the registry, generation-aware.
                 state
                     .client_registry

@@ -125,6 +125,7 @@ fn plugin_cfg(port: u16, ops: Vec<&str>) -> HttpPluginConfig {
         addr: format!("http://127.0.0.1:{port}"),
         path: "/handler".to_string(),
         ops: ops.into_iter().map(String::from).collect(),
+        timeout_seconds: None,
         timeout: 3,
         enable_control: true,
         tls_verify: true,

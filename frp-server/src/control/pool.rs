@@ -756,6 +756,113 @@ pub(crate) async fn handle_new_work_conn<W: AsyncWriteExt + Unpin>(
     Ok(())
 }
 
+/// Pre-validated user or visitor connection ready for off-loop `NewUserConn`
+/// HTTP plugin execution under its per-proxy `proxy_cancel` token.
+pub(crate) struct PreparedUserConn {
+    pub(crate) proxy_name: String,
+    pub(crate) user_conn: IoStream,
+    pub(crate) pre_read: Vec<u8>,
+    pub(crate) use_encryption: bool,
+    pub(crate) use_compression: bool,
+    pub(crate) visitor_use_encryption: bool,
+    pub(crate) visitor_use_compression: bool,
+    pub(crate) visitor_v2: bool,
+    pub(crate) visitor_udp_packet_codec: String,
+    pub(crate) user_conn_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    pub(crate) proxy_info: Option<Arc<ProxyInfo>>,
+    pub(crate) request_is_connect: bool,
+    pub(crate) proxy_cancel: tokio_util::sync::CancellationToken,
+    pub(crate) user_content: serde_json::Value,
+}
+
+impl PreparedUserConn {
+    pub(crate) fn into_pending_request(self, created_at: Instant) -> PendingRequest {
+        PendingRequest {
+            proxy_name: self.proxy_name,
+            user_conn: self.user_conn,
+            pre_read: self.pre_read,
+            use_encryption: self.use_encryption,
+            use_compression: self.use_compression,
+            visitor_use_encryption: self.visitor_use_encryption,
+            visitor_use_compression: self.visitor_use_compression,
+            visitor_v2: self.visitor_v2,
+            visitor_udp_packet_codec: self.visitor_udp_packet_codec,
+            created_at,
+            user_conn_permit: self.user_conn_permit,
+            proxy_info: self.proxy_info,
+            request_is_connect: self.request_is_connect,
+            retry_count: 0,
+        }
+    }
+}
+
+/// Prepare a `VisitorConn` for off-loop `NewUserConn` plugin validation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn prepare_visitor_conn(
+    ctx: &ControlContext,
+    ctl: &mut ControlState,
+    proxy_name: String,
+    visitor_conn: IoStream,
+    visitor_use_encryption: bool,
+    visitor_use_compression: bool,
+    visitor_v2: bool,
+    visitor_udp_packet_codec: String,
+) -> Option<PreparedUserConn> {
+    let proxy_info = ctx.state.proxy_manager.get(&proxy_name).await;
+    if !proxy_info
+        .as_ref()
+        .is_some_and(|p| matches!(p.proxy_type.as_str(), "stcp" | "xtcp" | "sudp"))
+    {
+        warn!(
+            proxy_name = %proxy_name,
+            run_id = %ctx.run_id,
+            "Ignoring VisitorConn for missing or non-visitor proxy '{}'",
+            proxy_name
+        );
+        return None;
+    }
+    let proxy_cancel = ctl
+        .proxy_cancels
+        .get(&proxy_name)
+        .cloned()
+        .unwrap_or_else(|| ctx.ctl_cancel.clone());
+    if proxy_cancel.is_cancelled() {
+        return None;
+    }
+    let (enc, comp, proxy_type) = proxy_info
+        .as_ref()
+        .map(|p| (p.use_encryption, p.use_compression, p.proxy_type.clone()))
+        .unwrap_or((false, false, String::new()));
+    let user_info = ctx
+        .state
+        .plugin_manager
+        .user_info(&ctx.run_id)
+        .unwrap_or_default();
+    let user_content = serde_json::json!({
+        "user": user_info,
+        "proxy_name": proxy_name,
+        "proxy_type": proxy_type,
+        "remote_addr": visitor_conn.peer_addr().map(|a| a.to_string()),
+        "run_id": ctx.run_id,
+    });
+    Some(PreparedUserConn {
+        proxy_name,
+        user_conn: visitor_conn,
+        pre_read: Vec::new(),
+        use_encryption: enc,
+        use_compression: comp,
+        visitor_use_encryption,
+        visitor_use_compression,
+        visitor_v2,
+        visitor_udp_packet_codec,
+        user_conn_permit: None,
+        proxy_info,
+        request_is_connect: false,
+        proxy_cancel,
+        user_content,
+    })
+}
+
 /// Handle a visitor connection for STCP (secret TCP) proxy.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_visitor_conn<W: AsyncWriteExt + Unpin>(
@@ -769,43 +876,47 @@ pub(crate) async fn handle_visitor_conn<W: AsyncWriteExt + Unpin>(
     visitor_v2: bool,
     visitor_udp_packet_codec: String,
 ) -> Result<(), ()> {
-    // NewUserConn plugin hook — control-enabled plugins can reject.
-    // Skip payload construction when no plugins are configured (the
-    // default) — every user conn used to build a full json! Value
-    // just for the notify loop.
-    if !ctx.state.plugin_manager.is_empty() {
-        // Go pkg/plugin/server/types.go NewUserConnContent: `user` object
-        // + proxy_name + proxy_type + remote_addr (server/proxy/proxy.go:275).
-        // Go discards the plugin's returned content here too (the call is
-        // `_, err := ...`), so notify-only matches Go.
-        let user_info = ctx
+    if ctx.state.plugin_manager.has_op("new_user_conn") {
+        let Some(mut prepared) = prepare_visitor_conn(
+            ctx,
+            ctl,
+            proxy_name,
+            visitor_conn,
+            visitor_use_encryption,
+            visitor_use_compression,
+            visitor_v2,
+            visitor_udp_packet_codec,
+        )
+        .await
+        else {
+            return Ok(());
+        };
+        let user_content = std::mem::take(&mut prepared.user_content);
+        if let Err(err) = ctx
             .state
             .plugin_manager
-            .user_info(&ctx.run_id)
-            .unwrap_or_default();
-        let proxy_type = ctx
-            .state
-            .proxy_manager
-            .get(&proxy_name)
-            .await
-            .map(|p| p.proxy_type.clone())
-            .unwrap_or_default();
-        let user_content = serde_json::json!({
-            "user": user_info,
-            "proxy_name": proxy_name,
-            "proxy_type": proxy_type,
-            "remote_addr": visitor_conn.peer_addr().map(|a| a.to_string()),
-            "run_id": ctx.run_id,
-        });
-        if let Err(reason) = ctx
-            .state
-            .plugin_manager
-            .notify("new_user_conn", user_content)
+            .notify_cancellable("new_user_conn", user_content, &prepared.proxy_cancel)
             .await
         {
-            debug!(proxy_name = %proxy_name, reason = %reason, "NewUserConn plugin hook rejected (VisitorConn): {}", reason);
+            debug!(
+                proxy_name = %prepared.proxy_name,
+                error = ?err,
+                "NewUserConn plugin hook did not admit VisitorConn"
+            );
             return Ok(());
         }
+        if prepared.proxy_cancel.is_cancelled() {
+            return Ok(());
+        }
+        return assign_or_queue(
+            ctx,
+            ctl,
+            writer,
+            prepared.into_pending_request(Instant::now()),
+            ctl.bridge_cancel.clone(),
+            Some(ctl.retry_tx.clone()),
+        )
+        .await;
     }
     debug!(proxy_name = %proxy_name, run_id = %ctx.run_id, "STCP visitor conn for proxy {} on run_id {}", proxy_name, ctx.run_id);
     // Fetch proxy metadata once and carry it in the request — the bridge
@@ -880,6 +991,188 @@ pub(crate) async fn handle_visitor_conn<W: AsyncWriteExt + Unpin>(
 /// group members forever (manager-level round-robin counter) when the group
 /// spans run_ids without a group_key, pinning both controls and never
 /// bridging the conn.
+/// Resolve TCP group load balancing (including cross-`run_id` forwarding),
+/// acquire the per-proxy user-conn permit, and build a [`PreparedUserConn`]
+/// ready for off-loop `NewUserConn` HTTP plugin validation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn prepare_proxy_user_conn(
+    ctx: &ControlContext,
+    ctl: &mut ControlState,
+    proxy_name: String,
+    user_conn: IoStream,
+    pre_read: Vec<u8>,
+    forwarded_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    group_selected: bool,
+    request_is_connect: bool,
+) -> Option<PreparedUserConn> {
+    let (target_proxy, target_run_id, orig_info) =
+        select_proxy_user_conn_backend(ctx, &proxy_name, group_selected).await;
+    if target_run_id != ctx.run_id {
+        forward_cross_run_id_user_conn(
+            ctx,
+            &target_proxy,
+            &target_run_id,
+            user_conn,
+            pre_read,
+            request_is_connect,
+        )
+        .await;
+        return None;
+    }
+    let proxy_info = if target_proxy == proxy_name {
+        orig_info
+    } else {
+        ctx.state.proxy_manager.get(&target_proxy).await
+    };
+    proxy_info.as_ref()?;
+    let proxy_cancel = ctl
+        .proxy_cancels
+        .get(&target_proxy)
+        .cloned()
+        .unwrap_or_else(|| ctx.ctl_cancel.clone());
+    if proxy_cancel.is_cancelled() {
+        return None;
+    }
+    let user_conn_permit = match forwarded_permit {
+        Some(permit) => Some(permit),
+        None => match proxy_info.as_ref().and_then(|p| p.user_conn_sem.clone()) {
+            Some(sem) => match sem.try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    debug!(proxy_name = %target_proxy, "Proxy '{}' at user-conn cap, dropping connection", target_proxy);
+                    return None;
+                }
+            },
+            None => None,
+        },
+    };
+    let (enc, comp, proxy_type) = proxy_info
+        .as_ref()
+        .map(|p| (p.use_encryption, p.use_compression, p.proxy_type.clone()))
+        .unwrap_or((false, false, String::new()));
+    let user_info = ctx
+        .state
+        .plugin_manager
+        .user_info(&ctx.run_id)
+        .unwrap_or_default();
+    let user_content = serde_json::json!({
+        "user": user_info,
+        "proxy_name": target_proxy,
+        "proxy_type": proxy_type,
+        "remote_addr": user_conn.peer_addr().map(|a| a.to_string()),
+        "run_id": ctx.run_id,
+    });
+    Some(PreparedUserConn {
+        proxy_name: target_proxy,
+        user_conn,
+        pre_read,
+        use_encryption: enc,
+        use_compression: comp,
+        visitor_use_encryption: false,
+        visitor_use_compression: false,
+        visitor_v2: false,
+        visitor_udp_packet_codec: String::new(),
+        user_conn_permit,
+        proxy_info,
+        request_is_connect,
+        proxy_cancel,
+        user_content,
+    })
+}
+
+async fn select_proxy_user_conn_backend(
+    ctx: &ControlContext,
+    proxy_name: &str,
+    group_selected: bool,
+) -> (String, String, Option<Arc<ProxyInfo>>) {
+    let p = ctx.state.proxy_manager.get(proxy_name).await;
+    if group_selected {
+        return (proxy_name.to_string(), ctx.run_id.clone(), p);
+    }
+    let group = p
+        .as_ref()
+        .filter(|p| p.proxy_type == "tcp")
+        .and_then(|p| p.group.clone())
+        .filter(|g| !g.is_empty());
+    let group_key = p
+        .as_ref()
+        .and_then(|p| p.group_key.clone())
+        .unwrap_or_default();
+    if let Some(ref group_name) = group {
+        if let Some((backend, backend_run_id)) = ctx
+            .state
+            .proxy_manager
+            .select_group_backend_with_run_id(group_name, &group_key)
+            .await
+        {
+            info!(proxy_name = %proxy_name, backend = %backend, backend_run_id = %backend_run_id, "Group LB: {} -> backend {} (run_id {})", proxy_name, backend, backend_run_id);
+            return (backend, backend_run_id, p);
+        }
+    }
+    (proxy_name.to_string(), ctx.run_id.clone(), p)
+}
+
+async fn forward_cross_run_id_user_conn(
+    ctx: &ControlContext,
+    target_proxy: &str,
+    target_run_id: &str,
+    user_conn: IoStream,
+    pre_read: Vec<u8>,
+    request_is_connect: bool,
+) {
+    let forwarded_permit = match ctx.state.proxy_manager.get(target_proxy).await {
+        Some(p) => match p.user_conn_sem.clone() {
+            Some(sem) => match sem.try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    debug!(proxy_name = %target_proxy, "Group backend '{}' at user-conn cap, dropping connection", target_proxy);
+                    return;
+                }
+            },
+            None => None,
+        },
+        None => None,
+    };
+    let ctl_tx = ctx
+        .state
+        .run_id_to_ctl_tx
+        .get(target_run_id)
+        .map(|v| v.tx.clone());
+    if let Some(ctl) = ctl_tx {
+        match ctl.try_send(InternalMsg::ProxyUserConn {
+            proxy_name: target_proxy.to_string(),
+            user_conn,
+            pre_read,
+            user_conn_permit: forwarded_permit,
+            group_selected: true,
+            request_is_connect,
+        }) {
+            Ok(()) => {
+                ctx.state
+                    .proxy_manager
+                    .report_backend_success(target_proxy)
+                    .await;
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                debug!(target_run_id = %target_run_id, "Group backend channel full (overloaded), dropping connection");
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                ctx.state
+                    .proxy_manager
+                    .report_backend_failure(target_proxy)
+                    .await;
+                debug!(target_run_id = %target_run_id, "Group backend handler closed, dropping connection");
+            }
+        }
+    } else {
+        ctx.state
+            .proxy_manager
+            .report_backend_failure(target_proxy)
+            .await;
+        warn!(target_run_id = %target_run_id, target_proxy = %target_proxy, "Group backend run_id {} not found for proxy {}", target_run_id, target_proxy);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_proxy_user_conn<W: AsyncWriteExt + Unpin>(
     ctx: &mut ControlContext,
@@ -892,186 +1185,62 @@ pub(crate) async fn handle_proxy_user_conn<W: AsyncWriteExt + Unpin>(
     group_selected: bool,
     request_is_connect: bool,
 ) -> Result<(), ()> {
-    // NewUserConn plugin hook — control-enabled plugins can reject.
-    // Skip payload construction when no plugins are configured (the
-    // default) — every user conn used to build a full json! Value
-    // just for the notify loop.
-    if !ctx.state.plugin_manager.is_empty() {
-        // Go pkg/plugin/server/types.go NewUserConnContent: `user` object
-        // + proxy_name + proxy_type + remote_addr (server/proxy/proxy.go:275).
-        // Go discards the plugin's returned content here too (the call is
-        // `_, err := ...`), so notify-only matches Go.
-        let user_info = ctx
+    if ctx.state.plugin_manager.has_op("new_user_conn") {
+        let Some(mut prepared) = prepare_proxy_user_conn(
+            ctx,
+            ctl,
+            proxy_name,
+            user_conn,
+            pre_read,
+            forwarded_permit,
+            group_selected,
+            request_is_connect,
+        )
+        .await
+        else {
+            return Ok(());
+        };
+        let user_content = std::mem::take(&mut prepared.user_content);
+        if let Err(err) = ctx
             .state
             .plugin_manager
-            .user_info(&ctx.run_id)
-            .unwrap_or_default();
-        let proxy_type = ctx
-            .state
-            .proxy_manager
-            .get(&proxy_name)
-            .await
-            .map(|p| p.proxy_type.clone())
-            .unwrap_or_default();
-        let user_content = serde_json::json!({
-            "user": user_info,
-            "proxy_name": proxy_name,
-            "proxy_type": proxy_type,
-            "remote_addr": user_conn.peer_addr().map(|a| a.to_string()),
-            "run_id": ctx.run_id,
-        });
-        if let Err(reason) = ctx
-            .state
-            .plugin_manager
-            .notify("new_user_conn", user_content)
+            .notify_cancellable("new_user_conn", user_content, &prepared.proxy_cancel)
             .await
         {
-            debug!(proxy_name = %proxy_name, reason = %reason, "NewUserConn plugin hook rejected (ProxyUserConn): {}", reason);
+            debug!(
+                proxy_name = %prepared.proxy_name,
+                error = ?err,
+                "NewUserConn plugin hook did not admit ProxyUserConn"
+            );
             return Ok(());
         }
+        if prepared.proxy_cancel.is_cancelled() {
+            return Ok(());
+        }
+        return assign_or_queue(
+            ctx,
+            ctl,
+            writer,
+            prepared.into_pending_request(Instant::now()),
+            ctl.bridge_cancel.clone(),
+            Some(ctl.retry_tx.clone()),
+        )
+        .await;
     }
     debug!(proxy_name = %proxy_name, run_id = %ctx.run_id, "User conn for proxy {} on run_id {}", proxy_name, ctx.run_id);
-    // Group load balancing: if proxy belongs to a group,
-    // select a backend (possibly on a different run_id). The fetched
-    // metadata is retained and carried into the pending request when the
-    // backend is this same proxy, so the bridge never re-locks the map.
-    let (target_proxy, target_run_id, orig_info) = {
-        let p = ctx.state.proxy_manager.get(&proxy_name).await;
-        if group_selected {
-            // The forwarder (TCP group shared listener / M5 cross-run_id
-            // path) already selected this backend and routed the message
-            // to its run_id. Re-running selection here would bounce the
-            // conn between members forever — the shared round-robin
-            // counter makes every hop pick the next member, so a
-            // 2+-member cross-run_id group without group_key never
-            // settles (pre-existing livelock fix). Route directly.
-            (proxy_name.clone(), ctx.run_id.clone(), p)
-        } else {
-            // Group LB applies ONLY to TCP groups (shared listener
-            // dispatch). HTTP/HTTPS group members are selected by the vhost
-            // router (Go HTTPGroup.chooseEndpoint) before the conn reaches
-            // here — the incoming proxy_name already IS the chosen member,
-            // so re-running selection would bounce the conn between
-            // members (and the vhost route stays on the first member's
-            // control, which is not necessarily the selected member's).
-            let group = p
-                .as_ref()
-                .filter(|p| p.proxy_type == "tcp")
-                .and_then(|p| p.group.clone())
-                .filter(|g| !g.is_empty());
-            let group_key = p
-                .as_ref()
-                .and_then(|p| p.group_key.clone())
-                .unwrap_or_default();
-            if let Some(ref group_name) = group {
-                if let Some((backend, backend_run_id)) = ctx
-                    .state
-                    .proxy_manager
-                    .select_group_backend_with_run_id(group_name, &group_key)
-                    .await
-                {
-                    info!(proxy_name = %proxy_name, backend = %backend, backend_run_id = %backend_run_id, "Group LB: {} -> backend {} (run_id {})", proxy_name, backend, backend_run_id);
-                    (backend, backend_run_id, p)
-                } else {
-                    (proxy_name.clone(), ctx.run_id.clone(), p)
-                }
-            } else {
-                (proxy_name.clone(), ctx.run_id.clone(), p)
-            }
-        }
-    };
-    // If backend is on a different run_id, forward to that handler
+    let (target_proxy, target_run_id, orig_info) =
+        select_proxy_user_conn_backend(ctx, &proxy_name, group_selected).await;
     if target_run_id != ctx.run_id {
-        // Audit M5: acquire the BACKEND's user-conn permit BEFORE the
-        // try_send. Without this, a flood of group-LB conns to an at-cap/
-        // slow backend queues raw sockets (each holding an fd) in the
-        // shared 1024-slot internal_rx channel before the backend's own
-        // permit check rejects them — starving that control's other
-        // internal traffic. The permit crosses the message boundary and
-        // the backend handler consumes it instead of re-acquiring
-        // (no double-count: forwarded permit replaces the re-acquire).
-        // A backend without a semaphore is unlimited — forward with
-        // permit None. A backend at cap is dropped here, mirroring the
-        // local path's behavior.
-        //
-        // Window: the backend may unregister (control closed, reload)
-        // between the `get()` above and the `try_send` below. The permit
-        // then rides a `ProxyUserConn` for a dead proxy; the receiving
-        // handler's control loop is shutting down, so the permit is
-        // dropped (returning to the semaphore) once that control's
-        // shutdown drains the channel — bounded and self-releasing, and
-        // the proxy_manager `get()` returning `None` already covers the
-        // common unregister-before-get case. No leak either way.
-        let forwarded_permit = match ctx.state.proxy_manager.get(&target_proxy).await {
-            Some(p) => match p.user_conn_sem.clone() {
-                Some(sem) => match sem.try_acquire_owned() {
-                    Ok(permit) => Some(permit),
-                    Err(_) => {
-                        debug!(proxy_name = %target_proxy, "Group backend '{}' at user-conn cap, dropping connection", target_proxy);
-                        return Ok(());
-                    }
-                },
-                None => None,
-            },
-            // Backend vanished mid-forward — carry no permit; try_send
-            // will surface the closed channel.
-            None => None,
-        };
-        let ctl_tx = ctx
-            .state
-            .run_id_to_ctl_tx
-            .get(&target_run_id)
-            .map(|v| v.tx.clone());
-        if let Some(ctl) = ctl_tx {
-            match ctl.try_send(InternalMsg::ProxyUserConn {
-                proxy_name: target_proxy.clone(),
-                user_conn,
-                pre_read,
-                // On TrySendError the message (with its permit) is dropped
-                // with the error — the permit returns to the backend's
-                // semaphore, so nothing leaks on Full/Closed.
-                user_conn_permit: forwarded_permit,
-                // Backend already selected here — the receiving handler
-                // must route directly, not re-run group selection (would
-                // bounce the conn between members forever).
-                group_selected: true,
-                // Passed through so the backend bridge's injector gate sees
-                // the routed method (vhost CONNECT raw tunnel) even across
-                // run_id group boundaries.
-                request_is_connect,
-            }) {
-                Ok(()) => {
-                    // Reset health on successful dispatch
-                    ctx.state
-                        .proxy_manager
-                        .report_backend_success(&target_proxy)
-                        .await;
-                    return Ok(());
-                }
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    // Backend handler is overloaded, not unhealthy — do NOT count
-                    // channel-full as a backend failure (would cause premature
-                    // health degradation under high load).
-                    debug!(target_run_id = %target_run_id, "Group backend channel full (overloaded), dropping connection");
-                    return Ok(());
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    ctx.state
-                        .proxy_manager
-                        .report_backend_failure(&target_proxy)
-                        .await;
-                    debug!(target_run_id = %target_run_id, "Group backend handler closed, dropping connection");
-                    return Ok(());
-                }
-            }
-        } else {
-            ctx.state
-                .proxy_manager
-                .report_backend_failure(&target_proxy)
-                .await;
-            warn!(target_run_id = %target_run_id, target_proxy = %target_proxy, "Group backend run_id {} not found for proxy {}", target_run_id, target_proxy);
-            return Ok(());
-        }
+        forward_cross_run_id_user_conn(
+            ctx,
+            &target_proxy,
+            &target_run_id,
+            user_conn,
+            pre_read,
+            request_is_connect,
+        )
+        .await;
+        return Ok(());
     }
     // Fetch the backend's metadata once (reusing the group-selection fetch
     // when the backend is the same proxy) and carry it in the request.
@@ -1340,6 +1509,7 @@ mod tests {
             peer: None,
             authenticated_user: String::new(),
             udp_packet_codec: String::new(),
+            ctl_cancel: tokio_util::sync::CancellationToken::new(),
             _run_mu_guard: run_mu_guard,
         };
         let (retry_tx, retry_rx) = mpsc::channel(MAX_PENDING_REQUESTS);
@@ -1348,6 +1518,9 @@ mod tests {
             shutdown_done: None,
             udp_cancel: tokio_util::sync::CancellationToken::new(),
             udp_cancels: HashMap::new(),
+            proxy_cancels: HashMap::new(),
+            pending_new_proxy_cancels: HashMap::new(),
+            next_hook_id: 0,
             bridge_cancel: tokio_util::sync::CancellationToken::new(),
             work_pool: VecDeque::new(),
             pending_requests: VecDeque::new(),
@@ -1585,6 +1758,7 @@ mod tests {
                 udp_packet_codec: String::new(),
                 wire_v2: false,
                 superseded: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                ctl_cancel: tokio_util::sync::CancellationToken::new(),
             },
         );
         rx
