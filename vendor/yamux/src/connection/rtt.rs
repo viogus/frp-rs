@@ -52,20 +52,23 @@ impl Rtt {
 
     pub(crate) fn next_ping(&mut self) -> Option<Frame<Ping>> {
         let state = &mut self.inner.lock().state;
+        let now = Instant::now();
 
-        match state {
+        let due = match state {
             RttState::AwaitingPong { .. } => return None,
             RttState::Waiting { next: Some(next) } => {
-                if *next > Instant::now() {
+                if *next > now {
                     return None;
                 }
+                *next
             }
             RttState::Waiting { next: None } => return None,
-        }
+        };
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         *state = RttState::AwaitingPong {
-            sent_at: Instant::now(),
+            sent_at: now,
+            due,
             id,
         };
         log::debug!("sending ping {id}");
@@ -75,12 +78,12 @@ impl Rtt {
     pub(crate) fn handle_pong(&mut self, received_id: u32) -> Action {
         let inner = &mut self.inner.lock();
 
-        let (sent_at, expected_id) = match inner.state {
+        let (sent_at, due, expected_id) = match inner.state {
             RttState::Waiting { .. } => {
                 log::error!("received unexpected pong {received_id}");
                 return Action::Terminate(Frame::protocol_error());
             }
-            RttState::AwaitingPong { sent_at, id } => (sent_at, id),
+            RttState::AwaitingPong { sent_at, due, id } => (sent_at, due, id),
         };
 
         if received_id != expected_id {
@@ -88,12 +91,13 @@ impl Rtt {
             return Action::Terminate(Frame::protocol_error());
         }
 
-        let rtt = sent_at.elapsed();
+        let now = Instant::now();
+        let rtt = now.saturating_duration_since(sent_at);
         inner.rtt = Some(rtt);
         log::debug!("received pong {received_id}, estimated round-trip-time {rtt:?}");
 
         inner.state = RttState::Waiting {
-            next: sent_at.checked_add(self.ping_interval),
+            next: next_ping_deadline(due, now, self.ping_interval),
         };
 
         Action::None
@@ -102,6 +106,28 @@ impl Rtt {
     pub(crate) fn get(&self) -> Option<Duration> {
         self.inner.lock().rtt
     }
+}
+
+/// Advance `due` along the `T_conn + m * period` grid to the first grid point
+/// strictly after `now`, keeping periodic keepalive `PING`s phase-locked to the
+/// connection creation epoch so wakeup jitter on an external keepalive timer
+/// never causes alternate ticks to see `next > now`.
+fn next_ping_deadline(due: Instant, now: Instant, period: Duration) -> Option<Instant> {
+    if period.is_zero() {
+        return Some(now);
+    }
+    let elapsed_ns = now.saturating_duration_since(due).as_nanos();
+    let period_ns = period.as_nanos();
+    let steps = (elapsed_ns / period_ns).checked_add(1)?;
+    if let Some(advance_ns) = steps.checked_mul(period_ns) {
+        if let Ok(secs) = u64::try_from(advance_ns / 1_000_000_000) {
+            let subsec_nanos = (advance_ns % 1_000_000_000) as u32;
+            if let Some(target) = due.checked_add(Duration::new(secs, subsec_nanos)) {
+                return Some(target);
+            }
+        }
+    }
+    now.checked_add(period)
 }
 
 #[cfg(test)]
@@ -141,22 +167,28 @@ impl quickcheck::Arbitrary for RttInner {
 #[derive(Debug)]
 #[cfg_attr(test, derive(Clone))]
 enum RttState {
-    AwaitingPong { sent_at: Instant, id: u32 },
-    Waiting { next: Option<Instant> },
+    AwaitingPong {
+        sent_at: Instant,
+        due: Instant,
+        id: u32,
+    },
+    Waiting {
+        next: Option<Instant>,
+    },
 }
 
 #[cfg(test)]
 impl quickcheck::Arbitrary for RttState {
     fn arbitrary(g: &mut quickcheck::Gen) -> Self {
+        let now = Instant::now();
         if bool::arbitrary(g) {
             RttState::AwaitingPong {
-                sent_at: Instant::now(),
+                sent_at: now,
+                due: now,
                 id: u32::arbitrary(g),
             }
         } else {
-            RttState::Waiting {
-                next: Some(Instant::now()),
-            }
+            RttState::Waiting { next: Some(now) }
         }
     }
 }
@@ -188,6 +220,31 @@ mod tests {
         assert!(
             rtt.next_ping().is_some(),
             "second ping must fire once configured 30 ms interval elapses (not 10 s)"
+        );
+    }
+
+    #[test]
+    fn periodic_pings_stay_phase_locked_to_initial_grid_despite_late_send_jitter() {
+        let mut rtt = Rtt::with_ping_interval(Duration::from_millis(60));
+        // Simulate driver polling `next_ping` 25 ms after connection init
+        // (e.g. `client_mux` capturing `keepalive_now` before first driver poll,
+        // or wakeup jitter `+25 ms` on tick `k` followed by `+5 ms` on tick `k+1`).
+        std::thread::sleep(Duration::from_millis(25));
+        let first = rtt.next_ping().expect("initial ping due");
+        std::thread::sleep(Duration::from_millis(8));
+        let _ = rtt.handle_pong(first.id());
+        let sample = rtt.get().expect("measured rtt");
+        assert!(
+            sample >= Duration::from_millis(8) && sample < Duration::from_millis(30),
+            "RTT must still be measured from actual sent_at, not grid due: {sample:?}"
+        );
+
+        // Sleep another 32 ms so total elapsed since `Rtt` creation is ~65 ms
+        // (>= 60 ms grid slot #1, even though only ~40 ms elapsed since `sent_at`!).
+        std::thread::sleep(Duration::from_millis(32));
+        assert!(
+            rtt.next_ping().is_some(),
+            "grid-anchored schedule must fire at T_conn + 60 ms without skipping tick #1"
         );
     }
 }

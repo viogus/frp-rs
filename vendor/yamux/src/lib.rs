@@ -172,15 +172,8 @@ impl Config {
     /// `max_connection_receive_window` to protect against this attack, especially since an attacker
     /// might use more than one stream per connection.
     pub fn set_max_connection_receive_window(&mut self, n: Option<usize>) -> &mut Self {
+        assert_connection_window_fits(n, self.max_num_streams, self.initial_stream_receive_window);
         self.max_connection_receive_window = n;
-
-        assert!(
-            self.max_connection_receive_window.unwrap_or(usize::MAX)
-                >= self
-                    .max_num_streams
-                    .saturating_mul(self.initial_stream_receive_window as usize),
-            "`max_connection_receive_window` must be `>= initial_stream_receive_window * max_num_streams` to allow each stream at least the configured initial window size"
-        );
 
         self
     }
@@ -206,10 +199,10 @@ impl Config {
                 "`initial_stream_receive_window` must be `<= max_stream_receive_window`"
             );
         }
-        assert!(
-            self.max_connection_receive_window.unwrap_or(usize::MAX)
-                >= self.max_num_streams.saturating_mul(bytes as usize),
-            "`max_connection_receive_window` must be `>= initial_stream_receive_window * max_num_streams` to allow each stream at least the configured initial window size"
+        assert_connection_window_fits(
+            self.max_connection_receive_window,
+            self.max_num_streams,
+            bytes,
         );
         self.initial_stream_receive_window = bytes;
         self
@@ -299,15 +292,12 @@ impl Config {
 
     /// Set the max. number of streams per connection.
     pub fn set_max_num_streams(&mut self, n: usize) -> &mut Self {
-        self.max_num_streams = n;
-
-        assert!(
-            self.max_connection_receive_window.unwrap_or(usize::MAX)
-                >= self
-                    .max_num_streams
-                    .saturating_mul(self.initial_stream_receive_window as usize),
-            "`max_connection_receive_window` must be `>= initial_stream_receive_window * max_num_streams` to allow each stream at least the configured initial window size"
+        assert_connection_window_fits(
+            self.max_connection_receive_window,
+            n,
+            self.initial_stream_receive_window,
         );
+        self.max_num_streams = n;
 
         self
     }
@@ -324,6 +314,22 @@ impl Config {
     pub fn set_split_send_size(&mut self, n: usize) -> &mut Self {
         self.split_send_size = n;
         self
+    }
+}
+
+fn assert_connection_window_fits(
+    max_connection_receive_window: Option<usize>,
+    max_num_streams: usize,
+    initial_stream_receive_window: u32,
+) {
+    let min_conn_window = max_num_streams
+        .checked_mul(initial_stream_receive_window as usize)
+        .expect("`initial_stream_receive_window * max_num_streams` must not overflow `usize`");
+    if let Some(max_conn) = max_connection_receive_window {
+        assert!(
+            max_conn >= min_conn_window,
+            "`max_connection_receive_window` must be `>= initial_stream_receive_window * max_num_streams` to allow each stream at least the configured initial window size"
+        );
     }
 }
 
@@ -413,6 +419,15 @@ mod config_tests {
     fn zero_ping_interval_panics() {
         let mut cfg = Config::default();
         cfg.set_ping_interval(Duration::ZERO);
+    }
+
+    #[test]
+    #[should_panic(expected = "overflow")]
+    fn max_num_streams_times_initial_window_overflow_panics_without_conn_cap() {
+        let mut cfg = Config::default();
+        cfg.set_max_connection_receive_window(None);
+        cfg.set_initial_stream_receive_window(512 * 1024);
+        cfg.set_max_num_streams(usize::MAX);
     }
 
     #[test]

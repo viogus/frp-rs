@@ -49,16 +49,15 @@ const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 #[cfg(feature = "tcp-mux")]
 const MAX_IDLE_KEEPALIVE_TICKS: u32 = 3;
 
-/// Absolute floor for the dead-session silence bound (wall-clock seconds).
-/// The configured `keepalive_interval` only drives the scan cadence — yamux-rs
-/// 0.14 hardcodes its actual PING period at 10s (`rtt::PING_INTERVAL`) and
-/// auto-pongs incoming pings, so a healthy link always shows inbound bytes
-/// within ~10s regardless of interval. The dead bound must never drop below
-/// this floor: with a small interval (e.g. 1s, the client's clamp minimum)
-/// `3 ticks × interval` would be 3s — below the peer's ping period — and a
-/// perfectly healthy session would be killed seconds after login (observed in
-/// production). 30s = 3× the 10s ping period, matching Go frp's hashicorp
-/// yamux KeepAliveTimeout default.
+/// Floor for explicit `tcp_mux_keepalive_timeout > 0` bounds and for auto
+/// dead-session silence bounds when `keepalive_interval >= 10s` (wall-clock
+/// seconds). For `keepalive_interval >= 10s`, yamux caps its outbound PING
+/// period at 10s (`Config::set_ping_interval`) and peers auto-pong incoming
+/// pings, so `30s` = `3 × 10s` matches Go frp's hashicorp yamux
+/// `KeepAliveTimeout` default. When `0 < keepalive_interval < 10s` and
+/// `tcp_mux_keepalive_timeout == 0` (auto), `yamux_config` scales
+/// `ping_interval` down to `keepalive_interval` and `idle_dead_bound` scales
+/// the auto silence bound to `(2 × keepalive_interval).max(2s)` (Go `#5730`).
 #[cfg(feature = "tcp-mux")]
 const MIN_IDLE_DEAD_TIME: Duration = Duration::from_secs(30);
 
@@ -216,17 +215,17 @@ pub struct TcpMuxConfig {
     /// Matches Go frp's `tcp_mux_keepalive_interval`.
     pub keepalive_interval: Duration,
     /// Max stream receive window size in bytes.
-    /// Go frp sets MaxStreamWindowSize = 6 * 1024 * 1024 (6 MB).
-    /// yamux-rs 0.14 uses 256 KiB initial per-stream window with
-    /// dynamic BDP-based growth. This value is used to set the
-    /// connection-level receive window cap to allow growth to this size.
+    /// Go frp sets `MaxStreamWindowSize = 6 * 1024 * 1024` (6 MiB) and targets
+    /// a `512 KiB` initial stream receive window (`#5685`) via a `+256 KiB`
+    /// `WindowUpdate` delta above the `256 KiB` wire baseline, with dynamic
+    /// BDP-based growth capped per stream and across the connection.
     pub max_stream_window_size: u32,
     /// Idle-dead silence bound for the dead-session reaper.
-    /// `None` = auto (3 × keepalive, floored 30s — default); `Some(d)` with
-    /// `d.is_zero()` = reaper disabled; `Some(d)` with `d > 0` = explicit
-    /// bound (floored 30s). Mapped from the `tcp_mux_keepalive_timeout`
-    /// config (0/negative/positive seconds) via
-    /// `idle_dead_timeout_from_secs`.
+    /// `None` = auto (`(2 × keepalive).max(2s)` when `keepalive < 10s`, or
+    /// `3 × keepalive` floored at `30s` when `keepalive >= 10s` — default);
+    /// `Some(d)` with `d.is_zero()` = reaper disabled; `Some(d)` with `d > 0`
+    /// = explicit bound (floored at `30s`). Mapped from `tcp_mux_keepalive_timeout`
+    /// via `idle_dead_timeout_from_secs`.
     pub idle_dead_timeout: Option<Duration>,
     /// How long a frame may sit unflushed on a transport that stopped
     /// accepting bytes before the session is torn down (Go frp v0.72.0
@@ -273,7 +272,7 @@ const WRITE_STALL_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 /// Map the user-facing `tcp_mux_keepalive_timeout` (seconds) to the mux
 /// session's idle-dead timeout:
 ///   - `<0`  => `Some(Duration::ZERO)`  (reaper disabled)
-///   - `0`   => `None`                  (auto: 3 × keepalive, floored 30s)
+///   - `0`   => `None`                  (auto: `(2 × keepalive).max(2s)` for `< 10s`, else `3 × keepalive` floored 30s)
 ///   - `>0`  => `Some(d)`               (explicit bound, floored 30s)
 pub fn idle_dead_timeout_from_secs(secs: i64) -> Option<Duration> {
     match secs {
@@ -795,17 +794,21 @@ fn yamux_config(tcp_mux_cfg: &TcpMuxConfig) -> Config {
     // receive window target to 512 KiB via a +256 KiB WindowUpdate delta while
     // keeping DEFAULT_CREDIT = 256 KiB on the wire). Raise the floor to
     // 640 MiB: 512 MiB reserved + 128 MiB shared auto-tune growth budget.
-    let stream_window = tcp_mux_cfg.max_stream_window_size as usize;
+    let max_stream_window = tcp_mux_cfg
+        .max_stream_window_size
+        .max(yamux::DEFAULT_CREDIT);
+    let initial_stream_window = (512 * 1024).min(max_stream_window);
+    let stream_window = max_stream_window as usize;
     cfg.set_max_num_streams(1024);
     cfg.set_max_connection_receive_window(Some((stream_window * 32).max(640 * 1024 * 1024)));
-    cfg.set_initial_stream_receive_window(512 * 1024);
+    cfg.set_initial_stream_receive_window(initial_stream_window);
     // Per-stream receive-window cap (vendored yamux patch #1): without it a
     // single stream can claim the whole shared 128 MiB growth budget,
     // while Go frp pins `MaxStreamWindowSize = 6 MiB` per stream
     // (server/proxy/config or hashicorp/yamux). The cap only limits window
     // GROWTH and composes with the connection-wide budget — same pairing
     // the XTCP tunnel session uses (xtcp_session.rs).
-    cfg.set_max_stream_receive_window(Some(tcp_mux_cfg.max_stream_window_size));
+    cfg.set_max_stream_receive_window(Some(max_stream_window));
     // Window-growth warm-up: raise the seed RTT to 250 ms for WAN paths so a
     // fresh stream can double its receive window over the first round-trip on
     // intercontinental links before an RTT ping sample lands.
@@ -1222,10 +1225,9 @@ where
 
     // Spawn background task: accept yamux streams and drive connection I/O.
     let keepalive = normalized_keepalive_interval(mux_cfg.keepalive_interval);
-    // Dead-session bound in wall-clock time. The configured interval only
-    // sets the scan cadence — yamux-rs's actual PING period is a hardcoded
-    // 10s — so floor the bound at MIN_IDLE_DEAD_TIME to never kill a healthy
-    // peer when the configured interval is small (see const docs).
+    // Dead-session bound in wall-clock time, paired with `yamux_config`
+    // scaling `ping_interval` to `min(10s, keepalive)` when `keepalive < 10s`
+    // so live peers always exchange PING/PONG inside `dead_after`.
     let dead_after = idle_dead_bound(keepalive, mux_cfg.idle_dead_timeout);
     let mut consecutive_idle = 0u32;
     let keepalive_now = tokio::time::Instant::now();
@@ -1711,8 +1713,8 @@ where
                 // probes at all.
                 _ = keepalive_timer.tick(), if !keepalive_overflowed => {
                     // Drive I/O to allow yamux internal PING/PONG processing.
-                    // yamux-rs 0.14's RTT module sends PING every 10s and
-                    // expects PONG, but does NOT timeout on AwaitingPong.
+                    // yamux's RTT module sends PING every `min(10s, keepalive)`
+                    // and expects PONG, without timing out on AwaitingPong itself.
                     // Synchronous single-poll (Poll::Ready wrapper, never
                     // parks): this is an idle probe, not a blocking read — it
                     // must NOT become an awaited poll, or it could dethrone
@@ -3293,5 +3295,184 @@ mod tests {
         };
 
         tokio::join!(healthy_leg, blackhole_leg);
+    }
+
+    #[test]
+    fn yamux_config_clamps_initial_stream_window_to_small_custom_max_stream_window() {
+        for (custom_max, expected_initial) in [
+            (64 * 1024, 256 * 1024),
+            (256 * 1024, 256 * 1024),
+            (384 * 1024, 384 * 1024),
+            (512 * 1024, 512 * 1024),
+            (6 * 1024 * 1024, 512 * 1024),
+        ] {
+            let mux_cfg = TcpMuxConfig {
+                max_stream_window_size: custom_max,
+                ..Default::default()
+            };
+            let cfg = yamux_config(&mux_cfg);
+            assert_eq!(
+                cfg.initial_stream_receive_window(),
+                expected_initial,
+                "custom max_stream_window_size={custom_max} must clamp initial window cleanly"
+            );
+        }
+    }
+
+    /// Regression for wakeup-jitter phase race between `Rtt` and
+    /// `keepalive_timer`: on an asymmetric idle session (`client` `1s`
+    /// keepalive vs `server` `30s` keepalive, so only the `1s` client drives
+    /// periodic pings during the window), `client` must emit a periodic
+    /// outbound `PING` on EVERY `1s` tick (`>= 3` periodic pings across `3.35s`
+    /// in addition to `Ping #0`, i.e. `>= 4` total outbound `Ping(SYN)` frames)
+    /// and stay alive without skipping alternate ticks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn asymmetric_short_keepalive_emits_ping_every_tick_and_stays_alive() {
+        /// Counts yamux `Ping` request frames (`ver=0, type=2, flags=SYN(1)`)
+        /// written by the `1s` client. Control traffic in this test carries at
+        /// most 1 setup byte + 2 post-idle bytes, and yamux headers are 12 bytes
+        /// with 0-byte bodies for `Ping`/`WindowUpdate`, so parsing sequential
+        /// yamux frames on the client write stream is exact.
+        struct OutboundPingCounter {
+            inner: tokio::io::DuplexStream,
+            buf: Vec<u8>,
+            ping_requests: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl OutboundPingCounter {
+            fn scan_frames(&mut self) {
+                while self.buf.len() >= 12 {
+                    let tag = self.buf[1];
+                    let flags = u16::from_be_bytes([self.buf[2], self.buf[3]]);
+                    let len =
+                        u32::from_be_bytes([self.buf[8], self.buf[9], self.buf[10], self.buf[11]])
+                            as usize;
+                    let body_len = if tag == 0 { len } else { 0 };
+                    if self.buf.len() < 12 + body_len {
+                        break;
+                    }
+                    if tag == 2 && flags == 1 {
+                        self.ping_requests
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    self.buf.drain(..12 + body_len);
+                }
+            }
+        }
+
+        impl tokio::io::AsyncRead for OutboundPingCounter {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+
+        impl tokio::io::AsyncWrite for OutboundPingCounter {
+            fn poll_write(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                data: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                let res = std::pin::Pin::new(&mut self.inner).poll_write(cx, data);
+                if let Poll::Ready(Ok(n)) = res {
+                    self.buf.extend_from_slice(&data[..n]);
+                    self.scan_frames();
+                }
+                res
+            }
+
+            fn poll_flush(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let (raw_client, server_io) = tokio::io::duplex(64 * 1024);
+        let ping_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let client_io = OutboundPingCounter {
+            inner: raw_client,
+            buf: Vec::new(),
+            ping_requests: ping_requests.clone(),
+        };
+
+        let client_cfg = TcpMuxConfig {
+            keepalive_interval: Duration::from_secs(1),
+            idle_dead_timeout: idle_dead_timeout_from_secs(0),
+            ..Default::default()
+        };
+        let server_cfg = TcpMuxConfig {
+            keepalive_interval: Duration::from_secs(30),
+            idle_dead_timeout: idle_dead_timeout_from_secs(0),
+            ..Default::default()
+        };
+
+        let client_init = tokio::spawn(async move {
+            let (mut ctl, session) = client_mux(client_io, &client_cfg).await?;
+            tokio::io::AsyncWriteExt::write_all(&mut ctl, b"a").await?;
+            tokio::io::AsyncWriteExt::flush(&mut ctl).await?;
+            Ok::<_, crate::Error>((ctl, session))
+        });
+        let (mut srv_ctl, mut incoming) = server_mux(
+            server_io,
+            &server_cfg,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("asymmetric server_mux");
+        let mut one = [0u8; 1];
+        tokio::io::AsyncReadExt::read_exact(&mut srv_ctl, &mut one)
+            .await
+            .expect("read setup byte");
+        assert_eq!(&one, b"a");
+        let (_cli_ctl, session) = client_init
+            .await
+            .expect("client task")
+            .expect("asymmetric client_mux");
+
+        // Across 3.35s of total idle silence, the 1s client must fire its t=0
+        // initial ping PLUS all 3 periodic keepalive pings at t=1s, 2s, 3s (>= 4 total).
+        tokio::time::sleep(Duration::from_millis(3350)).await;
+
+        let total_pings = ping_requests.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            total_pings >= 4,
+            "expected >= 4 outbound Ping frames (t=0 + 3 periodic 1s ticks), got {total_pings}"
+        );
+        assert!(
+            !session.is_closed(),
+            "asymmetric 1s client vs 30s server must stay alive"
+        );
+
+        let mut work = tokio::time::timeout(Duration::from_secs(1), session.open_stream())
+            .await
+            .expect("open_stream timeout")
+            .expect("session open");
+        tokio::io::AsyncWriteExt::write_all(&mut work, b"ok")
+            .await
+            .expect("write");
+        tokio::io::AsyncWriteExt::flush(&mut work)
+            .await
+            .expect("flush");
+        let mut srv_work = tokio::time::timeout(Duration::from_secs(1), incoming.recv())
+            .await
+            .expect("server recv timeout")
+            .expect("server stream");
+        let mut got = [0u8; 2];
+        tokio::io::AsyncReadExt::read_exact(&mut srv_work, &mut got)
+            .await
+            .expect("read ok");
+        assert_eq!(&got, b"ok");
     }
 }
