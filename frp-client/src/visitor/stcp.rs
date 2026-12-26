@@ -474,11 +474,12 @@ pub(crate) async fn run_visitor_listener(config: VisitorListenerConfig) {
                         info!(visitor_name = %visitor_name, stcp_proxy_name = %stcp_proxy_name, "Visitor '{}': fell back to STCP relay for '{}'", visitor_name, stcp_proxy_name);
 
                         // Read NewVisitorConnResp before bridging. Bound the
-                        // wait: a server that accepts the dial but never answers
-                        // must not pin this task (and its user connection) for
-                        // the lifetime of the tunnel — mirrors
-                        // read_start_work_conn_with_timeout (work_conn.rs).
-                        let resp_timeout = Duration::from_secs(transport.dial_timeout_secs.max(1));
+                        // wait (`#5706` preserves a 10s read timeout when
+                        // `dial_timeout_secs == 0`): a server that accepts the
+                        // dial but never answers must not pin this task (and
+                        // its user connection) for the lifetime of the tunnel.
+                        let resp_timeout =
+                            visitor_response_read_timeout(transport.dial_timeout_secs);
                         match tokio::time::timeout(resp_timeout, server_conn.read_v1_frame()).await
                         {
                             Ok(Ok(FrpMessage::NewVisitorConnResp(resp))) => {
@@ -575,11 +576,12 @@ pub(crate) async fn run_visitor_listener(config: VisitorListenerConfig) {
                         debug!(visitor_name = %visitor_name, sn = %sn, "Visitor '{}': sent NewVisitorConn for '{}'", visitor_name, sn);
 
                         // Read NewVisitorConnResp before bridging. Bound the
-                        // wait: a server that accepts the dial but never answers
-                        // must not pin this task (and its user connection) for
-                        // the lifetime of the tunnel — mirrors
-                        // read_start_work_conn_with_timeout (work_conn.rs).
-                        let resp_timeout = Duration::from_secs(transport.dial_timeout_secs.max(1));
+                        // wait (`#5706` preserves a 10s read timeout when
+                        // `dial_timeout_secs == 0`): a server that accepts the
+                        // dial but never answers must not pin this task (and
+                        // its user connection) for the lifetime of the tunnel.
+                        let resp_timeout =
+                            visitor_response_read_timeout(transport.dial_timeout_secs);
                         match tokio::time::timeout(resp_timeout, server_conn.read_v1_frame()).await
                         {
                             Ok(Ok(FrpMessage::NewVisitorConnResp(resp))) => {

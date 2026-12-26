@@ -596,7 +596,7 @@ impl Service {
                 .map_err(|e| ConstructError::auth(format!("invalid auth.tokenSource: {e}")))?;
             frp_core::auth::validate_token_source_unsafe(source, &unsafe_features)
                 .map_err(ConstructError::auth)?;
-            source.resolve().map_err(|e| {
+            source.resolve_async().await.map_err(|e| {
                 ConstructError::auth(format!("failed to resolve auth.tokenSource: {e}"))
             })?
         } else {

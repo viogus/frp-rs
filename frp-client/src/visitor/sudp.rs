@@ -445,10 +445,11 @@ async fn connect_sudp_visitor_stream(
         warn!(visitor_name = %visitor_name, error = %e, "SUDP visitor '{}': send NewVisitorConn failed: {}", visitor_name, e);
         return None;
     }
-    // Bound the response wait (mirrors read_start_work_conn_with_timeout in
-    // work_conn.rs): a silent server must not leave the tunnel connect
-    // hanging — the dispatcher falls back to waiting for the next datagram.
-    let resp_timeout = Duration::from_secs(transport.dial_timeout_secs.max(1));
+    // Bound the response wait (`#5706` preserves a 10s read timeout when
+    // `dial_timeout_secs == 0`): a silent server must not leave the tunnel
+    // connect hanging — the dispatcher falls back to waiting for the next
+    // datagram.
+    let resp_timeout = visitor_response_read_timeout(transport.dial_timeout_secs);
     let read_resp = if v2 {
         tokio::time::timeout(resp_timeout, server_conn.read_v2_frame()).await
     } else {

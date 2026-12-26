@@ -2545,38 +2545,46 @@ mod tests {
             ..Default::default()
         };
 
-        // Cancel punch_udp_hole_makehole_owned after 60ms while two
-        // `send_random_ports = 2000` loops (~30s if detached) are active.
-        let timed = tokio::time::timeout(
-            Duration::from_millis(60),
-            punch_udp_hole_makehole_owned(
-                punch_sock,
-                &candidates,
-                &[],
-                &behavior,
-                5_000,
-                Some(sid),
-                Some(&key),
-            ),
-        )
-        .await;
-        assert!(timed.is_err(), "60ms timeout must cancel MakeHole early");
-        let dropped_at = Instant::now();
-
-        // Both sockets (STUN primary + extra `listen_random_ports = 1` socket)
-        // sent an initial base probe to observer_sock before spawning random
-        // port probe tasks. Read both source ports so we can prove BOTH tasks
-        // aborted and dropped their `Arc<UdpSocket>` within < 100ms.
+        // Drive MakeHole until both sockets (STUN primary + extra
+        // `listen_random_ports = 1` socket) have emitted their initial base
+        // probe to observer_sock before spawning two `send_random_ports = 2000`
+        // loops (~30s if detached), then drop the future and capture
+        // `dropped_at` right at drop time (after pre-drop `recv_from` awaits).
+        let mut punch_fut = Some(Box::pin(punch_udp_hole_makehole_owned(
+            punch_sock,
+            &candidates,
+            &[],
+            &behavior,
+            5_000,
+            Some(sid),
+            Some(&key),
+        )));
         let mut seen_ports = Vec::new();
         let mut buf = [0u8; 1024];
-        for _ in 0..2 {
-            let (_n, from) =
-                tokio::time::timeout(Duration::from_millis(20), observer_sock.recv_from(&mut buf))
-                    .await
-                    .expect("initial base probe must have arrived before drop")
-                    .expect("observer recv_from");
-            seen_ports.push(from.port());
+        while seen_ports.len() < 2 {
+            let fut = punch_fut.as_mut().expect("punch_fut still live");
+            tokio::select! {
+                res = fut.as_mut() => {
+                    panic!("MakeHole completed unexpectedly without peer response: {res:?}");
+                }
+                recv = tokio::time::timeout(Duration::from_secs(2), observer_sock.recv_from(&mut buf)) => {
+                    let (_n, from) = recv
+                        .expect("initial base probe must arrive within 2s")
+                        .expect("observer recv_from");
+                    if !seen_ports.contains(&from.port()) {
+                        seen_ports.push(from.port());
+                    }
+                }
+            }
         }
+        {
+            let fut = punch_fut.as_mut().expect("punch_fut still live");
+            let timed = tokio::time::timeout(Duration::from_millis(20), fut.as_mut()).await;
+            assert!(timed.is_err(), "20ms drive must cancel MakeHole early");
+        }
+        drop(punch_fut.take());
+        let dropped_at = Instant::now();
+
         assert!(
             seen_ports.contains(&primary_addr.port()),
             "primary socket port must be among initial probes: {seen_ports:?}"
@@ -2589,11 +2597,12 @@ mod tests {
 
         // Both `primary_addr` and `extra_bind_addr` remain `AddrInUse` for as
         // long as any leaked `send_random_ports` task holds `Arc<UdpSocket>`.
-        // Require both ports to be released and rebindable in < 100ms from drop.
-        let deadline = Duration::from_millis(95);
+        // Attempt `UdpSocket::bind` at least once per iteration before checking
+        // the 1s ceiling (30x below the ~30s leak, immune to CI preemption).
+        let deadline = Duration::from_millis(950);
         let mut rebound_primary = None;
         let mut rebound_extra = None;
-        while dropped_at.elapsed() < deadline {
+        loop {
             if rebound_primary.is_none() {
                 rebound_primary = tokio::net::UdpSocket::bind(primary_addr).await.ok();
             }
@@ -2603,20 +2612,22 @@ mod tests {
             if rebound_primary.is_some() && rebound_extra.is_some() {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(2)).await;
+            if dropped_at.elapsed() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        let elapsed = dropped_at.elapsed();
 
         assert!(
             rebound_primary.is_some() && rebound_extra.is_some(),
-            "random-port probe tasks leaked sockets past drop ({:?} elapsed; primary={}, extra={})",
-            dropped_at.elapsed(),
+            "random-port probe tasks leaked sockets past drop ({elapsed:?} elapsed; primary={}, extra={})",
             rebound_primary.is_some(),
             rebound_extra.is_some(),
         );
         assert!(
-            dropped_at.elapsed() < Duration::from_millis(100),
-            "probe tasks must stop within < 100ms of drop, took {:?}",
-            dropped_at.elapsed()
+            elapsed < Duration::from_secs(1),
+            "probe tasks must stop within < 1s of drop, took {elapsed:?}",
         );
     }
 

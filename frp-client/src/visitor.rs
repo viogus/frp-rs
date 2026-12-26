@@ -273,6 +273,21 @@ async fn write_visitor_conn_handshake(
     }
 }
 
+/// Compute the visitor handshake response read timeout (`NewVisitorConnResp`,
+/// and plugin visitor `LoginResp` + `NewVisitorConnResp`).
+///
+/// Mirrors Go frp `#5706`: when `dial_server_timeout <= 0` (normalized to
+/// `dial_timeout_secs == 0`), Go disables the dial/write deadline while
+/// preserving the 10-second visitor response read deadline rather than
+/// clamping to 1 second.
+pub(crate) const fn visitor_response_read_timeout(dial_timeout_secs: u64) -> Duration {
+    Duration::from_secs(if dial_timeout_secs == 0 {
+        10
+    } else {
+        dial_timeout_secs
+    })
+}
+
 // ── Persistent XTCP tunnel session (Go frp v0.71 keepTunnelOpenWorker) ──
 //
 // Go frp v0.71 keeps ONE hole-punched data-plane session per XTCP visitor
@@ -2007,7 +2022,7 @@ mod bridge_cancel_tests {
         worker.await.expect("worker join");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn open_tunnel_wakes_immediately_when_session_publishes() {
         let slot = TunnelSlot::new();
         let (start_tx, mut start_rx) = mpsc::channel::<()>(1);
@@ -2024,7 +2039,7 @@ mod bridge_cancel_tests {
             }
         });
 
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let _stream = open_tunnel(
             "t",
             &slot,
@@ -2045,6 +2060,13 @@ mod bridge_cancel_tests {
             elapsed < Duration::from_millis(120),
             "open_tunnel must wake immediately on publish instead of sleeping 500ms (elapsed {elapsed:?})"
         );
+    }
+
+    #[test]
+    fn visitor_response_read_timeout_preserves_ten_second_default_when_zero() {
+        assert_eq!(visitor_response_read_timeout(0), Duration::from_secs(10));
+        assert_eq!(visitor_response_read_timeout(1), Duration::from_secs(1));
+        assert_eq!(visitor_response_read_timeout(7), Duration::from_secs(7));
     }
 
     #[tokio::test(start_paused = true)]

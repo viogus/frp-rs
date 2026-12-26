@@ -1868,6 +1868,7 @@ const EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// returning the bytes already written.
 const EXEC_WAIT_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
 
+#[derive(Debug)]
 enum ExecCommandError {
     Io(std::io::Error),
     TimedOut(std::time::Duration),
@@ -2004,13 +2005,37 @@ async fn run_command_with_wait_delay_async<S: AsRef<std::ffi::OsStr>>(
     })
 }
 
-fn drain_sync_pipe<R: std::io::Read>(pipe: &mut R, buf: &std::sync::Mutex<Vec<u8>>) {
+type SyncPipeBuf = std::sync::Mutex<Vec<u8>>;
+
+struct AbandonSyncPipesOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for AbandonSyncPipesOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn drain_sync_pipe<R: std::io::Read>(
+    pipe: &mut R,
+    buf: &std::sync::Weak<SyncPipeBuf>,
+    abandoned: &std::sync::atomic::AtomicBool,
+) {
     let mut chunk = [0u8; 4096];
     loop {
+        if abandoned.load(std::sync::atomic::Ordering::Acquire) || buf.upgrade().is_none() {
+            break;
+        }
         match pipe.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
-                buf.lock()
+                if abandoned.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                let Some(strong) = buf.upgrade() else {
+                    break;
+                };
+                strong
+                    .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .extend_from_slice(&chunk[..n]);
             }
@@ -2022,8 +2047,11 @@ fn drain_sync_pipe<R: std::io::Read>(pipe: &mut R, buf: &std::sync::Mutex<Vec<u8
 
 /// Synchronous fallback used outside any tokio runtime or on a `current_thread`
 /// runtime (where `block_in_place` would panic). Detached pipe-reader threads
-/// write incrementally into shared buffers so neither `timeout` nor post-exit
-/// `wait_delay` ever blocks on `join()` when a grandchild retains stdout/stderr.
+/// hold only `Weak` buffer references and an `abandoned` flag armed on drop:
+/// neither `timeout` nor post-exit `wait_delay` blocks on `join()`, and once
+/// this function returns the buffers drop immediately and any still-active
+/// pipe-reader thread exits on its next read wakeup (closing `ChildStdout` /
+/// `ChildStderr` so a grandchild writer promptly receives `EPIPE`).
 fn run_command_with_wait_delay_sync<S: AsRef<std::ffi::OsStr>>(
     program: &str,
     args: &[S],
@@ -2031,6 +2059,26 @@ fn run_command_with_wait_delay_sync<S: AsRef<std::ffi::OsStr>>(
     timeout: std::time::Duration,
     wait_delay: std::time::Duration,
 ) -> Result<std::process::Output, ExecCommandError> {
+    run_command_with_wait_delay_sync_observed(program, args, envs, timeout, wait_delay)
+        .map(|(output, _, _, _)| output)
+}
+
+#[allow(clippy::type_complexity)]
+fn run_command_with_wait_delay_sync_observed<S: AsRef<std::ffi::OsStr>>(
+    program: &str,
+    args: &[S],
+    envs: &[crate::config::ExecEnvVar],
+    timeout: std::time::Duration,
+    wait_delay: std::time::Duration,
+) -> Result<
+    (
+        std::process::Output,
+        std::sync::Weak<SyncPipeBuf>,
+        std::sync::Weak<SyncPipeBuf>,
+        std::sync::Weak<std::sync::atomic::AtomicBool>,
+    ),
+    ExecCommandError,
+> {
     let mut child = std::process::Command::new(program)
         .args(args)
         .envs(envs.iter().map(|e| (&e.name, &e.value)))
@@ -2044,24 +2092,28 @@ fn run_command_with_wait_delay_sync<S: AsRef<std::ffi::OsStr>>(
     let stderr_pipe = child.stderr.take();
     let stdout_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let abandoned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _abandon_guard = AbandonSyncPipesOnDrop(std::sync::Arc::clone(&abandoned));
     let (pipe_done_tx, pipe_done_rx) = std::sync::mpsc::channel::<()>();
 
     {
-        let buf = std::sync::Arc::clone(&stdout_buf);
+        let buf = std::sync::Arc::downgrade(&stdout_buf);
+        let abandoned = std::sync::Arc::clone(&abandoned);
         let done_tx = pipe_done_tx.clone();
         std::thread::spawn(move || {
             if let Some(mut pipe) = stdout_pipe {
-                drain_sync_pipe(&mut pipe, &buf);
+                drain_sync_pipe(&mut pipe, &buf, &abandoned);
             }
             let _ = done_tx.send(());
         });
     }
     {
-        let buf = std::sync::Arc::clone(&stderr_buf);
+        let buf = std::sync::Arc::downgrade(&stderr_buf);
+        let abandoned = std::sync::Arc::clone(&abandoned);
         let done_tx = pipe_done_tx;
         std::thread::spawn(move || {
             if let Some(mut pipe) = stderr_pipe {
-                drain_sync_pipe(&mut pipe, &buf);
+                drain_sync_pipe(&mut pipe, &buf, &abandoned);
             }
             let _ = done_tx.send(());
         });
@@ -2116,11 +2168,20 @@ fn run_command_with_wait_delay_sync<S: AsRef<std::ffi::OsStr>>(
 
     let stdout = std::mem::take(&mut *stdout_buf.lock().unwrap_or_else(|e| e.into_inner()));
     let stderr = std::mem::take(&mut *stderr_buf.lock().unwrap_or_else(|e| e.into_inner()));
-    Ok(std::process::Output {
-        status,
-        stdout,
-        stderr,
-    })
+    let stdout_weak = std::sync::Arc::downgrade(&stdout_buf);
+    let stderr_weak = std::sync::Arc::downgrade(&stderr_buf);
+    drop(_abandon_guard);
+    let abandoned_weak = std::sync::Arc::downgrade(&abandoned);
+    Ok((
+        std::process::Output {
+            status,
+            stdout,
+            stderr,
+        },
+        stdout_weak,
+        stderr_weak,
+        abandoned_weak,
+    ))
 }
 
 /// Shared post-processing for both exec paths: check exit status, take the

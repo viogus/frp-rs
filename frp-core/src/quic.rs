@@ -509,18 +509,42 @@ pub async fn dial_quic(
     use_system_ca: bool,
     skip_verify: bool,
 ) -> io::Result<(QuicStream, QuicConnection)> {
-    dial_quic_with_params(
+    dial_quic_until(
+        addr,
+        server_name,
+        ca_file,
+        quic_dial_deadline(dial_timeout_secs),
+        use_system_ca,
+        skip_verify,
+    )
+    .await
+}
+
+/// Dial a QUIC connection to a remote peer with default transport parameters
+/// under a caller-supplied unified `deadline` (so pre-dial DNS resolution,
+/// QUIC handshake, and initial `open_bi` share one monotonic budget).
+pub(crate) async fn dial_quic_until(
+    addr: &str,
+    server_name: &str,
+    ca_file: Option<&str>,
+    deadline: Option<tokio::time::Instant>,
+    use_system_ca: bool,
+    skip_verify: bool,
+) -> io::Result<(QuicStream, QuicConnection)> {
+    let connection = dial_quic_connection_until(
         addr,
         server_name,
         ca_file,
         None,
         None,
         QuicTransportParams::default(),
-        dial_timeout_secs,
+        deadline,
         use_system_ca,
         skip_verify,
     )
-    .await
+    .await?;
+    let stream = open_initial_quic_bi_stream(addr, &connection, deadline).await?;
+    Ok((stream, connection))
 }
 
 /// Compute an optional deadline from `dial_timeout_secs`.
@@ -582,6 +606,26 @@ fn normalize_quic_sni(server_name: &str) -> &str {
     }
 }
 
+async fn open_initial_quic_bi_stream(
+    addr: &str,
+    connection: &QuicConnection,
+    deadline: Option<tokio::time::Instant>,
+) -> io::Result<QuicStream> {
+    match deadline {
+        Some(dl) => match tokio::time::timeout_at(dl, connection.open_bi()).await {
+            Ok(res) => res,
+            Err(_) => {
+                connection.close(b"dial timeout");
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("QUIC stream open timeout to {addr}"),
+                ))
+            }
+        },
+        None => connection.open_bi().await,
+    }
+}
+
 /// Dial a QUIC connection to a remote peer with custom transport parameters
 /// and optional client certificate (mTLS).
 #[allow(clippy::too_many_arguments)]
@@ -609,19 +653,7 @@ pub async fn dial_quic_with_params(
         skip_verify,
     )
     .await?;
-    let stream = match deadline {
-        Some(dl) => match tokio::time::timeout_at(dl, connection.open_bi()).await {
-            Ok(res) => res?,
-            Err(_) => {
-                connection.close(b"dial timeout");
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("QUIC stream open timeout to {addr}"),
-                ));
-            }
-        },
-        None => connection.open_bi().await?,
-    };
+    let stream = open_initial_quic_bi_stream(addr, &connection, deadline).await?;
     Ok((stream, connection))
 }
 
@@ -2087,6 +2119,37 @@ mod tests {
         let rebound = std::net::UdpSocket::bind(client_addr)
             .expect("client UDP port must be closed and rebindable after dial timeout");
         assert_eq!(rebound.local_addr().expect("rebound addr"), client_addr);
+        drop(peer_sock);
+    }
+
+    #[tokio::test]
+    async fn dial_quic_until_honors_near_instant_deadline() {
+        use std::time::Duration;
+
+        let peer_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind unresponsive peer");
+        let peer_addr = peer_sock.local_addr().expect("peer addr");
+
+        let started = std::time::Instant::now();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(120);
+        let res = dial_quic_until(
+            &peer_addr.to_string(),
+            "127.0.0.1",
+            None,
+            Some(deadline),
+            false,
+            true,
+        )
+        .await;
+        let err = match res {
+            Ok(_) => panic!("dial_quic_until to unresponsive peer must time out"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "got: {err}");
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "dial_quic_until must honor caller's remaining Instant deadline, elapsed {:?}",
+            started.elapsed()
+        );
         drop(peer_sock);
     }
 }

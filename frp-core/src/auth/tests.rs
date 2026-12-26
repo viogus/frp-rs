@@ -1720,3 +1720,73 @@ async fn exec_token_url_drains_inherited_pipes_and_times_out_cleanly_on_stalled_
         "async stalled parent took {async_stall_elapsed:?}, expected ~10-12s (not 30s)"
     );
 }
+
+#[test]
+#[cfg(unix)]
+fn sync_exec_wait_delay_abandons_pipe_readers_and_delivers_epipe_to_grandchild() {
+    let pid_file = unique_no_space_test_path("sync-epipe-pids");
+    let _kill_guard = KillPidsOnDrop(pid_file.clone());
+    let epipe_marker = unique_no_space_test_path("sync-epipe-marker");
+    let _marker_guard = RemoveOnDrop(epipe_marker.clone());
+
+    let args = [
+        "-c".to_string(),
+        concat!(
+            "printf 'sync-waitdelay-tok\\n'\n",
+            "(\n",
+            "  trap '' PIPE\n",
+            "  while dd if=/dev/zero bs=32 count=1 2>/dev/null; do\n",
+            "    sleep 0.02\n",
+            "  done\n",
+            "  printf 'epipe\\n' > \"$2\"\n",
+            ") </dev/null 2>/dev/null &\n",
+            "printf '%s\\n' \"$!\" >> \"$1\"\n",
+        )
+        .to_string(),
+        "sh".to_string(),
+        pid_file.display().to_string(),
+        epipe_marker.display().to_string(),
+    ];
+
+    let (output, stdout_weak, stderr_weak, abandoned_weak) =
+        run_command_with_wait_delay_sync_observed(
+            "/bin/sh",
+            &args,
+            &[],
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_millis(120),
+        )
+        .expect("sync command with active grandchild writer must return after wait_delay");
+
+    assert_eq!(
+        finish_exec_output("/bin/sh", output).as_deref(),
+        Ok("sync-waitdelay-tok"),
+        "first stdout line must still resolve cleanly"
+    );
+    assert_eq!(
+        stdout_weak.strong_count(),
+        0,
+        "stdout buffer Arc must drop immediately on return (no strong ref retained by reader thread)"
+    );
+    assert!(stdout_weak.upgrade().is_none());
+    assert_eq!(
+        stderr_weak.strong_count(),
+        0,
+        "stderr buffer Arc must drop immediately on return"
+    );
+    assert!(stderr_weak.upgrade().is_none());
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let threads_exited = abandoned_weak.strong_count() == 0;
+        let saw_epipe = std::fs::read_to_string(&epipe_marker).ok().as_deref() == Some("epipe\n");
+        if threads_exited && saw_epipe {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "reader thread / ChildStdout FD must close promptly and deliver EPIPE (threads_exited={threads_exited}, saw_epipe={saw_epipe})"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}

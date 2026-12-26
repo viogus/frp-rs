@@ -52,17 +52,15 @@ pub const FRP_TLS_HEAD_BYTE: u8 = 0x17;
 /// Go frp v0.69.1 clients may send this directly without the 0x17 prefix.
 pub const FRP_TLS_DIRECT_BYTE: u8 = 0x16;
 
-/// Client-side TLS handshake bound.
+/// Historical 30-second client-side TLS handshake bound, retained for public
+/// API compatibility.
 ///
-/// Deliberate Rust-only hardening: Go frp's client TLS handshake is
-/// UNBOUNDED — golib's `DialContext` `WithTimeout` covers the TCP connect
-/// only (`net.Dialer` returns once the socket is connected; the rustls
-/// handshake then waits for ServerHello with no deadline, and a silent or
-/// half-open peer parks the task + fd until the OS TCP timeout, minutes
-/// later). The frp-rs server already bounds TLS *accept* at 30s
-/// (`POST_HANDSHAKE_READ_TIMEOUT` family in frp-server); this const brings
-/// the client dial side to the same family. Same precedent as the SSH
-/// gateway per-IP throttle: a Rust-only hardening over Go semantics.
+/// Originally introduced as a Rust-only hardening because older Go frp left
+/// client TLS handshakes unbounded after TCP connect. Go frp `#5706` unified
+/// outbound client dials — including TCP, KCP, and WSS TLS handshakes in
+/// [`dial_server`] — onto one shared `DialOptions::dial_timeout_secs` deadline
+/// (`0` disables the deadline), so [`dial_server`] now honors
+/// `DialOptions::dial_timeout_secs` rather than this fixed 30s constant.
 pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Convert `dial_timeout_secs` into an optional handshake write timeout.
@@ -80,28 +78,6 @@ pub fn handshake_write_timeout_from_secs(secs: u64) -> Option<Duration> {
 pub fn dial_deadline_from_secs(secs: u64) -> Option<tokio::time::Instant> {
     handshake_write_timeout_from_secs(secs)
         .and_then(|dur| tokio::time::Instant::now().checked_add(dur))
-}
-
-/// `TlsConnector::connect` bounded by `timeout`. Returns
-/// `io::ErrorKind::TimedOut` when the handshake does not complete in time
-/// (the underlying stream is dropped, closing the socket).
-#[cfg(all(test, feature = "tls"))]
-async fn connect_tls_with_timeout<S>(
-    connector: &tokio_rustls::TlsConnector,
-    server_name: rustls::pki_types::ServerName<'static>,
-    stream: S,
-    timeout: Duration,
-) -> io::Result<tokio_rustls::client::TlsStream<S>>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    match tokio::time::timeout(timeout, connector.connect(server_name, stream)).await {
-        Ok(res) => res,
-        Err(_elapsed) => Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!("TLS handshake did not complete within {timeout:?}"),
-        )),
-    }
 }
 
 /// Result of peeking the first byte on the main accept port.
@@ -1856,11 +1832,11 @@ async fn dial_server_quic(
         &opts.server_addr
     };
     let ca_file = opts.tls_ca_file.as_deref();
-    let (stream, _conn) = crate::quic::dial_quic(
+    let (stream, _conn) = crate::quic::dial_quic_until(
         &addr,
         server_name,
         ca_file,
-        Some(opts.dial_timeout_secs),
+        deadline,
         opts.tls_use_system_ca,
         opts.tls_skip_verify,
     )

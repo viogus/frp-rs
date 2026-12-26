@@ -313,11 +313,11 @@ async fn handle_visitor_conn(
         raw_stream
     };
 
-    // Bound the handshake response waits (mirrors
-    // read_start_work_conn_with_timeout in work_conn.rs): a server that
-    // accepts the dial but never answers must not pin this connection's
-    // task (and its user connection) forever.
-    let resp_timeout = Duration::from_secs(dial_timeout_secs.max(1));
+    // Bound the handshake response waits (`#5706` preserves a 10s read timeout
+    // when `dial_timeout_secs == 0`): a server that accepts the dial but never
+    // answers must not pin this connection's task (and its user connection)
+    // forever.
+    let resp_timeout = crate::visitor::visitor_response_read_timeout(dial_timeout_secs);
 
     // 2. Login
     let timestamp = std::time::SystemTime::now()
