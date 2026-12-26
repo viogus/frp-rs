@@ -618,7 +618,7 @@ impl Service {
             .unwrap_or(frp_core::KCP_SENDER_THREAD_DEFAULT);
         let wc_bind_addr = opt_if_empty!(cfg_local.connect_server_local_ip);
         let wc_proxy_url = cfg_local.proxy_url.clone();
-        let wc_dial_timeout_secs = cfg_local.dial_server_timeout.max(1) as u64;
+        let wc_dial_timeout_secs = cfg_local.dial_server_timeout.max(0) as u64;
         let wc_quic_open_bi_timeout = (cfg_local.dial_server_timeout > 0)
             .then(|| Duration::from_secs(cfg_local.dial_server_timeout as u64));
 
@@ -1012,7 +1012,7 @@ impl Service {
                         let transport_tcp_mux_keepalive = cfg_local.tcp_mux_keepalive_interval;
                         let transport_tcp_mux_keepalive_timeout =
                             cfg_local.tcp_mux_keepalive_timeout;
-                        let transport_dial_timeout = cfg_local.dial_server_timeout.max(1) as u64;
+                        let transport_dial_timeout = cfg_local.dial_server_timeout.max(0) as u64;
                         let transport_keepalive = cfg_local.dial_server_keepalive.max(0) as u64;
                         let transport_tcp_send_buf = cfg_local.tcp_send_buffer_size;
                         let transport_tcp_recv_buf = cfg_local.tcp_recv_buffer_size;
@@ -1096,7 +1096,7 @@ impl Service {
             let transport_tcp_mux = cfg_local.tcp_mux;
             let transport_tcp_mux_keepalive = cfg_local.tcp_mux_keepalive_interval;
             let transport_tcp_mux_keepalive_timeout = cfg_local.tcp_mux_keepalive_timeout;
-            let transport_dial_timeout = cfg_local.dial_server_timeout.max(1) as u64;
+            let transport_dial_timeout = cfg_local.dial_server_timeout.max(0) as u64;
             let transport_keepalive = cfg_local.dial_server_keepalive.max(0) as u64;
             let transport_tcp_send_buf = cfg_local.tcp_send_buffer_size;
             let transport_tcp_recv_buf = cfg_local.tcp_recv_buffer_size;

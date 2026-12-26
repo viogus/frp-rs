@@ -511,7 +511,9 @@ pub(crate) async fn run_virtual_net_visitor(config: VirtualNetVisitorConfig) {
             Some(user.as_str()).filter(|s| !s.is_empty()),
             Some(run_id.as_str()).filter(|s| !s.is_empty()),
         );
-        if let Err(e) = server_conn.write_v1_frame(&nvc).await {
+        if let Err(e) =
+            write_visitor_conn_handshake(&mut server_conn, false, &nvc, dial_timeout_secs).await
+        {
             warn!(visitor_name = %name, error = %e, "Virtual net visitor '{}': send NewVisitorConn failed: {}", name, e);
             if wait_after_virtual_net_error(&name, &shutdown, &cancel, &mut consecutive_errors)
                 .await

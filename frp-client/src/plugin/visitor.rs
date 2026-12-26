@@ -365,9 +365,13 @@ async fn handle_visitor_conn(
     } else {
         login.privilege_key = auth_cfg.generate_login_key(timestamp);
     }
-    write_msg_v1(&mut server_stream, &FrpMessage::Login(Box::new(login)))
-        .await
-        .map_err(|e| format!("write login: {e}"))?;
+    write_plugin_v1_handshake(
+        &mut server_stream,
+        &FrpMessage::Login(Box::new(login)),
+        dial_timeout_secs,
+        "write login",
+    )
+    .await?;
 
     match tokio::time::timeout(resp_timeout, read_msg_v1(&mut server_stream))
         .await
@@ -393,9 +397,13 @@ async fn handle_visitor_conn(
         None,
         None,
     );
-    write_msg_v1(&mut server_stream, &nvc)
-        .await
-        .map_err(|e| format!("write NewVisitorConn: {e}"))?;
+    write_plugin_v1_handshake(
+        &mut server_stream,
+        &nvc,
+        dial_timeout_secs,
+        "write NewVisitorConn",
+    )
+    .await?;
 
     // 4. Read NewVisitorConnResp
     match tokio::time::timeout(resp_timeout, read_msg_v1(&mut server_stream))
@@ -482,4 +490,82 @@ async fn handle_visitor_conn(
     }
 
     Ok(())
+}
+
+async fn write_plugin_v1_handshake(
+    stream: &mut transport::IoStream,
+    msg: &FrpMessage,
+    dial_timeout_secs: u64,
+    step: &'static str,
+) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+
+    let deadline = frp_core::transport::dial_deadline_from_secs(dial_timeout_secs);
+    let write_fut = async {
+        write_msg_v1(stream, msg)
+            .await
+            .map_err(|e| format!("{step}: {e}"))?;
+        stream
+            .flush()
+            .await
+            .map_err(|e| format!("{step} flush: {e}"))
+    };
+    match deadline {
+        Some(dl) => tokio::time::timeout_at(dl, write_fut)
+            .await
+            .map_err(|_| format!("{step}: timeout after {dial_timeout_secs}s"))?,
+        None => write_fut.await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn plugin_visitor_handshake_write_timeout_enforced_and_zero_disables() {
+        use tokio::io::AsyncReadExt;
+
+        let nvc = crate::proxy::create_visitor_conn_msg(
+            "plugin-stcp",
+            "sk",
+            false,
+            false,
+            None,
+            None,
+            None,
+        );
+
+        let (client_dup, _held_peer) = tokio::io::duplex(4);
+        let mut stalled = transport::IoStream::SshChannel(Box::new(client_dup));
+        let started = std::time::Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_millis(2500),
+            write_plugin_v1_handshake(&mut stalled, &nvc, 1, "write NewVisitorConn"),
+        )
+        .await
+        .expect("plugin visitor write timeout must fire within 2.5s");
+        assert!(res.is_err());
+        assert!(started.elapsed() < Duration::from_millis(2500));
+
+        let (client_dup, mut peer_dup) = tokio::io::duplex(4);
+        let mut stream = transport::IoStream::SshChannel(Box::new(client_dup));
+        let drain = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            let mut buf = [0u8; 256];
+            let mut total = 0usize;
+            while let Ok(n) = peer_dup.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                total += n;
+            }
+            total
+        });
+        write_plugin_v1_handshake(&mut stream, &nvc, 0, "write NewVisitorConn")
+            .await
+            .expect("dial_timeout_secs = 0 must disable plugin visitor write timeout");
+        drop(stream);
+        assert!(drain.await.unwrap() > 10);
+    }
 }

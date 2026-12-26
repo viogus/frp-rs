@@ -459,7 +459,14 @@ pub(crate) async fn run_visitor_listener(config: VisitorListenerConfig) {
                             Some(rid).filter(|s| !s.is_empty()),
                         );
                         debug!(visitor_name = %visitor_name, "NewVisitorConn message prepared");
-                        if let Err(e) = server_conn.write_v1_frame(&nvc).await {
+                        if let Err(e) = write_visitor_conn_handshake(
+                            &mut server_conn,
+                            false,
+                            &nvc,
+                            transport.dial_timeout_secs,
+                        )
+                        .await
+                        {
                             warn!(visitor_name = %visitor_name, error = %e, "Visitor '{}': STCP fallback send NewVisitorConn failed: {}", visitor_name, e);
                             return;
                         }
@@ -553,7 +560,14 @@ pub(crate) async fn run_visitor_listener(config: VisitorListenerConfig) {
                             Some(rid).filter(|s| !s.is_empty()),
                         );
                         debug!(visitor_name = %visitor_name, "NewVisitorConn message prepared");
-                        if let Err(e) = server_conn.write_v1_frame(&nvc).await {
+                        if let Err(e) = write_visitor_conn_handshake(
+                            &mut server_conn,
+                            false,
+                            &nvc,
+                            transport.dial_timeout_secs,
+                        )
+                        .await
+                        {
                             warn!(visitor_name = %visitor_name, error = %e, "Visitor '{}': send NewVisitorConn failed: {}", visitor_name, e);
                             return;
                         }

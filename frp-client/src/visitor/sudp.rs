@@ -439,16 +439,9 @@ async fn connect_sudp_visitor_stream(
     // The server's accept loop consumes the magic, detects V2, and routes the
     // frame to handle_visitor_conn_inner; all subsequent frames on the
     // connection are magic-less V2 frames.
-    let send_result = async {
-        if v2 {
-            frp_core::protocol::write_v2_magic(&mut server_conn).await?;
-            server_conn.write_v2_frame(&nvc).await
-        } else {
-            server_conn.write_v1_frame(&nvc).await
-        }
-    }
-    .await;
-    if let Err(e) = send_result {
+    if let Err(e) =
+        write_visitor_conn_handshake(&mut server_conn, v2, &nvc, transport.dial_timeout_secs).await
+    {
         warn!(visitor_name = %visitor_name, error = %e, "SUDP visitor '{}': send NewVisitorConn failed: {}", visitor_name, e);
         return None;
     }

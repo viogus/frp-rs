@@ -235,7 +235,7 @@ impl ControlConnection {
             kcp_sender_thread: self.kcp_sender_thread,
             proxy_url: opt_if_empty!(self.proxy_url),
             v2: self.v2,
-            dial_timeout_secs: self.dial_server_timeout.max(1) as u64,
+            dial_timeout_secs: self.dial_server_timeout.max(0) as u64,
         };
 
         // Establish transport connection.
@@ -311,45 +311,11 @@ impl ControlConnection {
             }
         };
 
-        // V2: ClientHello/ServerHello handshake on yamux-wrapped stream.
-        // Go frp compat (v0.70.1): Login is pipelined after ClientHello,
-        // BEFORE receiving ServerHello. This means the Login message goes
-        // over the wire before the server's ServerHello response is read.
-        // See /tmp/frp-source/client/control_session.go:140-203.
-        let mut crypto_ctx = None;
-        let mut client_hello_json: Option<Vec<u8>> = None;
-        if self.v2 {
-            // Write V2 magic on the fully-established transport stream.
-            // dial_server() no longer writes magic — control.rs is the single
-            // call site for all transports, matching Go frp v0.70 where
-            // WriteMagicIfV2 happens on the connector result after TLS/WS/mux
-            // (client/control_session.go:140-141).
-            frp_core::protocol::write_v2_magic(&mut io_stream).await?;
-            let transport_name = match self.transport_protocol {
-                TransportProtocol::Tcp => "tcp",
-                #[cfg(feature = "kcp")]
-                TransportProtocol::Kcp => "kcp",
-                #[cfg(feature = "quic")]
-                TransportProtocol::Quic => "quic",
-                #[cfg(feature = "websocket")]
-                TransportProtocol::WebSocket => "websocket",
-                #[cfg(feature = "websocket")]
-                TransportProtocol::Wss => "wss",
-                #[allow(unreachable_patterns)]
-                _ => "tcp",
-            };
-            // Step 1: Send ClientHello only (don't wait for ServerHello yet).
-            let ch_json = frp_core::v2_handshake::v2_handshake_client_send_hello(
-                &mut io_stream,
-                transport_name,
-                self.tls_enable,
-                self.tcp_mux,
-                true, // with_crypto
-            )
-            .await?;
-            client_hello_json = Some(ch_json);
-        }
-
+        // Construct Login (including hostname resolution and OIDC token fetch)
+        // BEFORE starting wire writes so slow OIDC token endpoints do not
+        // consume the shared [write_v2_magic + ClientHello + Login] write
+        // deadline (Go frp `#5706` parity).
+        //
         // Milliseconds precision: the server's duplicate-(run_id, ts) replay
         // detection keys on this value, and frpc reuses its run_id across
         // reconnects — a seconds-precision ts collides when a reconnect
@@ -398,9 +364,6 @@ impl ControlConnection {
 
         let login = FrpMessage::Login(Box::new(login));
 
-        // Step 2: Send Login frame immediately after ClientHello (Go frp compat:
-        // pipelined before ServerHello).
-        //
         // SECURITY: V2 Login (containing privilege_key) is sent as a plaintext
         // V2 frame before AEAD keys are derived from the handshake. Without
         // transport encryption (TLS or QUIC's built-in TLS 1.3), a passive
@@ -432,11 +395,37 @@ impl ControlConnection {
                 }
             );
         }
-        if self.v2 {
-            io_stream.write_v2_frame(&login).await?;
-        } else {
-            io_stream.write_v1_frame(&login).await?;
-        }
+
+        let transport_name = match self.transport_protocol {
+            TransportProtocol::Tcp => "tcp",
+            #[cfg(feature = "kcp")]
+            TransportProtocol::Kcp => "kcp",
+            #[cfg(feature = "quic")]
+            TransportProtocol::Quic => "quic",
+            #[cfg(feature = "websocket")]
+            TransportProtocol::WebSocket => "websocket",
+            #[cfg(feature = "websocket")]
+            TransportProtocol::Wss => "wss",
+            #[allow(unreachable_patterns)]
+            _ => "tcp",
+        };
+
+        // V2: ClientHello/ServerHello handshake on yamux-wrapped stream.
+        // Go frp compat (v0.70.1): Login is pipelined after ClientHello,
+        // BEFORE receiving ServerHello. `[write_v2_magic + ClientHello + Login]`
+        // (or V1 `[Login + flush]`) share one `dial_server_timeout` write
+        // budget when `dial_server_timeout > 0` (`#5706`).
+        let mut crypto_ctx = None;
+        let mut client_hello_json = write_control_login_handshake(
+            &mut io_stream,
+            self.v2,
+            transport_name,
+            self.tls_enable,
+            self.tcp_mux,
+            &login,
+            self.dial_server_timeout,
+        )
+        .await?;
         info!("Login sent, waiting for response...");
 
         // Step 3: Read ServerHello (Go frp compat: ServerHello arrives after Login).
@@ -616,6 +605,52 @@ async fn hostname() -> String {
     HOSTNAME.get_or_init(|| h).clone()
 }
 
+/// Write the client control login wire frames (`[write_v2_magic + ClientHello + Login]`
+/// in V2, or `[Login + flush]` in V1) under one shared `dial_server_timeout`
+/// deadline when `dial_server_timeout > 0` (`None` when `<= 0`).
+pub(crate) async fn write_control_login_handshake(
+    io_stream: &mut IoStream,
+    v2: bool,
+    transport_name: &'static str,
+    tls_enable: bool,
+    tcp_mux: bool,
+    login: &FrpMessage,
+    dial_server_timeout: i64,
+) -> Result<Option<Vec<u8>>, frp_core::Error> {
+    let timeout_secs = dial_server_timeout.max(0) as u64;
+    let deadline = frp_core::transport::dial_deadline_from_secs(timeout_secs);
+    let write_fut = async {
+        if v2 {
+            frp_core::protocol::write_v2_magic(io_stream).await?;
+            let ch_json = frp_core::v2_handshake::v2_handshake_client_send_hello(
+                io_stream,
+                transport_name,
+                tls_enable,
+                tcp_mux,
+                true, // with_crypto
+            )
+            .await?;
+            io_stream.write_v2_frame(login).await?;
+            Ok::<Option<Vec<u8>>, frp_core::Error>(Some(ch_json))
+        } else {
+            io_stream.write_v1_frame(login).await?;
+            io_stream
+                .flush()
+                .await
+                .map_err(|e| frp_core::Error::Transport(format!("flush login: {e}").into()))?;
+            Ok::<Option<Vec<u8>>, frp_core::Error>(None)
+        }
+    };
+    match deadline {
+        Some(dl) => tokio::time::timeout_at(dl, write_fut).await.map_err(|_| {
+            frp_core::Error::Transport(
+                format!("control login handshake write timeout ({timeout_secs}s)").into(),
+            )
+        })?,
+        None => write_fut.await,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -638,5 +673,294 @@ mod tests {
         assert!(!propose_mux_for_transport(false, &TransportProtocol::Tcp));
         #[cfg(feature = "kcp")]
         assert!(!propose_mux_for_transport(false, &TransportProtocol::Kcp));
+    }
+
+    /// Runtime pin for `#5706`: `ControlConnection::login` with `dial_server_timeout <= 0`
+    /// must pass `dial_timeout_secs = 0` (disabled) rather than clamping via `.max(1)`.
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn control_login_negative_dial_timeout_disables_clamp_and_handshake_write_timeout() {
+        use tokio::io::AsyncReadExt;
+
+        let tls_cfg =
+            Arc::new(frp_core::transport::generate_self_signed_tls_config().expect("tls cfg"));
+        let acceptor = tokio_rustls::TlsAcceptor::from(tls_cfg);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut head = [0u8; 1];
+            sock.read_exact(&mut head).await.unwrap();
+            assert_eq!(head[0], frp_core::transport::FRP_TLS_HEAD_BYTE);
+            // Delay > 1.0s during TLS handshake: `.max(1)` clamp fails here at 1s.
+            tokio::time::sleep(Duration::from_millis(1250)).await;
+            let tls = acceptor.accept(sock).await.expect("accept TLS");
+            let mut io = IoStream::Tls(Box::new(tls), "127.0.0.1:0".parse().unwrap());
+            let frame = io.read_v1_frame().await.expect("read Login");
+            assert!(matches!(frame, FrpMessage::Login(_)));
+            io.write_v1_frame(&FrpMessage::LoginResp(msg::LoginResp {
+                version: Some(VERSION.into()),
+                run_id: Some("run-no-clamp".into()),
+                error: None,
+                server_additional_auth_scopes: None,
+            }))
+            .await
+            .expect("write LoginResp");
+            let _ = io.flush().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+
+        let mut ctl = ControlConnection::new(
+            "127.0.0.1".into(),
+            port,
+            Arc::new(AuthConfig::with_token("secret")),
+            TransportProtocol::Tcp,
+            0,
+            String::new(),
+            String::new(),
+            true, // tls_enable
+            "localhost".into(),
+            None,
+            true, // tls_skip_verify
+            false,
+            None,
+            None,
+            None,
+            false, // tcp_mux
+            false,
+            0,
+            30,
+            0,
+            None,
+            false, // v1
+            0,
+            0,
+            frp_core::KCP_DEAD_LINK_DEFAULT,
+            true,
+            frp_core::KCP_SENDER_THREAD_DEFAULT,
+            None,
+            std::collections::HashMap::new(),
+            String::new(),
+            String::new(),
+            None,
+            -1, // dial_server_timeout <= 0 disables dial & handshake write timeouts
+            #[cfg(feature = "quic")]
+            frp_core::quic::QuicTransportParams::default(),
+        );
+
+        let login_res = tokio::time::timeout(Duration::from_secs(5), ctl.login())
+            .await
+            .expect("login hung")
+            .expect("dial_server_timeout = -1 must disable dial clamp and succeed past 1.25s");
+        assert_eq!(login_res.1, "run-no-clamp");
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn control_login_handshake_write_timeout_enforced_and_zero_disables() {
+        use tokio::io::AsyncReadExt;
+
+        assert_eq!(
+            frp_core::transport::handshake_write_timeout_from_secs(0),
+            None
+        );
+        assert_eq!(
+            frp_core::transport::handshake_write_timeout_from_secs(1),
+            Some(Duration::from_secs(1))
+        );
+
+        let login = FrpMessage::Login(Box::new(msg::Login {
+            version: Some(VERSION.into()),
+            hostname: Some("test-host".into()),
+            os: Some("linux".into()),
+            arch: Some("amd64".into()),
+            user: None,
+            run_id: None,
+            client_id: None,
+            pool_count: Some(1),
+            timestamp: Some(12345),
+            privilege_key: Some("deadbeef".into()),
+            metas: None,
+            client_spec: None,
+            multiplexer: None,
+        }));
+
+        // 1) `dial_server_timeout = 1`: stalled 4-byte DuplexStream times out
+        //    [write_v2_magic + ClientHello + Login] within < 2.5s.
+        let (client_dup, _held_peer) = tokio::io::duplex(4);
+        let mut stalled_io = IoStream::SshChannel(Box::new(client_dup));
+        let started = std::time::Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_millis(2500),
+            write_control_login_handshake(&mut stalled_io, true, "tcp", false, false, &login, 1),
+        )
+        .await
+        .expect("control login write timeout must fire within 2.5s");
+        assert!(res.is_err(), "stalled V2 login write must fail");
+        assert!(
+            started.elapsed() < Duration::from_millis(2500),
+            "elapsed {:?}",
+            started.elapsed()
+        );
+
+        // 2) `dial_server_timeout = 0` (and `-1`): write deadline is disabled
+        //    (`None`), so a peer that starts draining after 1.2s succeeds; and
+        //    `i64::MAX` does not overflow `Instant`.
+        for raw_timeout in [0i64, -1i64, i64::MAX] {
+            let delay_ms = if raw_timeout <= 0 { 1200u64 } else { 10u64 };
+            let (client_dup, mut peer_dup) = tokio::io::duplex(4);
+            let mut io = IoStream::SshChannel(Box::new(client_dup));
+            let drain = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                let mut total = 0usize;
+                let mut buf = [0u8; 256];
+                while let Ok(n) = peer_dup.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                }
+                total
+            });
+            let ch = write_control_login_handshake(
+                &mut io,
+                true,
+                "tcp",
+                false,
+                false,
+                &login,
+                raw_timeout,
+            )
+            .await
+            .expect("disabled or huge timeout must not fail while peer eventually drains");
+            assert!(ch.is_some(), "V2 ClientHello JSON returned");
+            drop(io);
+            let drained = drain.await.unwrap();
+            assert!(drained > frp_core::protocol::V2_MAGIC_LEN);
+        }
+    }
+
+    #[cfg(feature = "oidc")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn control_login_oidc_fetch_excluded_from_handshake_write_timeout() {
+        use frp_core::config::{ExecSource, ValueSource};
+
+        // Token source sleeps 1.2s (> dial_server_timeout = 1s) before emitting
+        // the OIDC token. Because `ControlConnection::login` resolves `hostname()`
+        // and `oidc.set_login()` BEFORE starting the [write_v2_magic + ClientHello + Login]
+        // write budget, the 1.2s OIDC fetch must NOT exhaust the 1s socket write deadline.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script_path = dir.path().join("slow-oidc.sh");
+        std::fs::write(&script_path, "sleep 1.2\nprintf 'oidc-jwt-token'\n").unwrap();
+
+        let source = ValueSource {
+            source_type: "exec".to_string(),
+            file: None,
+            exec: Some(ExecSource {
+                command: "sh".to_string(),
+                args: vec![script_path.to_str().unwrap().to_owned()],
+                env: Vec::new(),
+            }),
+        };
+        let oidc = OidcClient::new(
+            "oidc-client".into(),
+            String::new(),
+            String::new(),
+            None,
+            String::new(),
+            None,
+            &std::collections::HashMap::new(),
+            None,
+            false,
+            None,
+            Some(source),
+        )
+        .await
+        .expect("oidc client");
+
+        // Full V2 server responder to verify end-to-end login succeeds despite
+        // 1.2s OIDC delay AND that V2 magic/ClientHello/Login arrive back-to-back
+        // after OIDC completes.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let replay = frp_core::protocol::read_v2_magic_or_replay(&mut sock)
+                .await
+                .expect("read V2 magic");
+            assert!(replay.is_none(), "expected V2 magic");
+            let first_wire_byte_at = std::time::Instant::now();
+            let mut io = IoStream::Tcp(sock);
+            let (pre, _ctx) = frp_core::v2_handshake::v2_handshake_server(&mut io)
+                .await
+                .expect("v2 server handshake");
+            assert!(pre.is_none());
+            match io.read_v2_frame().await.expect("read V2 Login") {
+                FrpMessage::Login(l) => {
+                    assert_eq!(l.privilege_key.as_deref(), Some("oidc-jwt-token"));
+                }
+                other => panic!("expected Login, got {other:?}"),
+            }
+            assert!(
+                first_wire_byte_at.elapsed() < Duration::from_millis(500),
+                "OIDC fetch must complete before V2 magic is written (wire gap {:?})",
+                first_wire_byte_at.elapsed()
+            );
+            io.write_v2_frame(&FrpMessage::LoginResp(msg::LoginResp {
+                version: Some(VERSION.into()),
+                run_id: Some("run-oidc-ok".into()),
+                error: None,
+                server_additional_auth_scopes: None,
+            }))
+            .await
+            .expect("write V2 LoginResp");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+
+        let mut ctl = ControlConnection::new(
+            "127.0.0.1".into(),
+            port,
+            Arc::new(AuthConfig::with_token("")),
+            TransportProtocol::Tcp,
+            0,
+            String::new(),
+            String::new(),
+            false,
+            String::new(),
+            None,
+            false,
+            false,
+            None,
+            None,
+            None,
+            false,
+            false,
+            0,
+            30,
+            0,
+            None,
+            true, // v2 = true
+            0,
+            0,
+            frp_core::KCP_DEAD_LINK_DEFAULT,
+            true,
+            frp_core::KCP_SENDER_THREAD_DEFAULT,
+            Some(Arc::new(oidc)),
+            std::collections::HashMap::new(),
+            String::new(),
+            String::new(),
+            None,
+            1, // dial_server_timeout = 1s
+            #[cfg(feature = "quic")]
+            frp_core::quic::QuicTransportParams::default(),
+        );
+
+        let res = tokio::time::timeout(Duration::from_secs(5), ctl.login())
+            .await
+            .expect("oidc login hung")
+            .expect("1.2s OIDC fetch must be excluded from 1s login handshake write budget");
+        assert_eq!(res.1, "run-oidc-ok");
+        srv.await.unwrap();
     }
 }

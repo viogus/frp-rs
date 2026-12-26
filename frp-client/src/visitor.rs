@@ -238,6 +238,41 @@ fn plan_visitor_dial(
     }
 }
 
+/// Write a visitor connection handshake (`[write_v2_magic + NewVisitorConn]` in
+/// V2, or `[NewVisitorConn + flush]` in V1) under one shared
+/// `dial_timeout_secs` deadline when `dial_timeout_secs > 0` (`None` when `0`,
+/// Go frp `#5706`).
+async fn write_visitor_conn_handshake(
+    server_conn: &mut IoStream,
+    v2: bool,
+    nvc: &FrpMessage,
+    dial_timeout_secs: u64,
+) -> Result<(), frp_core::Error> {
+    use tokio::io::AsyncWriteExt;
+
+    let deadline = frp_core::transport::dial_deadline_from_secs(dial_timeout_secs);
+    let write_fut = async {
+        if v2 {
+            frp_core::protocol::write_v2_magic(server_conn).await?;
+            server_conn.write_v2_frame(nvc).await?;
+        } else {
+            server_conn.write_v1_frame(nvc).await?;
+            server_conn.flush().await.map_err(|e| {
+                frp_core::Error::Transport(format!("flush NewVisitorConn: {e}").into())
+            })?;
+        }
+        Ok(())
+    };
+    match deadline {
+        Some(dl) => tokio::time::timeout_at(dl, write_fut).await.map_err(|_| {
+            frp_core::Error::Transport(
+                format!("NewVisitorConn handshake write timeout ({dial_timeout_secs}s)").into(),
+            )
+        })?,
+        None => write_fut.await,
+    }
+}
+
 // ── Persistent XTCP tunnel session (Go frp v0.71 keepTunnelOpenWorker) ──
 //
 // Go frp v0.71 keeps ONE hole-punched data-plane session per XTCP visitor
@@ -1604,5 +1639,103 @@ mod bridge_cancel_tests {
             .await
             .expect("bridge must abort when the connection token is cancelled")
             .expect("bridge task must not panic");
+    }
+
+    #[tokio::test]
+    async fn visitor_handshake_write_timeout_enforced_and_zero_disables() {
+        use tokio::io::AsyncReadExt;
+
+        // `dial_timeout_secs = 0` flows unmodified into DialOptions (no `.max(1)` clamp).
+        let transport_zero = VisitorTransportConfig {
+            tcp_mux: false,
+            tcp_mux_keepalive_interval: 30,
+            tcp_mux_keepalive_timeout: 0,
+            proxy_url: None,
+            dns_server: None,
+            dial_timeout_secs: 0,
+            keepalive_secs: 0,
+            connect_bind_addr: None,
+            tcp_send_buffer_size: 0,
+            tcp_recv_buffer_size: 0,
+            disable_custom_tls_first_byte: false,
+            tls_cert_file: None,
+            tls_key_file: None,
+            tls_use_system_ca: false,
+            v2: false,
+        };
+        let plan = plan_visitor_dial(
+            "127.0.0.1",
+            7000,
+            &TransportProtocol::Tcp,
+            false,
+            "",
+            &None,
+            &transport_zero,
+        );
+        assert_eq!(plan.opts.dial_timeout_secs, 0);
+        assert_eq!(
+            frp_core::transport::handshake_write_timeout_from_secs(0),
+            None
+        );
+
+        let nvc = crate::proxy::create_visitor_conn_msg(
+            "secret-stcp",
+            "sk",
+            false,
+            false,
+            None,
+            Some("user"),
+            Some("run-1"),
+        );
+
+        // 1) `dial_timeout_secs = 1`: stalled 4-byte DuplexStream times out
+        //    both V1 [NewVisitorConn] and V2 [write_v2_magic + NewVisitorConn] within < 2.5s.
+        for v2 in [false, true] {
+            let (client_dup, _held_peer) = tokio::io::duplex(4);
+            let mut stalled_conn = IoStream::SshChannel(Box::new(client_dup));
+            let started = std::time::Instant::now();
+            let res = tokio::time::timeout(
+                Duration::from_millis(2500),
+                write_visitor_conn_handshake(&mut stalled_conn, v2, &nvc, 1),
+            )
+            .await
+            .expect("NewVisitorConn write timeout must fire within 2.5s");
+            assert!(
+                res.is_err(),
+                "stalled NewVisitorConn write (v2={v2}) must fail"
+            );
+            assert!(
+                started.elapsed() < Duration::from_millis(2500),
+                "elapsed {:?}",
+                started.elapsed()
+            );
+        }
+
+        // 2) `dial_timeout_secs = 0` disables the write timeout (`None`), and
+        //    `u64::MAX` does not overflow `Instant`.
+        for secs in [0u64, u64::MAX] {
+            let delay_ms = if secs == 0 { 1200u64 } else { 10u64 };
+            let (client_dup, mut peer_dup) = tokio::io::duplex(4);
+            let mut conn = IoStream::SshChannel(Box::new(client_dup));
+            let drain = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                let mut total = 0usize;
+                let mut buf = [0u8; 256];
+                while let Ok(n) = peer_dup.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                }
+                total
+            });
+            write_visitor_conn_handshake(&mut conn, false, &nvc, secs)
+                .await
+                .expect(
+                    "disabled or huge NewVisitorConn write timeout must succeed once peer drains",
+                );
+            drop(conn);
+            assert!(drain.await.unwrap() > 10);
+        }
     }
 }

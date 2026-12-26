@@ -904,3 +904,157 @@ async fn test_connect_ws_raw_rejects_missing_accept_header() {
     );
     srv.await.unwrap();
 }
+
+#[cfg(feature = "tls")]
+#[test]
+fn dial_server_tls_handshake_respects_dial_timeout_budget_and_zero_disables() {
+    let _build_serial = crate::transport::tls::CONNECTOR_BUILD_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        // 1) `dial_timeout_secs = 1` bounds the TLS handshake after the `0x17`
+        //    head byte (must NOT wait 30s on TLS_HANDSHAKE_TIMEOUT).
+        let silent_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent_port = silent_listener.local_addr().unwrap().port();
+        let silent_srv = tokio::spawn(async move {
+            let (mut sock, _) = silent_listener.accept().await.unwrap();
+            let mut head = [0u8; 1];
+            sock.read_exact(&mut head).await.unwrap();
+            assert_eq!(head[0], FRP_TLS_HEAD_BYTE);
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            std::future::pending::<()>().await
+        });
+
+        let started = std::time::Instant::now();
+        let opts_1s = DialOptions {
+            server_addr: "127.0.0.1".into(),
+            server_port: silent_port,
+            tls_enable: true,
+            tls_skip_verify: true,
+            dial_timeout_secs: 1,
+            ..Default::default()
+        };
+        let res = tokio::time::timeout(Duration::from_millis(2500), dial_server(&opts_1s))
+            .await
+            .expect(
+                "dial_server TLS handshake must honor 1s dial_timeout_secs (< 2.5s), not wait 30s",
+            );
+        assert!(res.is_err(), "silent TLS peer must fail dial_server");
+        assert!(
+            started.elapsed() < Duration::from_millis(2500),
+            "elapsed {:?} exceeded 2.5s bound",
+            started.elapsed()
+        );
+        silent_srv.abort();
+
+        // 2) `dial_timeout_secs = 0` disables the dial/TLS deadline (neither
+        //    failing at 0ms in connect_direct_any nor clamping to 1s), and
+        // 3) `dial_timeout_secs = u64::MAX` uses checked_add without Instant overflow.
+        let tls_cfg = std::sync::Arc::new(generate_self_signed_tls_config().unwrap());
+        let acceptor = tokio_rustls::TlsAcceptor::from(tls_cfg);
+        let delayed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let delayed_port = delayed_listener.local_addr().unwrap().port();
+        let delayed_srv = tokio::spawn(async move {
+            for delay_ms in [1200u64, 10u64] {
+                let (mut sock, _) = delayed_listener.accept().await.unwrap();
+                let mut head = [0u8; 1];
+                sock.read_exact(&mut head).await.unwrap();
+                assert_eq!(head[0], FRP_TLS_HEAD_BYTE);
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                let _tls = acceptor.accept(sock).await.expect("server TLS accept");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+
+        let opts_zero = DialOptions {
+            server_addr: "127.0.0.1".into(),
+            server_port: delayed_port,
+            tls_enable: true,
+            tls_skip_verify: true,
+            dial_timeout_secs: 0,
+            ..Default::default()
+        };
+        let _io_zero = tokio::time::timeout(Duration::from_secs(5), dial_server(&opts_zero))
+            .await
+            .expect("zero dial_timeout_secs test hung")
+            .expect("dial_timeout_secs = 0 must disable dial/TLS timeout and survive 1.2s delay");
+
+        let opts_max = DialOptions {
+            server_addr: "127.0.0.1".into(),
+            server_port: delayed_port,
+            tls_enable: true,
+            tls_skip_verify: true,
+            dial_timeout_secs: u64::MAX,
+            ..Default::default()
+        };
+        let _io_max = tokio::time::timeout(Duration::from_secs(5), dial_server(&opts_max))
+            .await
+            .expect("u64::MAX dial_timeout_secs test hung")
+            .expect("dial_timeout_secs = u64::MAX must not overflow Instant");
+
+        delayed_srv.await.unwrap();
+    });
+}
+
+#[cfg(feature = "websocket")]
+#[tokio::test]
+async fn dial_server_ws_upgrade_respects_dial_timeout_budget() {
+    // 1) `dial_timeout_secs = 1` bounds the WebSocket HTTP 101 upgrade response
+    //    (must NOT wait 10s on hardcoded connect_ws_raw timeout).
+    let silent_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent_port = silent_listener.local_addr().unwrap().port();
+    let silent_srv = tokio::spawn(async move {
+        let (mut sock, _) = silent_listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = sock.read(&mut buf).await;
+        std::future::pending::<()>().await
+    });
+
+    let started = std::time::Instant::now();
+    let opts_1s = DialOptions {
+        server_addr: "127.0.0.1".into(),
+        server_port: silent_port,
+        protocol: TransportProtocol::WebSocket,
+        dial_timeout_secs: 1,
+        ..Default::default()
+    };
+    let res = tokio::time::timeout(Duration::from_millis(2500), dial_server(&opts_1s))
+        .await
+        .expect("dial_server WS upgrade must honor 1s dial_timeout_secs (< 2.5s), not wait 10s");
+    assert!(res.is_err(), "stalled WS peer must fail dial_server");
+    assert!(
+        started.elapsed() < Duration::from_millis(2500),
+        "elapsed {:?} exceeded 2.5s bound",
+        started.elapsed()
+    );
+    silent_srv.abort();
+
+    // 2) `dial_timeout_secs = 0` disables the WS upgrade deadline too.
+    let delayed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let delayed_port = delayed_listener.local_addr().unwrap().port();
+    let delayed_srv = tokio::spawn(async move {
+        let (sock, _) = delayed_listener.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let _ws = accept_websocket(IoStream::Tcp(sock))
+            .await
+            .expect("accept WS after 1.2s delay");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    });
+    let opts_zero = DialOptions {
+        server_addr: "127.0.0.1".into(),
+        server_port: delayed_port,
+        protocol: TransportProtocol::WebSocket,
+        dial_timeout_secs: 0,
+        ..Default::default()
+    };
+    let _io_zero = tokio::time::timeout(Duration::from_secs(5), dial_server(&opts_zero))
+        .await
+        .expect("zero WS dial_timeout_secs hung")
+        .expect("dial_timeout_secs = 0 must disable WS dial timeout and survive 1.2s delay");
+    delayed_srv.await.unwrap();
+}
