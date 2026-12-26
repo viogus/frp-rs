@@ -688,7 +688,7 @@ async fn relay_stcp_user_server(
             &closed,
             &abort,
             conn_cancel,
-            frp_core::bridge::relay_tcp_fast(user, srv),
+            frp_core::bridge::relay_tcp_fast(user, srv, None),
         )
         .await;
     } else {

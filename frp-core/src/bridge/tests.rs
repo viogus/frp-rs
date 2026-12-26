@@ -1580,7 +1580,7 @@ async fn relay_plain_pooled_byte_exact_and_half_close_fin_propagation() {
     };
     let (mut conn_a, mut conn_b) = (conn_a, conn_b);
 
-    let relay = tokio::spawn(async move { relay_plain_pooled(srv_a, srv_b).await });
+    let relay = tokio::spawn(async move { relay_plain_pooled(srv_a, srv_b, None).await });
 
     // Direction A -> B.
     let payload_a2b = pseudo_random_bytes(8192, 0xa2b2_a2b2);
@@ -1639,7 +1639,7 @@ async fn relay_plain_pooled_cancels_sibling_direction_on_error() {
     };
 
     let start = std::time::Instant::now();
-    let relay = tokio::spawn(async move { relay_plain_pooled(failing_a, b_w_bridge).await });
+    let relay = tokio::spawn(async move { relay_plain_pooled(failing_a, b_w_bridge, None).await });
 
     // Feed 8 KB: 4096 passes through, then the injected failure fires.
     let data = pseudo_random_bytes(8192, 0x0f41_aa11);
@@ -1692,7 +1692,9 @@ async fn relay_plain_pooled_abandons_idle_half_closed_peer() {
     let linger = Duration::from_millis(300);
     let start = std::time::Instant::now();
     let relay =
-        tokio::spawn(async move { relay_plain_pooled_with_linger(srv_a, srv_b, linger).await });
+        tokio::spawn(
+            async move { relay_plain_pooled_with_linger(srv_a, srv_b, linger, None).await },
+        );
 
     // Direction A -> B completes normally: 4 KiB then A's FIN.
     let payload = pseudo_random_bytes(4096, 0xa1a1_0001);
@@ -1752,7 +1754,9 @@ async fn relay_plain_pooled_linger_does_not_truncate_progressing_peer() {
     let gap = linger / 4;
     let start = std::time::Instant::now();
     let relay =
-        tokio::spawn(async move { relay_plain_pooled_with_linger(srv_a, srv_b, linger).await });
+        tokio::spawn(
+            async move { relay_plain_pooled_with_linger(srv_a, srv_b, linger, None).await },
+        );
 
     // A sends its request and half-closes: everything after this is on the
     // B -> A direction, which now runs under the linger.
@@ -2157,7 +2161,7 @@ async fn relay_tcp_pooled_byte_exact_and_abandons_idle_half_closed_peer() {
 
     let linger = Duration::from_millis(250);
     let relay =
-        tokio::spawn(async move { relay_tcp_pooled_with_linger(srv_a, srv_b, linger).await });
+        tokio::spawn(async move { relay_tcp_pooled_with_linger(srv_a, srv_b, linger, None).await });
 
     let a_to_b = pseudo_random_bytes(8192, 0xbeef_0001);
     let b_to_a = pseudo_random_bytes(4096, 0xbeef_0002);
@@ -2384,4 +2388,308 @@ fn batched_metric_counter_updates_cumulative_and_daily() {
     let (din, dout) = m.daily.snapshot();
     assert_eq!(din[0], 1024 + METRICS_BATCH_FLUSH_BYTES);
     assert_eq!(dout[0], 2048);
+}
+
+#[tokio::test]
+async fn fast_and_plain_relays_report_traffic_while_open_and_preserve_bytes_on_cancel() {
+    let clock = crate::metrics::TestCoarseClockGuard::new(100);
+
+    // 1. Live TCP pair via `relay_tcp_fast`: 64 KiB while open -> assert reported
+    // before close -> 32 KiB more + mid-stream abort without clean EOF -> assert
+    // exact 98,304 B preserved (0 lost, 0 double-counted).
+    {
+        let la = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lb = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut conn_a, srv_a) = {
+            let c = tokio::net::TcpStream::connect(la.local_addr().unwrap())
+                .await
+                .unwrap();
+            let s = la.accept().await.unwrap().0;
+            (c, s)
+        };
+        let (mut conn_b, srv_b) = {
+            let c = tokio::net::TcpStream::connect(lb.local_addr().unwrap())
+                .await
+                .unwrap();
+            let s = lb.accept().await.unwrap().0;
+            (c, s)
+        };
+
+        let metrics = Arc::new(crate::metrics::ProxyMetrics::new("tcp-fast-live".into()));
+        let metrics_task = metrics.clone();
+        let relay =
+            tokio::spawn(async move { relay_tcp_fast(srv_a, srv_b, Some(&metrics_task)).await });
+
+        let first_in = pseudo_random_bytes(64 * 1024, 0x5760_0001);
+        let first_out = pseudo_random_bytes(16 * 1024, 0x5760_0002);
+        conn_a.write_all(&first_in).await.unwrap();
+        conn_b.write_all(&first_out).await.unwrap();
+
+        let mut got_in = vec![0u8; first_in.len()];
+        conn_b.read_exact(&mut got_in).await.unwrap();
+        assert_eq!(got_in, first_in);
+
+        let mut got_out = vec![0u8; first_out.len()];
+        conn_a.read_exact(&mut got_out).await.unwrap();
+        assert_eq!(got_out, first_out);
+
+        clock.advance(crate::metrics::METRICS_FLUSH_INTERVAL_SECS);
+        // Yield so the relay observes idle/flush state while both ends stay open.
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            metrics.bytes_in(),
+            65_536,
+            "relay_tcp_fast must report 64 KiB bytes_in while both ends remain open"
+        );
+        assert_eq!(
+            metrics.bytes_out(),
+            16_384,
+            "relay_tcp_fast must report 16 KiB bytes_out while both ends remain open"
+        );
+
+        let second_in = pseudo_random_bytes(32 * 1024, 0x5760_0003);
+        conn_a.write_all(&second_in).await.unwrap();
+        let mut got_in2 = vec![0u8; second_in.len()];
+        conn_b.read_exact(&mut got_in2).await.unwrap();
+        assert_eq!(got_in2, second_in);
+
+        // Mid-stream abort without clean EOF (simulating bridge_cancel / select! drop).
+        relay.abort();
+        let _ = relay.await;
+
+        assert_eq!(
+            metrics.bytes_in(),
+            98_304,
+            "mid-stream cancel must preserve exact 96 KiB bytes_in (0 lost, 0 double-counted)"
+        );
+        assert_eq!(metrics.bytes_out(), 16_384);
+    }
+
+    // 2. Live duplex pair via `relay_plain_pooled` under continuous backpressure
+    // (source never hits Poll::Pending) -> 5s coarse-clock flushes while open ->
+    // mid-stream error/abort preserves exact relayed byte total.
+    {
+        // Keep `conn_a -> srv_a` buffer large (256 KiB) and `srv_b -> conn_b`
+        // buffer small (16 KiB) so `srv_a` always has unread data ready
+        // (zero Poll::Pending on `srv_a`) while `srv_b` parks on `write_all`.
+        let (mut conn_a, srv_a) = tokio::io::duplex(256 * 1024);
+        let (mut conn_b, srv_b) = tokio::io::duplex(16 * 1024);
+
+        let metrics = Arc::new(crate::metrics::ProxyMetrics::new(
+            "plain-pooled-live".into(),
+        ));
+        let metrics_task = metrics.clone();
+        let relay =
+            tokio::spawn(
+                async move { relay_plain_pooled(srv_a, srv_b, Some(&metrics_task)).await },
+            );
+
+        let burst = pseudo_random_bytes(192 * 1024, 0x5760_0004);
+        conn_a.write_all(&burst).await.unwrap();
+
+        // Drain 64 KiB (one full PoolGuard chunk) from conn_b at the initial
+        // coarse timestamp: srv_a still has 128 KiB queued, so srv_a NEVER
+        // returns Poll::Pending and metrics remain batched at 0.
+        let mut got = vec![0u8; 64 * 1024];
+        conn_b.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got[..], &burst[..64 * 1024]);
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            metrics.bytes_in(),
+            0,
+            "before 5s tick and without Poll::Pending, <1 MiB chunk stays batched"
+        );
+
+        // Advance coarse clock past the 5s flush window and drain the second
+        // 64 KiB PoolGuard chunk so copy_pooled completes its write at
+        // t >= last_flush + 5s while srv_a STILL has 64 KiB queued (zero Poll::Pending).
+        clock.advance(crate::metrics::METRICS_FLUSH_INTERVAL_SECS);
+        let mut step = vec![0u8; 64 * 1024];
+        conn_b.read_exact(&mut step).await.unwrap();
+        assert_eq!(&step[..], &burst[64 * 1024..128 * 1024]);
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            metrics.bytes_in() >= 64 * 1024,
+            "relay_plain_pooled must flush >= 64 KiB across 5s coarse-clock tick while open without Poll::Pending, got {}",
+            metrics.bytes_in()
+        );
+
+        // Abort mid-stream while the third 64 KiB chunk is backpressured, and
+        // verify exact byte conservation against total relayed into conn_b.
+        relay.abort();
+        let _ = relay.await;
+        drop(conn_a);
+
+        let mut remaining_relayed = Vec::new();
+        conn_b.read_to_end(&mut remaining_relayed).await.unwrap();
+        let exact_relayed = (128 * 1024) as u64 + remaining_relayed.len() as u64;
+        assert_eq!(
+            metrics.bytes_in(),
+            exact_relayed,
+            "relay_plain_pooled Drop flush on abort must conserve exact relayed bytes"
+        );
+    }
+
+    // 3. Standard open duplex `relay_plain_pooled` check: 64 KiB open -> 65,536 B,
+    // then 32 KiB + mid-stream abort -> exact 98,304 B (0 lost, 0 double-counted).
+    {
+        let (mut conn_a, srv_a) = tokio::io::duplex(128 * 1024);
+        let (mut conn_b, srv_b) = tokio::io::duplex(128 * 1024);
+        let metrics = Arc::new(crate::metrics::ProxyMetrics::new("plain-exact".into()));
+        let metrics_task = metrics.clone();
+        let relay =
+            tokio::spawn(
+                async move { relay_plain_pooled(srv_a, srv_b, Some(&metrics_task)).await },
+            );
+
+        let p1 = pseudo_random_bytes(64 * 1024, 0x5760_0005);
+        conn_a.write_all(&p1).await.unwrap();
+        let mut r1 = vec![0u8; p1.len()];
+        conn_b.read_exact(&mut r1).await.unwrap();
+        assert_eq!(r1, p1);
+        clock.advance(crate::metrics::METRICS_FLUSH_INTERVAL_SECS);
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(metrics.bytes_in(), 65_536);
+
+        let p2 = pseudo_random_bytes(32 * 1024, 0x5760_0006);
+        conn_a.write_all(&p2).await.unwrap();
+        let mut r2 = vec![0u8; p2.len()];
+        conn_b.read_exact(&mut r2).await.unwrap();
+        assert_eq!(r2, p2);
+
+        relay.abort();
+        let _ = relay.await;
+        assert_eq!(metrics.bytes_in(), 98_304);
+    }
+}
+
+#[tokio::test]
+async fn throttled_slow_bridge_flushes_metrics_within_5s_below_1mib() {
+    let clock = crate::metrics::TestCoarseClockGuard::new(1_000);
+
+    // Part 1: Direct `BatchedMetricCounter` flushes below 1 MiB once coarse clock
+    // advances >= 5s without any Poll::Pending flush.
+    {
+        let m = Arc::new(crate::metrics::ProxyMetrics::new("batched-5s".into()));
+        {
+            let mut c_in = BatchedMetricCounter::new(Some(&m), true);
+            c_in.add(16 * 1024);
+            assert_eq!(m.bytes_in(), 0, "t+0s: 16 KiB must remain batched");
+
+            clock.advance(4);
+            c_in.add(16 * 1024);
+            assert_eq!(m.bytes_in(), 0, "t+4s (<5s): 32 KiB must remain batched");
+
+            clock.advance(1);
+            c_in.add(16 * 1024);
+            assert_eq!(
+                m.bytes_in(),
+                48 * 1024,
+                "t+5s (>=5s): BatchedMetricCounter must flush 48 KiB without Poll::Pending or 1 MiB"
+            );
+
+            // Subsequent small increment in the new 5s window stays batched until Drop.
+            c_in.add(8 * 1024);
+            assert_eq!(m.bytes_in(), 48 * 1024);
+        }
+        assert_eq!(
+            m.bytes_in(),
+            56 * 1024,
+            "Drop must flush the trailing 8 KiB without double-counting the earlier 48 KiB"
+        );
+        let (din, _) = m.daily.snapshot();
+        assert_eq!(din[0], 56 * 1024);
+    }
+
+    // Part 2: `bridge_plain` counts `pre_read` bytes AND flushes small streaming
+    // chunks within 5s even when `user_r` has continuous buffered bytes (no Poll::Pending).
+    {
+        let (mut u_w_test, u_r_bridge) = tokio::io::duplex(256 * 1024);
+        let (w_w_bridge, mut w_r_test) = tokio::io::duplex(16 * 1024);
+        let (_w_w_test, w_r_bridge) = tokio::io::duplex(16 * 1024);
+        let (u_w_bridge, _u_r_test) = tokio::io::duplex(16 * 1024);
+
+        let pre_read = b"GET /stream HTTP/1.1\r\nHost: example.com\r\n\r\n".to_vec();
+        let pre_read_len = pre_read.len() as u64;
+        let body = pseudo_random_bytes(192 * 1024, 0x5761_0001);
+        // Pre-populate `u_w_test` before spawning so `u_r_bridge` never returns
+        // Poll::Pending while we drain the first two 64 KiB PoolGuard chunks.
+        u_w_test.write_all(&body).await.unwrap();
+
+        let metrics = Arc::new(crate::metrics::ProxyMetrics::new("slow-preread".into()));
+        let metrics_task = metrics.clone();
+        let bridge = tokio::spawn(async move {
+            bridge_plain(
+                u_r_bridge,
+                u_w_bridge,
+                w_r_bridge,
+                w_w_bridge,
+                false,
+                pre_read,
+                Some(metrics_task),
+            )
+            .await;
+        });
+
+        let mut got_pre = vec![0u8; pre_read_len as usize];
+        w_r_test.read_exact(&mut got_pre).await.unwrap();
+        assert_eq!(
+            &got_pre[..],
+            b"GET /stream HTTP/1.1\r\nHost: example.com\r\n\r\n"
+        );
+
+        let mut got_first = vec![0u8; 64 * 1024];
+        w_r_test.read_exact(&mut got_first).await.unwrap();
+        assert_eq!(&got_first[..], &body[..64 * 1024]);
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            metrics.bytes_in(),
+            0,
+            "before 5s tick and without Poll::Pending, pre_read + 64 KiB remain batched"
+        );
+
+        // Advance coarse clock by 5s while u_r_bridge still has 128 KiB queued
+        // (zero Poll::Pending), then drain the second 64 KiB PoolGuard chunk so
+        // bridge_user_to_work completes a write past the 5s threshold.
+        clock.advance(crate::metrics::METRICS_FLUSH_INTERVAL_SECS);
+        let mut got_second = vec![0u8; 64 * 1024];
+        w_r_test.read_exact(&mut got_second).await.unwrap();
+        assert_eq!(&got_second[..], &body[64 * 1024..128 * 1024]);
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            metrics.bytes_in() >= pre_read_len + 64 * 1024,
+            "slow bridge must count pre_read and flush within 5s below 1 MiB without Poll::Pending, got {}",
+            metrics.bytes_in()
+        );
+
+        // Drain the rest of the body and close cleanly: exact pre_read + body total!
+        let mut got_third = vec![0u8; 64 * 1024];
+        w_r_test.read_exact(&mut got_third).await.unwrap();
+        assert_eq!(&got_third[..], &body[128 * 1024..]);
+
+        drop(u_w_test);
+        drop(_w_w_test);
+        tokio::time::timeout(Duration::from_secs(2), bridge)
+            .await
+            .expect("bridge must exit cleanly")
+            .unwrap();
+
+        assert_eq!(
+            metrics.bytes_in(),
+            pre_read_len + body.len() as u64,
+            "total bytes_in must equal pre_read.len() + body.len() with zero double-counting"
+        );
+    }
 }

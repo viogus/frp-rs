@@ -126,6 +126,38 @@ struct HalfCloseLinger {
     timeout: Duration,
 }
 
+/// Per-direction byte counters combining the return-value total with
+/// incremental + `Drop` flushing into [`crate::metrics::ProxyMetrics`].
+struct DirectionCounters<'a> {
+    total: &'a AtomicU64,
+    metrics: crate::bridge::BatchedMetricCounter<'a>,
+}
+
+impl<'a> DirectionCounters<'a> {
+    #[inline]
+    fn new(
+        total: &'a AtomicU64,
+        metrics: Option<&'a crate::metrics::ProxyMetrics>,
+        is_in: bool,
+    ) -> Self {
+        Self {
+            total,
+            metrics: crate::bridge::BatchedMetricCounter::from_ref(metrics, is_in),
+        }
+    }
+
+    #[inline]
+    fn record(&mut self, bytes: u64) {
+        self.total.fetch_add(bytes, Ordering::Relaxed);
+        self.metrics.add(bytes);
+    }
+
+    #[inline]
+    fn flush(&mut self) {
+        self.metrics.flush();
+    }
+}
+
 /// Run one splice direction, propagating the FIN to `dst` when the
 /// direction fails.
 ///
@@ -142,7 +174,7 @@ async fn splice_direction(
     pipe_rd: &AsyncFd<OwnedFd>,
     pipe_wr: &AsyncFd<OwnedFd>,
     dst: &AsyncFd<OwnedFd>,
-    counter: &AtomicU64,
+    mut counters: DirectionCounters<'_>,
     pipe_capacity: usize,
     half_close: HalfCloseLinger,
 ) -> io::Result<()> {
@@ -151,11 +183,12 @@ async fn splice_direction(
         pipe_rd,
         pipe_wr,
         dst,
-        counter,
+        &mut counters,
         pipe_capacity,
         half_close,
     )
     .await;
+    counters.flush();
     if result.is_err() {
         // Tell dst that no more bytes will follow so a peer waiting for our
         // EOF terminates instead of hanging on a live-but-silent conn.
@@ -196,7 +229,7 @@ async fn splice_direction_loop(
     pipe_rd: &AsyncFd<OwnedFd>,
     pipe_wr: &AsyncFd<OwnedFd>,
     dst: &AsyncFd<OwnedFd>,
-    counter: &AtomicU64,
+    counters: &mut DirectionCounters<'_>,
     pipe_capacity: usize,
     half_close: HalfCloseLinger,
 ) -> io::Result<()> {
@@ -335,7 +368,7 @@ async fn splice_direction_loop(
                         )
                     };
                     if ret > 0 {
-                        counter.fetch_add(ret as u64, Ordering::Relaxed);
+                        counters.record(ret as u64);
                         // Keep the WRITABLE bit for the next chunk.
                         guard.retain_ready(); // no-op, satisfies #[must_use]
                         continue;
@@ -370,6 +403,9 @@ async fn splice_direction_loop(
             // spins on epoll + splice without making progress. Clearing the
             // pipe's WRITABLE bit after the wake forces a fresh epoll
             // report instead of an immediate re-poll on the stale bit.
+            // Flush any pending metrics before parking on epoll readiness so
+            // idle connections expose exact byte totals immediately.
+            counters.flush();
             tokio::select! {
                 guard = pipe_wr.writable() => {
                     // The pipe has room again. Clear its WRITABLE bit so the
@@ -409,7 +445,6 @@ async fn splice_direction_loop(
                 // returns immediately if the kernel buffer still has room.
                 guard.retain_ready(); // no-op, satisfies #[must_use]
                 let n = ret as usize;
-                counter.fetch_add(n as u64, Ordering::Relaxed);
                 if n == 0 {
                     // splice(pipe → dst) returning 0 while `remaining > 0`
                     // means the pipe drained unexpectedly — NOT a clean EOF
@@ -420,11 +455,15 @@ async fn splice_direction_loop(
                         "splice: pipe drained with data still pending",
                     ));
                 }
+                counters.record(n as u64);
                 remaining -= n;
             } else {
                 let err = io::Error::last_os_error();
                 match err.raw_os_error() {
                     Some(libc::EAGAIN) => {
+                        // Flush buffered metric counts before parking on dst
+                        // backpressure.
+                        counters.flush();
                         // Clear the WRITABLE bit. Continue the inner loop
                         // to finish draining the pipe before reading more
                         // data from src (avoids pipe overflow).
@@ -468,7 +507,7 @@ pub async fn bridge_splice(
     user: tokio::net::TcpStream,
     work: tokio::net::TcpStream,
 ) -> io::Result<(u64, u64)> {
-    bridge_splice_with_linger(user, work, crate::bridge::HALF_CLOSE_LINGER_TIMEOUT).await
+    bridge_splice_with_linger(user, work, crate::bridge::HALF_CLOSE_LINGER_TIMEOUT, None).await
 }
 
 /// Bridged connections this process has driven through [`bridge_splice`].
@@ -495,6 +534,7 @@ static BRIDGE_SPLICE_CALLS: AtomicU64 = AtomicU64::new(0);
 pub async fn try_bridge_splice(
     user: tokio::net::TcpStream,
     work: tokio::net::TcpStream,
+    metrics: Option<&crate::metrics::ProxyMetrics>,
 ) -> Result<io::Result<(u64, u64)>, (tokio::net::TcpStream, tokio::net::TcpStream, io::Error)> {
     let (u2w_r, u2w_w, u2w_cap) = match create_pipe_pair() {
         Ok(p) => p,
@@ -510,6 +550,7 @@ pub async fn try_bridge_splice(
         (u2w_r, u2w_w, u2w_cap),
         (w2u_r, w2u_w, w2u_cap),
         crate::bridge::HALF_CLOSE_LINGER_TIMEOUT,
+        metrics,
     )
     .await)
 }
@@ -521,10 +562,11 @@ async fn bridge_splice_with_linger(
     user: tokio::net::TcpStream,
     work: tokio::net::TcpStream,
     linger: Duration,
+    metrics: Option<&crate::metrics::ProxyMetrics>,
 ) -> io::Result<(u64, u64)> {
     let u2w = create_pipe_pair()?;
     let w2u = create_pipe_pair()?;
-    bridge_splice_with_pipes(user, work, u2w, w2u, linger).await
+    bridge_splice_with_pipes(user, work, u2w, w2u, linger, metrics).await
 }
 
 async fn bridge_splice_with_pipes(
@@ -533,6 +575,7 @@ async fn bridge_splice_with_pipes(
     (u2w_r, u2w_w, u2w_cap): (AsyncFd<OwnedFd>, AsyncFd<OwnedFd>, usize),
     (w2u_r, w2u_w, w2u_cap): (AsyncFd<OwnedFd>, AsyncFd<OwnedFd>, usize),
     linger: Duration,
+    metrics: Option<&crate::metrics::ProxyMetrics>,
 ) -> io::Result<(u64, u64)> {
     BRIDGE_SPLICE_CALLS.fetch_add(1, Ordering::Relaxed);
     // Step 1: Deregister from tokio's reactor and transfer fd ownership.
@@ -570,7 +613,7 @@ async fn bridge_splice_with_pipes(
         &u2w_r,
         &u2w_w,
         &work_async,
-        &u2w_count,
+        DirectionCounters::new(&u2w_count, metrics, true),
         u2w_cap,
         HalfCloseLinger {
             rx: half_closed_rx.clone(),
@@ -582,7 +625,7 @@ async fn bridge_splice_with_pipes(
         &w2u_r,
         &w2u_w,
         &user_async,
-        &w2u_count,
+        DirectionCounters::new(&w2u_count, metrics, false),
         w2u_cap,
         HalfCloseLinger {
             rx: half_closed_rx,
@@ -926,7 +969,7 @@ mod tests {
         let linger = Duration::from_millis(300);
         let start = std::time::Instant::now();
         let handle = tokio::spawn(async move {
-            bridge_splice_with_linger(bridge_user, bridge_work, linger).await
+            bridge_splice_with_linger(bridge_user, bridge_work, linger, None).await
         });
 
         // Client sends its request, then half-closes. The backend reads it
@@ -956,6 +999,46 @@ mod tests {
             start.elapsed() >= linger,
             "must hold the half-close window open, gave up after {:?}",
             start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_try_bridge_splice_reports_live_metrics_and_preserves_on_cancel() {
+        let ((bridge_user, mut test_user), (bridge_work, mut test_work)) =
+            socket_pairs().await.expect("socket pairs");
+        let metrics = std::sync::Arc::new(crate::metrics::ProxyMetrics::new("splice-live".into()));
+        let metrics_task = metrics.clone();
+        let handle = tokio::spawn(async move {
+            try_bridge_splice(bridge_user, bridge_work, Some(&metrics_task)).await
+        });
+
+        let p1 = vec![0x5au8; 64 * 1024];
+        test_user.write_all(&p1).await.expect("write 64 KiB");
+        let mut got1 = vec![0u8; p1.len()];
+        test_work.read_exact(&mut got1).await.expect("read 64 KiB");
+        assert_eq!(got1, p1);
+
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            metrics.bytes_in(),
+            65_536,
+            "try_bridge_splice must expose live bytes_in while open"
+        );
+
+        let p2 = vec![0xa5u8; 32 * 1024];
+        test_user.write_all(&p2).await.expect("write 32 KiB");
+        let mut got2 = vec![0u8; p2.len()];
+        test_work.read_exact(&mut got2).await.expect("read 32 KiB");
+        assert_eq!(got2, p2);
+
+        handle.abort();
+        let _ = handle.await;
+        assert_eq!(
+            metrics.bytes_in(),
+            98_304,
+            "try_bridge_splice must preserve exact bytes_in on mid-stream cancellation"
         );
     }
 }

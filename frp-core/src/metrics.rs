@@ -1,6 +1,79 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+
+/// Interval (in coarse monotonic seconds) at which streaming bridges flush
+/// sub-1 MiB accumulated byte counters to [`ProxyMetrics`].
+pub const METRICS_FLUSH_INTERVAL_SECS: u64 = 5;
+
+static COARSE_MONO_SECS: AtomicU64 = AtomicU64::new(0);
+
+enum CoarseClockState {
+    Ticker,
+    Fallback(std::time::Instant),
+}
+
+static COARSE_CLOCK: OnceLock<CoarseClockState> = OnceLock::new();
+
+fn init_coarse_clock() -> CoarseClockState {
+    let origin = std::time::Instant::now();
+    match std::thread::Builder::new()
+        .name("frp-coarse-clock".into())
+        .spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            COARSE_MONO_SECS.store(origin.elapsed().as_secs(), Ordering::Relaxed);
+        }) {
+        Ok(_handle) => CoarseClockState::Ticker,
+        Err(_) => CoarseClockState::Fallback(origin),
+    }
+}
+
+/// Process-wide coarse monotonic clock in seconds.
+///
+/// Backed by a lazily spawned 1s background ticker thread updating an atomic
+/// timestamp so hot read/write loops avoid per-chunk `Instant::now()` syscalls;
+/// falls back to `Instant::elapsed()` only if OS thread creation fails.
+#[inline]
+pub fn coarse_mono_secs() -> u64 {
+    #[cfg(test)]
+    if let Some(secs) = TEST_COARSE_CLOCK_SECS.with(std::cell::Cell::get) {
+        return secs;
+    }
+    match COARSE_CLOCK.get_or_init(init_coarse_clock) {
+        CoarseClockState::Ticker => COARSE_MONO_SECS.load(Ordering::Relaxed),
+        CoarseClockState::Fallback(origin) => origin.elapsed().as_secs(),
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_COARSE_CLOCK_SECS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestCoarseClockGuard;
+
+#[cfg(test)]
+impl TestCoarseClockGuard {
+    pub(crate) fn new(initial_secs: u64) -> Self {
+        TEST_COARSE_CLOCK_SECS.with(|c| c.set(Some(initial_secs)));
+        Self
+    }
+
+    pub(crate) fn advance(&self, delta_secs: u64) {
+        TEST_COARSE_CLOCK_SECS.with(|c| {
+            let cur = c.get().unwrap_or(0);
+            c.set(Some(cur.saturating_add(delta_secs)));
+        });
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestCoarseClockGuard {
+    fn drop(&mut self) {
+        TEST_COARSE_CLOCK_SECS.with(|c| c.set(None));
+    }
+}
 
 /// Cache-line-padded `AtomicU64` (`#[repr(align(128))]`) preventing false sharing
 /// between hot directional traffic counters across concurrent tasks.
@@ -92,6 +165,16 @@ impl ProxyMetrics {
             current_conns: self.current_conns.load(Ordering::Relaxed),
             total_conns: self.total_conns.load(Ordering::Relaxed),
         }
+    }
+
+    #[inline]
+    pub fn bytes_in(&self) -> u64 {
+        self.bytes_in.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn bytes_out(&self) -> u64 {
+        self.bytes_out.load(Ordering::Relaxed)
     }
 
     /// Record traffic delta. Updates atomic counters and per-day history.
@@ -443,5 +526,18 @@ mod tests {
         let (tin7, tout7) = h7.snapshot();
         assert_eq!(tin7, [0; 7]);
         assert_eq!(tout7, [0; 7]);
+    }
+
+    #[test]
+    fn test_coarse_mono_secs_advances_monotonically() {
+        let t0 = coarse_mono_secs();
+        std::thread::sleep(std::time::Duration::from_millis(1150));
+        let t1 = coarse_mono_secs();
+        let t2 = coarse_mono_secs();
+        assert!(
+            t1 > t0,
+            "coarse_mono_secs must advance by at least 1s after 1.15s sleep (t0={t0}, t1={t1})"
+        );
+        assert!(t2 >= t1, "coarse_mono_secs must never go backwards");
     }
 }

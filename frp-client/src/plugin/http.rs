@@ -1170,7 +1170,7 @@ async fn handle_connect(
     // Bidirectional TCP relay: Linux zero-copy splice(2) (with automatic
     // fallback to pooled TCP relay on pipe exhaustion), non-Linux lock-free
     // `TcpStream::into_split()` with pooled buffers.
-    if let Err(e) = frp_core::bridge::relay_tcp_fast(client, remote).await {
+    if let Err(e) = frp_core::bridge::relay_tcp_fast(client, remote, None).await {
         tracing::debug!(error = %e, "plugin relay error: {}", e);
     }
     Ok(())

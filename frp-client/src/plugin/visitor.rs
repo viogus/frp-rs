@@ -482,7 +482,7 @@ async fn handle_visitor_conn(
     // copy_bidirectional semantics (both directions to completion, FIN
     // propagated) without the per-conn buffer pair; its internal BiLock
     // split re-splits the recombined Duplex wrappers.
-    match frp_core::bridge::relay_plain_pooled(user_side, server_side).await {
+    match frp_core::bridge::relay_plain_pooled(user_side, server_side, None).await {
         Ok((n1, n2)) => {
             debug!(n1 = ?n1, n2 = ?n2, "visitor plugin: bridge done ({:?}B→server, {:?}B→user)", n1, n2)
         }

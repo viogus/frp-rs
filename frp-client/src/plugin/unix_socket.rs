@@ -64,7 +64,7 @@ pub async fn start_unix_socket_plugin(cfg: &PluginConfig) -> Result<PluginHandle
                                         // copy_bidirectional semantics
                                         // without the per-conn buffer pair.
                                         if let Err(e) = frp_core::bridge::relay_plain_pooled(
-                                            tcp_stream, unix_stream,
+                                            tcp_stream, unix_stream, None,
                                         )
                                         .await
                                         {
