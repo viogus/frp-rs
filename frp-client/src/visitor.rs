@@ -302,6 +302,7 @@ pub(crate) enum TunnelSession {
         alive: Arc<AtomicBool>,
         closed: Arc<AtomicBool>,
         open_stream_count: Arc<std::sync::atomic::AtomicUsize>,
+        on_is_alive: Option<Arc<dyn Fn() + Send + Sync>>,
     },
 }
 
@@ -309,6 +310,19 @@ impl TunnelSession {
     #[cfg(test)]
     pub(crate) fn mock(
         initial_alive: bool,
+    ) -> (
+        Self,
+        Arc<AtomicBool>,
+        Arc<AtomicBool>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        Self::mock_with_alive_hook(initial_alive, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mock_with_alive_hook(
+        initial_alive: bool,
+        on_is_alive: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> (
         Self,
         Arc<AtomicBool>,
@@ -323,6 +337,7 @@ impl TunnelSession {
                 alive: alive.clone(),
                 closed: closed.clone(),
                 open_stream_count: open_stream_count.clone(),
+                on_is_alive,
             },
             alive,
             closed,
@@ -380,7 +395,15 @@ impl TunnelSession {
             #[cfg(all(feature = "quic", feature = "kcp"))]
             TunnelSession::Quic(s) => s.is_alive(),
             #[cfg(test)]
-            TunnelSession::Mock { alive, .. } => alive.load(Ordering::Acquire),
+            TunnelSession::Mock {
+                alive, on_is_alive, ..
+            } => {
+                let res = alive.load(Ordering::Acquire);
+                if let Some(hook) = on_is_alive {
+                    hook();
+                }
+                res
+            }
         }
     }
 
@@ -397,6 +420,16 @@ impl TunnelSession {
             }
         }
     }
+}
+
+/// Construct the listener's initial `start_armed` gate flag.
+///
+/// Must start `true` so an immediate user connection arriving before the
+/// spawned `process_tunnel_start_events` task is first polled still enqueues
+/// its initial `start_tx` wake instead of parking on `state_rx.changed()`
+/// without a punch in flight.
+pub(super) fn new_tunnel_start_armed() -> Arc<AtomicBool> {
+    Arc::new(AtomicBool::new(true))
 }
 
 /// Shared persistent XTCP tunnel session slot paired with a monotonic
@@ -552,18 +585,26 @@ async fn process_tunnel_start_events_with<F, Fut>(
                     slot.shutdown().await;
                     return;
                 }
-                // Drop the parked-gate while actively punching so concurrent
-                // `NoTunnelSession` callers wait on `state_rx` for this punch
-                // instead of queueing duplicate wakes; drain any racing send
-                // that observed `armed == true` right before the store.
-                armed.store(false, Ordering::Release);
+                // Drain any coalesced signal while `armed` is STILL `true`,
+                // then verify no live session is already present BEFORE
+                // disarming. Keeping `armed == true` across the live-session
+                // check preserves the invariant that `armed == false` strictly
+                // implies we are committed to `punch_fn().await` (every exit
+                // from which bumps `state_tx`), so a session dying right as
+                // `is_alive()` returns `true` can still enqueue its re-punch
+                // wake into `start_rx` for the next loop iteration.
                 while start_rx.try_recv().is_ok() {}
-
-                // Do not tear down an already-healthy live session.
                 if slot.get().await.is_some_and(|s| s.is_alive()) {
-                    armed.store(true, Ordering::Release);
                     continue;
                 }
+
+                // Committed to punching: drop `armed` while `punch_fn` is in
+                // flight so concurrent `NoTunnelSession` callers wait on
+                // `state_rx` for this punch instead of queueing duplicate
+                // wakes; drain any racing send that observed `armed == true`
+                // right before the store.
+                armed.store(false, Ordering::Release);
+                while start_rx.try_recv().is_ok() {}
 
                 let start = tokio::time::Instant::now();
                 let punch_res = punch_fn().await;
@@ -2099,5 +2140,152 @@ mod bridge_cancel_tests {
             slot.is_none().await,
             "cancelled post-punch session must not remain in slot"
         );
+    }
+
+    #[tokio::test]
+    async fn open_tunnel_before_start_events_first_poll_does_not_lose_initial_wake() {
+        let slot = TunnelSlot::new();
+        let (start_tx, start_rx) = mpsc::channel::<()>(1);
+        let start_armed = new_tunnel_start_armed();
+        let cancel = CancellationToken::new();
+
+        // Spawn `open_tunnel` and yield once BEFORE `process_tunnel_start_events_with`
+        // gets its first poll (reproducing the startup scheduling order when
+        // `keep_tunnel_open = false` and an immediate TCP connection arrives).
+        let open_task = tokio::spawn({
+            let slot = slot.clone();
+            let start_tx = start_tx.clone();
+            let start_armed = start_armed.clone();
+            let cancel = cancel.clone();
+            async move {
+                open_tunnel(
+                    "t",
+                    &slot,
+                    &start_tx,
+                    &start_armed,
+                    &cancel,
+                    Duration::from_millis(250),
+                )
+                .await
+            }
+        });
+        tokio::task::yield_now().await;
+
+        let worker = tokio::spawn({
+            let slot = slot.clone();
+            let start_armed = start_armed.clone();
+            let cancel = cancel.clone();
+            async move {
+                process_tunnel_start_events_with(
+                    "t",
+                    slot,
+                    start_rx,
+                    &start_armed,
+                    cancel,
+                    Duration::from_secs(2),
+                    || async { Ok(TunnelSession::mock(true).0) },
+                )
+                .await;
+            }
+        });
+
+        let open_res = open_task.await.expect("open_tunnel join");
+        assert!(
+            open_res.is_ok(),
+            "open_tunnel called before start-events worker's first poll must trigger punch instead of hanging until timeout, got: {:?}",
+            open_res.err()
+        );
+        cancel.cancel();
+        worker.await.expect("worker join");
+    }
+
+    #[tokio::test]
+    async fn process_tunnel_start_events_live_session_death_race_does_not_drop_wake() {
+        let (start_tx, start_rx) = mpsc::channel::<()>(1);
+        let armed = Arc::new(AtomicBool::new(true));
+        let cancel = CancellationToken::new();
+
+        // Hook simulates `first_session` dying right as `process_tunnel_start_events_with`
+        // inspects `s.is_alive() == true` on a spurious wake, before the worker
+        // finishes its live-session early-`continue`: a concurrent caller retiring
+        // the session at that instant must still see `armed == true` and buffer a
+        // re-punch signal instead of dropping it and hanging `open_tunnel`.
+        let alive_ref: Arc<std::sync::OnceLock<Arc<AtomicBool>>> =
+            Arc::new(std::sync::OnceLock::new());
+        let hook_fired = Arc::new(AtomicBool::new(false));
+        let hook = {
+            let start_tx = start_tx.clone();
+            let armed = armed.clone();
+            let alive_ref = alive_ref.clone();
+            let hook_fired = hook_fired.clone();
+            Arc::new(move || {
+                if !hook_fired.swap(true, Ordering::AcqRel) {
+                    if let Some(a) = alive_ref.get() {
+                        a.store(false, Ordering::Release);
+                    }
+                    if armed.load(Ordering::Acquire) {
+                        let _ = start_tx.try_send(());
+                    }
+                }
+            })
+        };
+        let (mock_sess, alive_flag, _closed, _opens) =
+            TunnelSession::mock_with_alive_hook(true, Some(hook));
+        let _ = alive_ref.set(alive_flag);
+        let first_session = Arc::new(mock_sess);
+        let slot = TunnelSlot::with_session(first_session.clone());
+
+        let punch_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker = tokio::spawn({
+            let slot = slot.clone();
+            let armed = armed.clone();
+            let cancel = cancel.clone();
+            let punch_calls = punch_calls.clone();
+            async move {
+                process_tunnel_start_events_with(
+                    "t",
+                    slot,
+                    start_rx,
+                    &armed,
+                    cancel,
+                    Duration::from_secs(2),
+                    move || {
+                        punch_calls.fetch_add(1, Ordering::AcqRel);
+                        async { Ok(TunnelSession::mock(true).0) }
+                    },
+                )
+                .await;
+            }
+        });
+        tokio::task::yield_now().await;
+
+        // Send a spurious wake while `first_session` is initially alive; inside
+        // `s.is_alive()` the hook flips `first_session` dead and attempts the
+        // `armed`-gated `start_tx.try_send(())`, while a user `open_tunnel`
+        // simultaneously retires `first_session` and waits for the replacement.
+        start_tx.send(()).await.expect("send initial wake");
+        tokio::task::yield_now().await;
+        // Clear the dead session from slot without sending another `start_tx`
+        // wake (isolation of the wake sent inside the race window).
+        let _ = slot.clear_if_same(&first_session).await;
+
+        let stream_res = open_tunnel(
+            "t",
+            &slot,
+            &start_tx,
+            &AtomicBool::new(false), // rely strictly on the wake sent during the race window
+            &cancel,
+            Duration::from_millis(250),
+        )
+        .await;
+        assert!(
+            stream_res.is_ok(),
+            "death wake sent during live-session check must not be dropped by premature armed=false, got: {:?}",
+            stream_res.err()
+        );
+        assert_eq!(punch_calls.load(Ordering::Acquire), 1);
+
+        cancel.cancel();
+        worker.await.expect("worker join");
     }
 }

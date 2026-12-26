@@ -138,15 +138,15 @@ pub(crate) async fn run_visitor_listener(config: VisitorListenerConfig) {
     // the keepTunnelOpenWorker. The session outlives individual user
     // connections; only listener teardown cancels the background tasks.
     let tunnel_slot = TunnelSlot::new();
-    // Go: `startTunnelCh: make(chan struct{})` is UNBUFFERED (visitor.go:114)
-    // — a non-blocking send succeeds only while the receiver is parked in
-    // select. tokio's mpsc panics on capacity 0 ("requires buffer > 0"), so
-    // the cap-1 channel plus the `start_armed` flag emulate the Go unbuffered
-    // parked-gate: try_sends are gated on the flag (set only while the
-    // receiver is parked in recv), so a signal is never buffered mid-punch —
-    // the cap-1 slot stays empty.
+    // Capacity-1 start channel gated by `start_armed` (Go `#5714`):
+    // `start_armed` starts `true` (so an immediate connection before
+    // `process_tunnel_start_events` is first polled never loses its initial
+    // wake) and is `false` ONLY while a hole punch is actively committed and
+    // guaranteed to bump `tunnel_slot`'s state notifier. While parked or in
+    // post-punch cooldown, `start_armed` is `true` so up to one pending wake
+    // buffers across cooldown without queueing duplicate mid-punch signals.
     let (start_tx, start_rx) = mpsc::channel::<()>(1);
-    let start_armed: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    let start_armed: Arc<AtomicBool> = new_tunnel_start_armed();
 
     if visitor_type == "xtcp" {
         let punch_cfg = XtcpPunchConfig {
@@ -164,8 +164,8 @@ pub(crate) async fn run_visitor_listener(config: VisitorListenerConfig) {
             quic_params,
         };
         // processTunnelStartEvents (Go parity): re-punch on demand, ≥10s
-        // apart. Runs for the listener lifetime. It owns the receiver side of
-        // the parked-gate: armed=true only while it is parked in recv.
+        // apart. Runs for the listener lifetime. It owns `start_armed`,
+        // flipping it `false` only while actively executing a hole punch.
         let slot_ev = tunnel_slot.clone();
         let cancel_ev = listener_cancel.clone();
         let punch_cfg_ev = punch_cfg.clone();
