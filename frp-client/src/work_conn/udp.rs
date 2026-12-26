@@ -4,6 +4,9 @@
 //! `run_udp_work_conn` and its inline test module re-imports the UDP session
 //! helpers it drives.
 
+use std::collections::VecDeque;
+use std::sync::Weak;
+
 use super::*;
 
 #[allow(clippy::too_many_arguments)]
@@ -63,6 +66,25 @@ pub(super) struct UdpSession {
     pub(super) first_packet: bool,
 }
 
+/// Per-session unreplied tracking metadata paired with [`UdpSessionTable`]'s
+/// FIFO eviction queue (`#5701`).
+///
+/// Kept alongside the sharded [`UdpSession`] maps so steady-state hit paths
+/// never touch the unreplied mutex or refresh FIFO eviction order, and `socket`
+/// is held as a [`Weak`] reference so table metadata never pins an OS socket FD
+/// after eviction or idle reap.
+struct UdpSessionEntry {
+    session_id: u64,
+    socket: Weak<UdpSocket>,
+    replied: Arc<AtomicBool>,
+    abort_handle: tokio::task::AbortHandle,
+}
+
+struct UnrepliedState {
+    entries: HashMap<SocketAddr, UdpSessionEntry>,
+    fifo: VecDeque<(SocketAddr, u64)>,
+}
+
 /// Sharded remote-visitor session table (8 shards).
 ///
 /// The session reader task's per-packet liveness refresh is lock-free: it
@@ -78,16 +100,287 @@ pub(super) struct UdpSession {
 /// (no await in between), so mirror-arm hits can only ever observe it as
 /// `false`; the session reader task never touches it.
 pub(super) struct UdpSessionTable {
+    // Lock ordering: `unreplied` (outer) -> `shards[i]` (inner). Never acquire
+    // `unreplied` while holding any shard lock.
+    unreplied: std::sync::Mutex<UnrepliedState>,
     shards: [std::sync::Mutex<HashMap<SocketAddr, UdpSession>>; UDP_SESSION_SHARDS],
+    next_session_id: AtomicU64,
+    cap: usize,
 }
 
 const UDP_SESSION_SHARDS: usize = 8;
 
+/// Reply datagram routed from a per-remote session socket to the single
+/// work-conn writer task, carrying the buffer-return channel for P1 reuse.
+type UdpReplyItem = (SocketAddr, Vec<u8>, mpsc::Sender<Vec<u8>>);
+
 impl UdpSessionTable {
     pub(super) fn new() -> Self {
+        Self::with_cap(UDP_SESSION_CAP)
+    }
+
+    pub(super) fn with_cap(cap: usize) -> Self {
         Self {
+            unreplied: std::sync::Mutex::new(UnrepliedState {
+                entries: HashMap::new(),
+                fifo: VecDeque::new(),
+            }),
             shards: std::array::from_fn(|_| std::sync::Mutex::new(HashMap::new())),
+            next_session_id: AtomicU64::new(0),
+            cap,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn cap(&self) -> usize {
+        self.cap
+    }
+
+    pub(super) fn contains(&self, remote: &SocketAddr) -> bool {
+        self.shard(remote).contains_key(remote)
+    }
+
+    /// Evict the oldest live session that has not yet received any datagram
+    /// from the local backend (`replied == false`), in strict FIFO creation
+    /// order (`#5701`).
+    ///
+    /// Stale `(addr, gen_id)` nodes from sessions that already idle-reaped (or
+    /// were recreated under a newer `session_id`) and sessions that have since
+    /// received a backend reply (`replied == true`) are skipped and discarded.
+    /// When an unreplied victim is found, it is removed from its shard and its
+    /// `run_udp_session` task is aborted immediately so its UDP socket FD can
+    /// close without waiting for the 30s idle timeout.
+    pub(super) fn evict_oldest_unreplied(&self) -> Option<SocketAddr> {
+        let mut unreplied = self.unreplied.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some((addr, gen_id)) = unreplied.fifo.pop_front() {
+            let expected_ptr = match unreplied.entries.get(&addr) {
+                Some(meta)
+                    if meta.session_id == gen_id && !meta.replied.load(Ordering::Acquire) =>
+                {
+                    meta.socket.as_ptr()
+                }
+                _ => continue,
+            };
+            let removed_from_shard = {
+                let mut map = self.shard(&addr);
+                let matches = map
+                    .get(&addr)
+                    .is_some_and(|live| std::ptr::eq(Arc::as_ptr(&live.socket), expected_ptr));
+                if matches {
+                    map.remove(&addr);
+                    true
+                } else {
+                    false
+                }
+            };
+            let Some(meta) = unreplied.entries.remove(&addr) else {
+                continue;
+            };
+            if removed_from_shard {
+                drop(unreplied);
+                meta.abort_handle.abort();
+                return Some(addr);
+            }
+        }
+        None
+    }
+
+    fn remove_session_if_matches(
+        &self,
+        remote: &SocketAddr,
+        session_id: u64,
+        socket: &Arc<UdpSocket>,
+    ) {
+        let mut unreplied = self.unreplied.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut map = self.shard(remote);
+            if map
+                .get(remote)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.socket, socket))
+            {
+                map.remove(remote);
+            }
+        }
+        if unreplied
+            .entries
+            .get(remote)
+            .is_some_and(|meta| meta.session_id == session_id)
+        {
+            unreplied.entries.remove(remote);
+        }
+    }
+
+    /// Look up `remote` (refreshing `last_active` without disturbing unreplied
+    /// FIFO eviction order) or create a new per-remote UDP session, evicting
+    /// the oldest unreplied session first when at capacity (`#5701`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn get_or_create_session(
+        self: &Arc<Self>,
+        remote: SocketAddr,
+        local_addr: SocketAddr,
+        proxy_name: &str,
+        write_tx: &mpsc::Sender<UdpReplyItem>,
+        session_alive: &Arc<AtomicBool>,
+        udp_packet_size: usize,
+        reader_cancel: &tokio::sync::watch::Receiver<bool>,
+        reader_socks: &mut HashMap<SocketAddr, Arc<UdpSocket>>,
+        last_cap_warn: &mut Option<tokio::time::Instant>,
+    ) -> Option<bool> {
+        let now_ms = now_epoch_ms();
+        let hit = {
+            let map = self.shard(&remote);
+            match map.get(&remote) {
+                Some(entry) => {
+                    entry.last_active.store(now_ms, Ordering::Relaxed);
+                    let need_mirror_sync = reader_socks
+                        .get(&remote)
+                        .is_none_or(|m| !Arc::ptr_eq(m, &entry.socket));
+                    let sync_sock = if need_mirror_sync {
+                        Some(entry.socket.clone())
+                    } else {
+                        None
+                    };
+                    Some((sync_sock, entry.first_packet))
+                }
+                None => None,
+            }
+        };
+        if let Some((sync_sock, first_packet)) = hit {
+            if let Some(s) = sync_sock {
+                reader_socks.insert(remote, s);
+            }
+            return Some(first_packet);
+        }
+
+        if self.cap == 0 {
+            return None;
+        }
+
+        while self.at_session_cap() {
+            if let Some(evicted) = self.evict_oldest_unreplied() {
+                reader_socks.remove(&evicted);
+            } else if self.at_session_cap() {
+                let now = tokio::time::Instant::now();
+                if last_cap_warn.is_none_or(|t| now.duration_since(t) > Duration::from_secs(5)) {
+                    warn!(
+                        proxy_name = %proxy_name,
+                        cap = %self.cap,
+                        remote = %remote,
+                        "UDP '{}': session cap {} reached with no unreplied sessions to evict; dropping datagram from new remote {}",
+                        proxy_name,
+                        self.cap,
+                        remote
+                    );
+                    *last_cap_warn = Some(now);
+                }
+                return None;
+            }
+        }
+
+        let bind = SocketAddr::new(local_addr.ip(), 0);
+        let sock = match UdpSocket::bind(bind).await {
+            Ok(s) => s,
+            Err(e) => {
+                warn!(
+                    proxy_name = %proxy_name,
+                    remote = %remote,
+                    error = %e,
+                    "UDP: failed to bind per-remote socket"
+                );
+                return None;
+            }
+        };
+        // Connect to the local service so replies can only arrive from it
+        // (source filtering — a local process can no longer inject datagrams
+        // tagged as this remote). Requests still go out via send().
+        if let Err(e) = sock.connect(local_addr).await {
+            warn!(
+                proxy_name = %proxy_name,
+                remote = %remote,
+                error = %e,
+                "UDP: failed to connect per-remote socket to local service"
+            );
+            return None;
+        }
+        let sock = Arc::new(sock);
+
+        // Re-check cap in case a concurrent caller inserted during bind/connect.
+        while !self.contains(&remote) && self.at_session_cap() {
+            if let Some(evicted) = self.evict_oldest_unreplied() {
+                reader_socks.remove(&evicted);
+            } else if self.at_session_cap() {
+                return None;
+            }
+        }
+
+        let mut unreplied = self.unreplied.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.shard(&remote);
+        if let Some(entry) = map.get(&remote) {
+            if reader_socks
+                .get(&remote)
+                .is_none_or(|m| !Arc::ptr_eq(m, &entry.socket))
+            {
+                reader_socks.insert(remote, entry.socket.clone());
+            }
+            return Some(entry.first_packet);
+        }
+
+        let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+        let replied = Arc::new(AtomicBool::new(false));
+        let last_active = Arc::new(AtomicU64::new(now_epoch_ms()));
+        let (ret_tx, ret_rx) = mpsc::channel::<Vec<u8>>(8);
+        let task = tokio::spawn(run_udp_session(
+            sock.clone(),
+            remote,
+            session_id,
+            replied.clone(),
+            write_tx.clone(),
+            session_alive.clone(),
+            udp_packet_size,
+            self.clone(),
+            last_active.clone(),
+            reader_cancel.clone(),
+            ret_tx,
+            ret_rx,
+        ));
+        let abort_handle = task.abort_handle();
+        map.insert(
+            remote,
+            UdpSession {
+                socket: sock.clone(),
+                last_active,
+                first_packet: true,
+            },
+        );
+        drop(map);
+
+        let state = &mut *unreplied;
+        state.entries.insert(
+            remote,
+            UdpSessionEntry {
+                session_id,
+                socket: Arc::downgrade(&sock),
+                replied,
+                abort_handle,
+            },
+        );
+        state.fifo.push_back((remote, session_id));
+        let compact_threshold = self.cap.saturating_mul(2).max(16);
+        if state.fifo.len() > compact_threshold {
+            let entries = &state.entries;
+            state.fifo.retain(|&(addr, id)| {
+                entries
+                    .get(&addr)
+                    .is_some_and(|e| e.session_id == id && !e.replied.load(Ordering::Acquire))
+            });
+        }
+        if state.entries.len() > compact_threshold {
+            state.entries.retain(|_, e| e.socket.strong_count() > 0);
+        }
+        drop(unreplied);
+
+        reader_socks.insert(remote, sock);
+        Some(true)
     }
 
     /// Lock the shard owning `remote`.
@@ -103,11 +396,10 @@ impl UdpSessionTable {
     }
 
     /// Lock every shard (cold paths: sweep, global inspection).
-    fn lock_all(&self) -> Vec<std::sync::MutexGuard<'_, HashMap<SocketAddr, UdpSession>>> {
-        self.shards
-            .iter()
-            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()))
-            .collect()
+    fn lock_all(
+        &self,
+    ) -> [std::sync::MutexGuard<'_, HashMap<SocketAddr, UdpSession>>; UDP_SESSION_SHARDS] {
+        std::array::from_fn(|i| self.shards[i].lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Total live sessions across all shards. Cold path — called only when
@@ -119,27 +411,28 @@ impl UdpSessionTable {
 
     /// True when the per-work-conn session cap is reached (audit F6).
     pub(super) fn at_session_cap(&self) -> bool {
-        self.total_len() >= UDP_SESSION_CAP
+        self.total_len() >= self.cap
     }
 }
 
-/// Per-work-conn cap on concurrent remote-visitor UDP sessions (audit F6).
+/// Per-work-conn cap on concurrent remote-visitor UDP sessions (audit F6, `#5701`).
 ///
-/// Deliberate divergence from Go frp, which grows its session map
-/// unboundedly (pkg/proto/udp/udp.go — entries are only ever removed by
-/// the 30s idle reap). Each distinct remote source address costs a bound
-/// local socket (an fd + an ephemeral port), a spawned reader task, a
-/// writer-channel slot, and two map entries (sessions + reader mirror) —
-/// and remote_addr values on the wire are attacker-influenced, so a
-/// spoofing peer could otherwise pin an unbounded number of fds until the
-/// reap frees them. 1024 bounds that exposure at roughly the fd ceiling
-/// the kernel gives a default process while dwarfing any realistic
-/// concurrent-visitor count: a UDP proxy with 1024 ACTIVE remotes has
-/// saturated its local service long before the table becomes the limit.
-/// Refuse-new semantics: an unknown remote arriving at the cap has its
-/// datagram dropped (rate-limited warn); sessions that already exist keep
-/// working until their 30s idle reap frees a slot (Go removes nothing
-/// early either — a session Go would still serve, frp-rs still serves).
+/// Each distinct remote source address costs a bound local socket (an fd + an
+/// ephemeral port), a spawned reader task, a writer-channel slot, and two map
+/// entries (sessions + reader mirror) — and `remote_addr` values on the wire
+/// are attacker-influenced, so a spoofing peer could otherwise pin an unbounded
+/// number of fds until the 30s idle reap frees them. 1024 bounds that exposure
+/// at roughly the fd ceiling a default process gets while dwarfing realistic
+/// concurrent-visitor counts.
+///
+/// Unreplied FIFO eviction semantics (`#5701`): when an unknown remote arrives
+/// at the cap, the oldest session that has not yet received any datagram from
+/// the local backend (`replied == false`) is evicted in FIFO creation order
+/// (repeat client retries do not refresh FIFO position) and its reader task is
+/// aborted immediately so its socket FD closes at once. Sessions that have
+/// received at least one backend reply (`replied == true`) are never evicted by
+/// unreplied pressure; when all active sessions at the cap are replied, new
+/// unknown remotes have their datagrams dropped (rate-limited warn).
 pub(super) const UDP_SESSION_CAP: usize = 1024;
 
 /// Read one client-side UDP work-conn frame into `read_scratch`.
@@ -217,7 +510,9 @@ fn next_payload(spare: Option<Vec<u8>>, src: &[u8], window: usize) -> Vec<u8> {
 async fn run_udp_session(
     socket: Arc<UdpSocket>,
     remote: SocketAddr,
-    tx: mpsc::Sender<(SocketAddr, Vec<u8>, mpsc::Sender<Vec<u8>>)>,
+    session_id: u64,
+    replied: Arc<AtomicBool>,
+    tx: mpsc::Sender<UdpReplyItem>,
     session_alive: Arc<AtomicBool>,
     udp_packet_size: usize,
     sessions: Arc<UdpSessionTable>,
@@ -230,6 +525,7 @@ async fn run_udp_session(
     mut ret_rx: mpsc::Receiver<Vec<u8>>,
 ) {
     let mut buf = vec![0u8; udp_packet_size.max(1)];
+    let mut has_replied = false;
     let mut idle = tokio::time::interval(Duration::from_secs(1));
     idle.tick().await;
     loop {
@@ -241,6 +537,10 @@ async fn run_udp_session(
             res = socket.recv_from(&mut buf) => {
                 match res {
                     Ok((n, _src)) => {
+                        if !has_replied {
+                            replied.store(true, Ordering::Release);
+                            has_replied = true;
+                        }
                         // Refresh the shared liveness timestamp so inbound-heavy
                         // remotes (rare/no replies) are not reaped. The
                         // per-packet path is lock-free: one Relaxed atomic
@@ -299,12 +599,7 @@ async fn run_udp_session(
         }
     }
     // Remove self from the session table (only if it still refers to us).
-    let mut map = sessions.shard(&remote);
-    if let Some(entry) = map.get(&remote) {
-        if Arc::ptr_eq(&entry.socket, &socket) {
-            map.remove(&remote);
-        }
-    }
+    sessions.remove_session_if_matches(&remote, session_id, &socket);
 }
 
 /// Go frp v0.70.1 compat (client/proxy/udp.go + pkg/proto/udp/udp.go):
@@ -484,8 +779,7 @@ pub(super) async fn run_udp_work_conn(
     // the content Vec after wire encode and the session reuses it for the
     // next packet — the per-datagram allocation is gone in the steady state
     // (one copy into `buf` remains: `buf` is the only recv target).
-    let (write_tx, mut write_rx) =
-        mpsc::channel::<(SocketAddr, Vec<u8>, mpsc::Sender<Vec<u8>>)>(64);
+    let (write_tx, mut write_rx) = mpsc::channel::<UdpReplyItem>(64);
 
     // ---- Reader: work conn -> per-remote sockets ----
     let pn_r = proxy_name.clone();
@@ -612,136 +906,21 @@ pub(super) async fn run_udp_work_conn(
                     if use_comp && encryption::decompress_into(&payload, &mut scratch_b).is_ok() {
                         std::mem::swap(&mut payload, &mut scratch_b);
                     }
-                    // Session lookup / create. The std Mutex guard is
-                    // never held across an await: if the session is
-                    // missing we drop the lock, bind outside, then
-                    // re-lock and insert. On the steady-state hit path
-                    // we stamp `last_active` in place (one Relaxed
-                    // store, no Arc clone/drop) and borrow `&UdpSocket`
-                    // directly from `reader_socks` (zero Arc clone/drop
-                    // on the socket as well).
-                    let now_ms = now_epoch_ms();
-                    let hit = {
-                        let map = sessions.shard(&remote);
-                        match map.get(&remote) {
-                            Some(entry) => {
-                                entry.last_active.store(now_ms, Ordering::Relaxed);
-                                let need_mirror_sync = reader_socks
-                                    .get(&remote)
-                                    .is_none_or(|m| !Arc::ptr_eq(m, &entry.socket));
-                                let sync_sock = if need_mirror_sync {
-                                    Some(entry.socket.clone())
-                                } else {
-                                    None
-                                };
-                                Some((sync_sock, entry.first_packet))
-                            }
-                            None => None,
-                        }
-                    };
-                    let first_packet = match hit {
-                        Some((sync_sock, first_packet)) => {
-                            if let Some(s) = sync_sock {
-                                reader_socks.insert(remote, s);
-                            }
-                            first_packet
-                        }
-                        None => {
-                            // F6: refuse NEW remotes once the
-                            // per-work-conn session cap is reached.
-                            // Unknown remotes drop their datagram
-                            // (warn throttled to one per 5s); known
-                            // remotes never reach this arm. A reaped
-                            // session's slot is freed by the next
-                            // create. See UDP_SESSION_CAP.
-                            if sessions.at_session_cap() {
-                                let now = tokio::time::Instant::now();
-                                if last_cap_warn
-                                    .is_none_or(|t| now.duration_since(t) > Duration::from_secs(5))
-                                {
-                                    warn!(proxy_name = %pn_r, cap = %UDP_SESSION_CAP, remote = %remote,
-                                                "UDP '{}': session cap {} reached; dropping datagram from new remote {}",
-                                                pn_r, UDP_SESSION_CAP, remote);
-                                    last_cap_warn = Some(now);
-                                }
-                                continue;
-                            }
-                            let bind = SocketAddr::new(local_addr.ip(), 0);
-                            let sock = match UdpSocket::bind(bind).await {
-                                Ok(s) => s,
-                                Err(e) => {
-                                    warn!(proxy_name = %pn_r, remote = %remote, error = %e,
-                                                "UDP: failed to bind per-remote socket");
-                                    continue;
-                                }
-                            };
-                            // Connect to the local service so replies
-                            // can only arrive from it (source
-                            // filtering — a local process can no
-                            // longer inject datagrams tagged as this
-                            // remote). Requests still go out via
-                            // send(), the connect addr.
-                            if let Err(e) = sock.connect(local_addr).await {
-                                warn!(proxy_name = %pn_r, remote = %remote, error = %e,
-                                            "UDP: failed to connect per-remote socket to local service");
-                                continue;
-                            }
-                            let sock = Arc::new(sock);
-                            let mut map = sessions.shard(&remote);
-                            match map.get(&remote) {
-                                // Defensive: unreachable today (the
-                                // reader is the sole sessions inserter),
-                                // but if a future concurrent inserter
-                                // is added, reuse its socket rather
-                                // than silently re-create.
-                                Some(entry) => {
-                                    if reader_socks
-                                        .get(&remote)
-                                        .is_none_or(|m| !Arc::ptr_eq(m, &entry.socket))
-                                    {
-                                        reader_socks.insert(remote, entry.socket.clone());
-                                    }
-                                    entry.first_packet
-                                }
-                                None => {
-                                    let stx = write_tx.clone();
-                                    let s_alive = session_alive_r.clone();
-                                    let sessions_for_task = sessions.clone();
-                                    // Shared liveness timestamp: the
-                                    // reader task refreshes it per
-                                    // packet without taking the shard
-                                    // lock (one Relaxed store).
-                                    let last_active = Arc::new(AtomicU64::new(now_epoch_ms()));
-                                    // P1: per-session buffer-return
-                                    // channel (cap 8 — the writer's
-                                    // try_send drops a full channel;
-                                    // the spare is an optimization).
-                                    let (ret_tx, ret_rx) = mpsc::channel::<Vec<u8>>(8);
-                                    tokio::spawn(run_udp_session(
-                                        sock.clone(),
-                                        remote,
-                                        stx,
-                                        s_alive,
-                                        udp_packet_size,
-                                        sessions_for_task,
-                                        last_active.clone(),
-                                        reader_cancel.clone(),
-                                        ret_tx,
-                                        ret_rx,
-                                    ));
-                                    map.insert(
-                                        remote,
-                                        UdpSession {
-                                            socket: sock.clone(),
-                                            last_active,
-                                            first_packet: true,
-                                        },
-                                    );
-                                    reader_socks.insert(remote, sock);
-                                    true
-                                }
-                            }
-                        }
+                    let Some(first_packet) = sessions
+                        .get_or_create_session(
+                            remote,
+                            local_addr,
+                            &pn_r,
+                            &write_tx,
+                            &session_alive_r,
+                            udp_packet_size,
+                            &reader_cancel,
+                            &mut reader_socks,
+                            &mut last_cap_warn,
+                        )
+                        .await
+                    else {
+                        continue;
                     };
                     let Some(sock) = reader_socks.get(&remote) else {
                         continue;
@@ -1147,5 +1326,351 @@ mod tests {
         let payload = next_payload(None, &[], 0);
         assert!(payload.is_empty());
         assert!(payload.capacity() >= 1);
+    }
+
+    async fn wait_for_socket_closed(
+        weak_sock: &std::sync::Weak<tokio::net::UdpSocket>,
+        bound_addr: std::net::SocketAddr,
+    ) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+        loop {
+            tokio::task::yield_now().await;
+            if weak_sock.upgrade().is_none()
+                && tokio::net::UdpSocket::bind(bound_addr).await.is_ok()
+            {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "evicted session task/socket at {bound_addr} did not close promptly (strong_count={})",
+                weak_sock.strong_count()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_session_table_evicts_oldest_unreplied_in_fifo_order_and_aborts_task() {
+        use super::*;
+
+        let backend = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = backend.local_addr().unwrap();
+
+        let sessions = Arc::new(UdpSessionTable::with_cap(3));
+        assert_eq!(sessions.cap(), 3);
+        let (write_tx, _write_rx) =
+            mpsc::channel::<(SocketAddr, Vec<u8>, mpsc::Sender<Vec<u8>>)>(16);
+        let session_alive = Arc::new(AtomicBool::new(true));
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let mut reader_socks: HashMap<SocketAddr, Arc<UdpSocket>> = HashMap::new();
+        let mut last_cap_warn = None;
+
+        let addr_a: SocketAddr = "203.0.113.10:1001".parse().unwrap();
+        let addr_b: SocketAddr = "203.0.113.10:1002".parse().unwrap();
+        let addr_c: SocketAddr = "203.0.113.10:1003".parse().unwrap();
+        let addr_d: SocketAddr = "203.0.113.10:1004".parse().unwrap();
+
+        for remote in [addr_a, addr_b, addr_c] {
+            let admitted = sessions
+                .get_or_create_session(
+                    remote,
+                    local_addr,
+                    "udp-test",
+                    &write_tx,
+                    &session_alive,
+                    1500,
+                    &cancel_rx,
+                    &mut reader_socks,
+                    &mut last_cap_warn,
+                )
+                .await;
+            assert_eq!(admitted, Some(true), "initial session {remote} must admit");
+            if let Some(entry) = sessions.shard(&remote).get_mut(&remote) {
+                entry.first_packet = false;
+            }
+        }
+        assert_eq!(sessions.total_len(), 3);
+        assert!(sessions.at_session_cap());
+
+        let weak_a = Arc::downgrade(reader_socks.get(&addr_a).unwrap());
+        let bound_a = reader_socks.get(&addr_a).unwrap().local_addr().unwrap();
+
+        // Client retries to unreplied session A refresh its idle timestamp,
+        // NOT its unreplied FIFO eviction position.
+        for _ in 0..3 {
+            let hit = sessions
+                .get_or_create_session(
+                    addr_a,
+                    local_addr,
+                    "udp-test",
+                    &write_tx,
+                    &session_alive,
+                    1500,
+                    &cancel_rx,
+                    &mut reader_socks,
+                    &mut last_cap_warn,
+                )
+                .await;
+            assert_eq!(hit, Some(false));
+            reader_socks
+                .get(&addr_a)
+                .unwrap()
+                .send(b"client-retry")
+                .await
+                .unwrap();
+        }
+
+        // Admitting D at cap=3 must evict A (still oldest unreplied), abort
+        // its reader task, and release its OS UDP socket FD immediately.
+        let admitted_d = sessions
+            .get_or_create_session(
+                addr_d,
+                local_addr,
+                "udp-test",
+                &write_tx,
+                &session_alive,
+                1500,
+                &cancel_rx,
+                &mut reader_socks,
+                &mut last_cap_warn,
+            )
+            .await;
+        assert_eq!(
+            admitted_d,
+            Some(true),
+            "D must be admitted by evicting oldest unreplied session A"
+        );
+        assert!(!sessions.contains(&addr_a));
+        assert!(!reader_socks.contains_key(&addr_a));
+        assert!(sessions.contains(&addr_b));
+        assert!(sessions.contains(&addr_c));
+        assert!(sessions.contains(&addr_d));
+        assert_eq!(sessions.total_len(), 3);
+
+        wait_for_socket_closed(&weak_a, bound_a).await;
+    }
+
+    #[tokio::test]
+    async fn udp_session_table_preserves_replied_sessions_and_drops_when_all_replied() {
+        use super::*;
+
+        let backend = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = backend.local_addr().unwrap();
+
+        let sessions = Arc::new(UdpSessionTable::with_cap(3));
+        let (write_tx, mut write_rx) =
+            mpsc::channel::<(SocketAddr, Vec<u8>, mpsc::Sender<Vec<u8>>)>(16);
+        let session_alive = Arc::new(AtomicBool::new(true));
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let mut reader_socks: HashMap<SocketAddr, Arc<UdpSocket>> = HashMap::new();
+        let mut last_cap_warn = None;
+
+        let addr_a: SocketAddr = "203.0.113.20:2001".parse().unwrap();
+        let addr_b: SocketAddr = "203.0.113.20:2002".parse().unwrap();
+        let addr_c: SocketAddr = "203.0.113.20:2003".parse().unwrap();
+        let addr_d: SocketAddr = "203.0.113.20:2004".parse().unwrap();
+        let addr_e: SocketAddr = "203.0.113.20:2005".parse().unwrap();
+        let addr_f: SocketAddr = "203.0.113.20:2006".parse().unwrap();
+
+        // Populate A, B, C, then insert D so A is evicted and [B, C, D] remain.
+        for remote in [addr_a, addr_b, addr_c, addr_d] {
+            let admitted = sessions
+                .get_or_create_session(
+                    remote,
+                    local_addr,
+                    "udp-test",
+                    &write_tx,
+                    &session_alive,
+                    1500,
+                    &cancel_rx,
+                    &mut reader_socks,
+                    &mut last_cap_warn,
+                )
+                .await;
+            assert_eq!(admitted, Some(true));
+        }
+        assert!(!sessions.contains(&addr_a));
+        assert!(sessions.contains(&addr_b));
+        assert!(sessions.contains(&addr_c));
+        assert!(sessions.contains(&addr_d));
+
+        // Deliver one backend reply to B so B transitions to replied = true.
+        let bound_b = reader_socks.get(&addr_b).unwrap().local_addr().unwrap();
+        backend.send_to(b"reply-b", bound_b).await.unwrap();
+        let (replied_remote, payload, _) =
+            tokio::time::timeout(Duration::from_secs(1), write_rx.recv())
+                .await
+                .expect("B's session task must forward backend reply")
+                .unwrap();
+        assert_eq!(replied_remote, addr_b);
+        assert_eq!(payload, b"reply-b");
+
+        let weak_c = Arc::downgrade(reader_socks.get(&addr_c).unwrap());
+        let bound_c = reader_socks.get(&addr_c).unwrap().local_addr().unwrap();
+
+        // Inserting E must skip replied B and evict C (oldest remaining unreplied).
+        let admitted_e = sessions
+            .get_or_create_session(
+                addr_e,
+                local_addr,
+                "udp-test",
+                &write_tx,
+                &session_alive,
+                1500,
+                &cancel_rx,
+                &mut reader_socks,
+                &mut last_cap_warn,
+            )
+            .await;
+        assert_eq!(admitted_e, Some(true));
+        assert!(sessions.contains(&addr_b), "replied session B must survive");
+        assert!(
+            !sessions.contains(&addr_c),
+            "oldest remaining unreplied session C must be evicted"
+        );
+        assert!(sessions.contains(&addr_d));
+        assert!(sessions.contains(&addr_e));
+        assert_eq!(sessions.total_len(), 3);
+        wait_for_socket_closed(&weak_c, bound_c).await;
+
+        // Deliver backend replies to D and E so all 3 active sessions [B, D, E] are replied.
+        for (remote, msg_bytes) in [(addr_d, &b"reply-d"[..]), (addr_e, &b"reply-e"[..])] {
+            let bound = reader_socks.get(&remote).unwrap().local_addr().unwrap();
+            backend.send_to(msg_bytes, bound).await.unwrap();
+            let (got_remote, got_payload, _) =
+                tokio::time::timeout(Duration::from_secs(1), write_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(got_remote, remote);
+            assert_eq!(got_payload, msg_bytes);
+        }
+
+        // With all 3 active sessions replied, F must be dropped without evicting any session.
+        let admitted_f = sessions
+            .get_or_create_session(
+                addr_f,
+                local_addr,
+                "udp-test",
+                &write_tx,
+                &session_alive,
+                1500,
+                &cancel_rx,
+                &mut reader_socks,
+                &mut last_cap_warn,
+            )
+            .await;
+        assert_eq!(
+            admitted_f, None,
+            "new session must be dropped when all cap sessions have replied"
+        );
+        assert_eq!(sessions.evict_oldest_unreplied(), None);
+        assert!(!sessions.contains(&addr_f));
+        assert!(sessions.contains(&addr_b));
+        assert!(sessions.contains(&addr_d));
+        assert!(sessions.contains(&addr_e));
+        assert_eq!(sessions.total_len(), 3);
+    }
+
+    #[tokio::test]
+    async fn udp_session_table_stale_generation_does_not_evict_recreated_session() {
+        use super::*;
+
+        let backend = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = backend.local_addr().unwrap();
+
+        let sessions = Arc::new(UdpSessionTable::with_cap(2));
+        let (write_tx, _write_rx) =
+            mpsc::channel::<(SocketAddr, Vec<u8>, mpsc::Sender<Vec<u8>>)>(16);
+        let session_alive = Arc::new(AtomicBool::new(true));
+        let (cancel_a1_tx, cancel_a1_rx) = tokio::sync::watch::channel(false);
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let mut reader_socks: HashMap<SocketAddr, Arc<UdpSocket>> = HashMap::new();
+        let mut last_cap_warn = None;
+
+        let addr_a: SocketAddr = "203.0.113.30:3001".parse().unwrap();
+        let addr_b: SocketAddr = "203.0.113.30:3002".parse().unwrap();
+        let addr_c: SocketAddr = "203.0.113.30:3003".parse().unwrap();
+
+        // Create A (gen 0), then let its session task exit naturally so A is
+        // removed from its shard while its stale (A, gen 0) node still sits at
+        // the front of unreplied_fifo.
+        assert_eq!(
+            sessions
+                .get_or_create_session(
+                    addr_a,
+                    local_addr,
+                    "udp-test",
+                    &write_tx,
+                    &session_alive,
+                    1500,
+                    &cancel_a1_rx,
+                    &mut reader_socks,
+                    &mut last_cap_warn,
+                )
+                .await,
+            Some(true)
+        );
+        let weak_a1 = Arc::downgrade(reader_socks.get(&addr_a).unwrap());
+        let bound_a1 = reader_socks.get(&addr_a).unwrap().local_addr().unwrap();
+        reader_socks.remove(&addr_a);
+        let _ = cancel_a1_tx.send(true);
+        wait_for_socket_closed(&weak_a1, bound_a1).await;
+        assert!(!sessions.contains(&addr_a));
+
+        // Insert B (gen 1), then re-create A (gen 2). FIFO order of live
+        // unreplied sessions is [B, A], even though stale (A, gen 0) sits
+        // ahead of B in the raw queue.
+        for remote in [addr_b, addr_a] {
+            assert_eq!(
+                sessions
+                    .get_or_create_session(
+                        remote,
+                        local_addr,
+                        "udp-test",
+                        &write_tx,
+                        &session_alive,
+                        1500,
+                        &cancel_rx,
+                        &mut reader_socks,
+                        &mut last_cap_warn,
+                    )
+                    .await,
+                Some(true)
+            );
+        }
+        assert_eq!(sessions.total_len(), 2);
+
+        let weak_b = Arc::downgrade(reader_socks.get(&addr_b).unwrap());
+        let bound_b = reader_socks.get(&addr_b).unwrap().local_addr().unwrap();
+
+        // Inserting C at cap=2 must skip stale (A, gen 0), evict B (gen 1),
+        // and keep recreated A (gen 2) alive.
+        assert_eq!(
+            sessions
+                .get_or_create_session(
+                    addr_c,
+                    local_addr,
+                    "udp-test",
+                    &write_tx,
+                    &session_alive,
+                    1500,
+                    &cancel_rx,
+                    &mut reader_socks,
+                    &mut last_cap_warn,
+                )
+                .await,
+            Some(true)
+        );
+        assert!(
+            sessions.contains(&addr_a),
+            "recreated session A must not be false-matched by stale queue node"
+        );
+        assert!(
+            !sessions.contains(&addr_b),
+            "older live session B must be evicted"
+        );
+        assert!(sessions.contains(&addr_c));
+        wait_for_socket_closed(&weak_b, bound_b).await;
     }
 }
