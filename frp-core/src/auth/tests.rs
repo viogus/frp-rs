@@ -1349,3 +1349,374 @@ fn test_token_auth_rejects_wrong_token() {
         .unwrap_err()
         .contains("token in login doesn't match token from configuration"));
 }
+
+#[cfg(unix)]
+fn unique_no_space_test_path(tag: &str) -> std::path::PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let base = std::env::temp_dir();
+    let dir = if base.to_string_lossy().chars().any(char::is_whitespace) {
+        std::path::PathBuf::from("/tmp")
+    } else {
+        base
+    };
+    dir.join(format!(
+        "frp-waitdelay-{tag}-{}-{seq}-{nanos}",
+        std::process::id()
+    ))
+}
+
+#[cfg(unix)]
+struct KillPidsOnDrop(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Drop for KillPidsOnDrop {
+    fn drop(&mut self) {
+        if let Ok(contents) = std::fs::read_to_string(&self.0) {
+            for pid in contents.split_whitespace() {
+                if !pid.is_empty() && pid.chars().all(|c| c.is_ascii_digit()) {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-9", pid])
+                        .status();
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn value_source_exec_drains_inherited_pipes_after_wait_delay() {
+    // Default #[tokio::test] runs on a current_thread runtime, exercising both
+    // the current_thread sync fallback (`ValueSource::resolve`) and direct
+    // async resolution (`ValueSource::resolve_async`) when a background child
+    // inherits stdout/stderr and outlives the parent shell (#5720).
+    assert_eq!(
+        tokio::runtime::Handle::current().runtime_flavor(),
+        tokio::runtime::RuntimeFlavor::CurrentThread
+    );
+
+    let pid_file = unique_no_space_test_path("vs-pids");
+    let _kill_guard = KillPidsOnDrop(pid_file.clone());
+
+    let source = crate::config::ValueSource {
+        source_type: "exec".into(),
+        file: None,
+        exec: Some(crate::config::ExecSource {
+            command: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "printf 'tok-123\\n'; sleep 30 & printf '%s\\n' \"$!\" >> \"$1\"".into(),
+                "sh".into(),
+                pid_file.display().to_string(),
+            ],
+            env: Vec::new(),
+        }),
+    };
+
+    let start_async = std::time::Instant::now();
+    let resolved_async = source.resolve_async().await;
+    let elapsed_async = start_async.elapsed();
+    assert_eq!(
+        resolved_async.as_deref(),
+        Ok("tok-123"),
+        "ValueSource::resolve_async on current_thread must return printed token after WaitDelay"
+    );
+    assert!(
+        elapsed_async < std::time::Duration::from_secs(4),
+        "ValueSource::resolve_async took {elapsed_async:?}, expected < 4s (2s WaitDelay)"
+    );
+
+    let start_sync = std::time::Instant::now();
+    let resolved_sync = source.resolve();
+    let elapsed_sync = start_sync.elapsed();
+    assert_eq!(
+        resolved_sync.as_deref(),
+        Ok("tok-123"),
+        "ValueSource::resolve on current_thread must return printed token after WaitDelay"
+    );
+    assert!(
+        elapsed_sync < std::time::Duration::from_secs(4),
+        "ValueSource::resolve took {elapsed_sync:?}, expected < 4s (2s WaitDelay)"
+    );
+}
+
+#[tokio::test]
+async fn value_source_resolve_async_file_and_invalid_source() {
+    let file = tempfile::NamedTempFile::new().expect("named temp file");
+    std::fs::write(file.path(), "  async-file-token \n").expect("write token");
+    let file_source = crate::config::ValueSource {
+        source_type: "file".into(),
+        file: Some(crate::config::FileSource {
+            path: file.path().display().to_string(),
+        }),
+        exec: None,
+    };
+    assert_eq!(
+        file_source.resolve_async().await.as_deref(),
+        Ok("async-file-token")
+    );
+
+    let bad_source = crate::config::ValueSource {
+        source_type: "unknown".into(),
+        file: None,
+        exec: None,
+    };
+    let err = bad_source
+        .resolve_async()
+        .await
+        .expect_err("unknown source type must fail");
+    assert!(
+        err.contains("invalid auth.tokenSource"),
+        "unexpected error: {err}"
+    );
+}
+
+#[tokio::test]
+#[cfg(all(unix, feature = "oidc"))]
+async fn oidc_client_token_source_exec_uses_resolve_async_without_blocking_current_thread() {
+    assert_eq!(
+        tokio::runtime::Handle::current().runtime_flavor(),
+        tokio::runtime::RuntimeFlavor::CurrentThread
+    );
+
+    let pid_file = unique_no_space_test_path("oidc-pids");
+    let _kill_guard = KillPidsOnDrop(pid_file.clone());
+
+    let source = crate::config::ValueSource {
+        source_type: "exec".into(),
+        file: None,
+        exec: Some(crate::config::ExecSource {
+            command: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "printf 'oidc-waitdelay-tok\\n'; sleep 30 & printf '%s\\n' \"$!\" >> \"$1\"".into(),
+                "sh".into(),
+                pid_file.display().to_string(),
+            ],
+            env: Vec::new(),
+        }),
+    };
+
+    let client = OidcClient::new(
+        String::new(),
+        String::new(),
+        String::new(),
+        None,
+        String::new(),
+        None,
+        &std::collections::HashMap::new(),
+        None,
+        false,
+        None,
+        Some(source),
+    )
+    .await
+    .expect("OidcClient::new with exec tokenSource");
+
+    let ticks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ticks_bg = std::sync::Arc::clone(&ticks);
+    let ticker = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            ticks_bg.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+
+    let mut login: crate::msg::Login = serde_json::from_str(r#"{}"#).expect("parse Login");
+    let start = std::time::Instant::now();
+    let res = client.set_login(&mut login).await;
+    let elapsed = start.elapsed();
+    ticker.abort();
+
+    assert!(res.is_ok(), "set_login failed: {res:?}");
+    assert_eq!(login.privilege_key.as_deref(), Some("oidc-waitdelay-tok"));
+    assert!(
+        elapsed < std::time::Duration::from_secs(4),
+        "set_login took {elapsed:?}, expected < 4s"
+    );
+    let observed_ticks = ticks.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        observed_ticks >= 5,
+        "OidcClient::get_token must await resolve_async() without blocking current_thread (ticks={observed_ticks})"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(unix)]
+async fn value_source_exec_drains_inherited_pipes_after_wait_delay_multi_thread() {
+    let pid_file = unique_no_space_test_path("vs-mt-pids");
+    let _kill_guard = KillPidsOnDrop(pid_file.clone());
+
+    let source = crate::config::ValueSource {
+        source_type: "exec".into(),
+        file: None,
+        exec: Some(crate::config::ExecSource {
+            command: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "printf 'tok-123\\n'; sleep 30 & printf '%s\\n' \"$!\" >> \"$1\"".into(),
+                "sh".into(),
+                pid_file.display().to_string(),
+            ],
+            env: Vec::new(),
+        }),
+    };
+
+    let (resolved, elapsed) = tokio::spawn(async move {
+        let start = std::time::Instant::now();
+        let res = source.resolve();
+        (res, start.elapsed())
+    })
+    .await
+    .expect("worker task must not panic");
+
+    assert_eq!(
+        resolved.as_deref(),
+        Ok("tok-123"),
+        "ValueSource::resolve on multi_thread worker must return printed token after WaitDelay"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(4),
+        "ValueSource::resolve on multi_thread took {elapsed:?}, expected < 4s"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(unix)]
+async fn exec_token_url_drains_inherited_pipes_and_times_out_cleanly_on_stalled_parent() {
+    let pid_file = unique_no_space_test_path("exec-url-pids");
+    let _kill_guard = KillPidsOnDrop(pid_file.clone());
+
+    // 1. Parent exits 0 after printing token while background `sleep 30 &`
+    //    keeps stdout/stderr open: both sync arm (outside runtime) and async
+    //    arm (multi_thread worker) must return `Ok` in < 4s.
+    let ok_script = unique_no_space_test_path("ok.sh");
+    std::fs::write(
+        &ok_script,
+        "#!/bin/sh\nprintf 'exec-url-tok-456\\n'\nsleep 30 &\nprintf '%s\\n' \"$!\" >> \"$1\"\n",
+    )
+    .expect("write ok_script");
+    let _ok_guard = RemoveOnDrop(ok_script.clone());
+    let ok_url = format!(
+        "exec:///bin/sh {} {}",
+        ok_script.display(),
+        pid_file.display()
+    );
+
+    let ok_url_sync = ok_url.clone();
+    let sync_ok_handle = std::thread::spawn(move || {
+        let uf = crate::unsafe_features::UnsafeFeatures::new(
+            crate::unsafe_features::CLIENT_UNSAFE_FEATURES,
+        );
+        let start = std::time::Instant::now();
+        let res = resolve_dynamic_token_checked(&ok_url_sync, &uf);
+        (
+            res,
+            start.elapsed(),
+            LAST_EXEC_USED_ASYNC_ARM.with(|arm| arm.get()),
+        )
+    });
+
+    let async_ok_handle = tokio::spawn(async move {
+        let uf = crate::unsafe_features::UnsafeFeatures::new(
+            crate::unsafe_features::CLIENT_UNSAFE_FEATURES,
+        );
+        let start = std::time::Instant::now();
+        let res = resolve_dynamic_token_checked(&ok_url, &uf);
+        (
+            res,
+            start.elapsed(),
+            LAST_EXEC_USED_ASYNC_ARM.with(|arm| arm.get()),
+        )
+    });
+
+    let (sync_ok_res, sync_ok_elapsed, sync_used_async) =
+        sync_ok_handle.join().expect("sync thread must not panic");
+    let (async_ok_res, async_ok_elapsed, async_used_async) = async_ok_handle
+        .await
+        .expect("async worker task must not panic");
+
+    assert!(!sync_used_async, "plain OS thread must use sync arm");
+    assert_eq!(sync_ok_res.as_deref(), Ok("exec-url-tok-456"));
+    assert!(
+        sync_ok_elapsed < std::time::Duration::from_secs(4),
+        "sync exec:// took {sync_ok_elapsed:?}, expected < 4s"
+    );
+
+    assert!(async_used_async, "multi_thread worker must use async arm");
+    assert_eq!(async_ok_res.as_deref(), Ok("exec-url-tok-456"));
+    assert!(
+        async_ok_elapsed < std::time::Duration::from_secs(4),
+        "async exec:// took {async_ok_elapsed:?}, expected < 4s"
+    );
+
+    // 2. Stalled parent (`sleep 30`) with background child ALSO holding pipes:
+    //    both sync and async arms must return a timeout error in ~10-12s
+    //    (not waiting 30s for the background pipe holder).
+    let stall_script = unique_no_space_test_path("stall.sh");
+    std::fs::write(
+        &stall_script,
+        "#!/bin/sh\nsleep 30 &\nprintf '%s\\n' \"$!\" >> \"$1\"\nexec sleep 30\n",
+    )
+    .expect("write stall_script");
+    let _stall_guard = RemoveOnDrop(stall_script.clone());
+    let stall_url = format!(
+        "exec:///bin/sh {} {}",
+        stall_script.display(),
+        pid_file.display()
+    );
+
+    let stall_url_sync = stall_url.clone();
+    let sync_stall_handle = std::thread::spawn(move || {
+        let uf = crate::unsafe_features::UnsafeFeatures::new(
+            crate::unsafe_features::CLIENT_UNSAFE_FEATURES,
+        );
+        let start = std::time::Instant::now();
+        let res = resolve_dynamic_token_checked(&stall_url_sync, &uf);
+        (res, start.elapsed())
+    });
+
+    let async_stall_handle = tokio::spawn(async move {
+        let uf = crate::unsafe_features::UnsafeFeatures::new(
+            crate::unsafe_features::CLIENT_UNSAFE_FEATURES,
+        );
+        let start = std::time::Instant::now();
+        let res = resolve_dynamic_token_checked(&stall_url, &uf);
+        (res, start.elapsed())
+    });
+
+    let (sync_stall_res, sync_stall_elapsed) = sync_stall_handle
+        .join()
+        .expect("sync stall thread must not panic");
+    let (async_stall_res, async_stall_elapsed) = async_stall_handle
+        .await
+        .expect("async stall task must not panic");
+
+    let sync_err = sync_stall_res.expect_err("stalled sync exec:// must time out");
+    assert!(
+        sync_err.contains("timed out"),
+        "expected timeout error, got: {sync_err}"
+    );
+    assert!(
+        sync_stall_elapsed >= std::time::Duration::from_secs(9)
+            && sync_stall_elapsed < std::time::Duration::from_secs(14),
+        "sync stalled parent took {sync_stall_elapsed:?}, expected ~10-12s (not 30s)"
+    );
+
+    let async_err = async_stall_res.expect_err("stalled async exec:// must time out");
+    assert!(
+        async_err.contains("timed out"),
+        "expected timeout error, got: {async_err}"
+    );
+    assert!(
+        async_stall_elapsed >= std::time::Duration::from_secs(9)
+            && async_stall_elapsed < std::time::Duration::from_secs(14),
+        "async stalled parent took {async_stall_elapsed:?}, expected ~10-12s (not 30s)"
+    );
+}

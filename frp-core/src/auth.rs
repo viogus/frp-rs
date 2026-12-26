@@ -1453,8 +1453,8 @@ mod oidc_impl {
         async fn get_token(&self) -> Result<String, String> {
             if let Some(ref source) = self.token_source {
                 // Go oidc.go:232-238: resolve the ValueSource for the token.
-                return source
-                    .resolve()
+                let resolved = source.resolve_async().await;
+                return resolved
                     .map_err(|e| format!("failed to resolve auth.oidc.tokenSource: {e}"));
             }
 
@@ -1808,34 +1808,35 @@ fn resolve_dynamic_token_inner(
         //
         // Both arms are bounded by EXEC_TIMEOUT (mirroring
         // `ValueSource::resolve`): a hung token command must fail startup
-        // after 10 s instead of parking the process forever. The async arm
-        // kills the child on drop (kill_on_drop); the sync arm SIGKILLs it
-        // (Unix) after `recv_timeout` expires.
-        const EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+        // after 10 s instead of parking the process forever, while a parent
+        // that exits cleanly with a background child holding stdout/stderr
+        // drains pipes for at most EXEC_WAIT_DELAY (2 s, Go #5720).
         let output = match tokio::runtime::Handle::try_current() {
             Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
                 #[cfg(test)]
                 LAST_EXEC_USED_ASYNC_ARM.with(|arm| arm.set(true));
                 tokio::task::block_in_place(|| {
-                    handle.block_on(async {
-                        tokio::time::timeout(EXEC_TIMEOUT, exec_token_command_async(&parts))
-                            .await
-                            .map_err(|_elapsed| {
-                                std::io::Error::new(
-                                    std::io::ErrorKind::TimedOut,
-                                    format!(
-                                        "dynamic token exec command timed out after {}s",
-                                        EXEC_TIMEOUT.as_secs()
-                                    ),
-                                )
-                            })?
-                    })
+                    handle.block_on(run_command_with_wait_delay_async(
+                        parts[0],
+                        &parts[1..],
+                        &[],
+                        EXEC_TIMEOUT,
+                        EXEC_WAIT_DELAY,
+                    ))
                 })
+                .map_err(exec_command_error_to_io)
             }
             _ => {
                 #[cfg(test)]
                 LAST_EXEC_USED_ASYNC_ARM.with(|arm| arm.set(false));
-                exec_token_command_sync_timeout(&parts, EXEC_TIMEOUT)
+                run_command_with_wait_delay_sync(
+                    parts[0],
+                    &parts[1..],
+                    &[],
+                    EXEC_TIMEOUT,
+                    EXEC_WAIT_DELAY,
+                )
+                .map_err(exec_command_error_to_io)
             }
         };
         match output {
@@ -1860,60 +1861,266 @@ fn resolve_dynamic_token_inner(
     }
 }
 
-/// Run the exec:// token command via `tokio::process`, so `wait_with_output`
-/// parks the runtime's process driver instead of a worker thread. The child
-/// is killed on drop, so the caller's `tokio::time::timeout` (10 s) bounds
-/// the total runtime. Returns a `std::process::Output` so both paths share
-/// `finish_exec_output`.
-async fn exec_token_command_async(parts: &[&str]) -> std::io::Result<std::process::Output> {
-    tokio::process::Command::new(parts[0])
-        .args(&parts[1..])
-        .kill_on_drop(true)
-        .output()
-        .await
+const EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Post-exit pipe drain bound (Go frp `#5720` `cmd.WaitDelay = 2 * time.Second`):
+/// once the direct child exits, wait at most 2 s for inherited stdout/stderr
+/// descriptors held by background grandchildren before closing/detaching and
+/// returning the bytes already written.
+const EXEC_WAIT_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+
+enum ExecCommandError {
+    Io(std::io::Error),
+    TimedOut(std::time::Duration),
 }
 
-/// Synchronous fallback used when no multi-thread tokio runtime is available.
-/// Bounds the child's runtime to `timeout`; on expiry the child is SIGKILLed
-/// (Unix) — the `ValueSource::resolve` sync-arm pattern — so a hung token
-/// command cannot park the caller forever.
-fn exec_token_command_sync_timeout(
-    parts: &[&str],
-    timeout: std::time::Duration,
-) -> std::io::Result<std::process::Output> {
-    let child = std::process::Command::new(parts[0])
-        .args(&parts[1..])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()?;
-    let pid = child.id();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let waiter = std::thread::spawn(move || {
-        let output = child.wait_with_output();
-        let _ = tx.send(output);
-    });
-    match rx.recv_timeout(timeout) {
-        Ok(output) => {
-            let _ = waiter.join();
-            output
-        }
-        Err(_) => {
-            #[cfg(unix)]
-            {
-                let _ = std::process::Command::new("kill")
-                    .args(["-9", &pid.to_string()])
-                    .status();
-            }
-            let _ = waiter.join();
-            Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!(
-                    "dynamic token exec command timed out after {}s",
-                    timeout.as_secs()
-                ),
-            ))
+fn exec_command_error_to_io(err: ExecCommandError) -> std::io::Error {
+    match err {
+        ExecCommandError::Io(e) => e,
+        ExecCommandError::TimedOut(d) => std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!(
+                "dynamic token exec command timed out after {}s",
+                d.as_secs()
+            ),
+        ),
+    }
+}
+
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    async fn wait(&mut self) {
+        if let Some(handle) = self.0.as_mut() {
+            let _ = handle.await;
+            self.0 = None;
         }
     }
+
+    fn abort_now(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.abort_now();
+    }
+}
+
+async fn drain_async_pipe<R: tokio::io::AsyncRead + Unpin>(
+    pipe: &mut R,
+    buf: &std::sync::Mutex<Vec<u8>>,
+) {
+    use tokio::io::AsyncReadExt;
+    let mut chunk = [0u8; 4096];
+    loop {
+        match pipe.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+/// Spawn a subprocess via `tokio::process`, waiting up to `timeout` for the
+/// direct child to exit and then up to `wait_delay` for stdout/stderr pipe EOF.
+/// Incremental chunk writes into `Arc<Mutex<Vec<u8>>>` preserve bytes already
+/// emitted before `child.wait()` even if a background grandchild keeps the
+/// pipe write descriptor open past `wait_delay`.
+async fn run_command_with_wait_delay_async<S: AsRef<std::ffi::OsStr>>(
+    program: &str,
+    args: &[S],
+    envs: &[crate::config::ExecEnvVar],
+    timeout: std::time::Duration,
+    wait_delay: std::time::Duration,
+) -> Result<std::process::Output, ExecCommandError> {
+    let mut child = tokio::process::Command::new(program)
+        .args(args)
+        .envs(envs.iter().map(|e| (&e.name, &e.value)))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(ExecCommandError::Io)?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    let mut stdout_reader = AbortOnDrop(Some({
+        let buf = std::sync::Arc::clone(&stdout_buf);
+        tokio::spawn(async move {
+            if let Some(mut pipe) = stdout_pipe {
+                drain_async_pipe(&mut pipe, &buf).await;
+            }
+        })
+    }));
+    let mut stderr_reader = AbortOnDrop(Some({
+        let buf = std::sync::Arc::clone(&stderr_buf);
+        tokio::spawn(async move {
+            if let Some(mut pipe) = stderr_pipe {
+                drain_async_pipe(&mut pipe, &buf).await;
+            }
+        })
+    }));
+
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(e)) => return Err(ExecCommandError::Io(e)),
+        Err(_elapsed) => {
+            stdout_reader.abort_now();
+            stderr_reader.abort_now();
+            let _ = child.kill().await;
+            return Err(ExecCommandError::TimedOut(timeout));
+        }
+    };
+
+    if tokio::time::timeout(
+        wait_delay,
+        futures_util::future::join(stdout_reader.wait(), stderr_reader.wait()),
+    )
+    .await
+    .is_err()
+    {
+        stdout_reader.abort_now();
+        stderr_reader.abort_now();
+    }
+
+    let stdout = std::mem::take(&mut *stdout_buf.lock().unwrap_or_else(|e| e.into_inner()));
+    let stderr = std::mem::take(&mut *stderr_buf.lock().unwrap_or_else(|e| e.into_inner()));
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn drain_sync_pipe<R: std::io::Read>(pipe: &mut R, buf: &std::sync::Mutex<Vec<u8>>) {
+    let mut chunk = [0u8; 4096];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+/// Synchronous fallback used outside any tokio runtime or on a `current_thread`
+/// runtime (where `block_in_place` would panic). Detached pipe-reader threads
+/// write incrementally into shared buffers so neither `timeout` nor post-exit
+/// `wait_delay` ever blocks on `join()` when a grandchild retains stdout/stderr.
+fn run_command_with_wait_delay_sync<S: AsRef<std::ffi::OsStr>>(
+    program: &str,
+    args: &[S],
+    envs: &[crate::config::ExecEnvVar],
+    timeout: std::time::Duration,
+    wait_delay: std::time::Duration,
+) -> Result<std::process::Output, ExecCommandError> {
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .envs(envs.iter().map(|e| (&e.name, &e.value)))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(ExecCommandError::Io)?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (pipe_done_tx, pipe_done_rx) = std::sync::mpsc::channel::<()>();
+
+    {
+        let buf = std::sync::Arc::clone(&stdout_buf);
+        let done_tx = pipe_done_tx.clone();
+        std::thread::spawn(move || {
+            if let Some(mut pipe) = stdout_pipe {
+                drain_sync_pipe(&mut pipe, &buf);
+            }
+            let _ = done_tx.send(());
+        });
+    }
+    {
+        let buf = std::sync::Arc::clone(&stderr_buf);
+        let done_tx = pipe_done_tx;
+        std::thread::spawn(move || {
+            if let Some(mut pipe) = stderr_pipe {
+                drain_sync_pipe(&mut pipe, &buf);
+            }
+            let _ = done_tx.send(());
+        });
+    }
+
+    const POLL_STEP: std::time::Duration = std::time::Duration::from_millis(5);
+    let wait_deadline = std::time::Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_secs(86_400));
+    let mut pipes_done = 0usize;
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(ExecCommandError::Io)? {
+            break status;
+        }
+        let remaining = wait_deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ExecCommandError::TimedOut(timeout));
+        }
+        let step = remaining.min(POLL_STEP);
+        if pipes_done < 2 {
+            match pipe_done_rx.recv_timeout(step) {
+                Ok(()) => pipes_done += 1,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    pipes_done = 2;
+                    std::thread::sleep(step);
+                }
+            }
+        } else {
+            std::thread::sleep(step);
+        }
+    };
+
+    if pipes_done < 2 {
+        let drain_deadline = std::time::Instant::now()
+            .checked_add(wait_delay)
+            .unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_secs(2));
+        while pipes_done < 2 {
+            let remaining = drain_deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match pipe_done_rx.recv_timeout(remaining) {
+                Ok(()) => pipes_done += 1,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    }
+
+    let stdout = std::mem::take(&mut *stdout_buf.lock().unwrap_or_else(|e| e.into_inner()));
+    let stderr = std::mem::take(&mut *stderr_buf.lock().unwrap_or_else(|e| e.into_inner()));
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// Shared post-processing for both exec paths: check exit status, take the
@@ -1936,7 +2143,51 @@ fn finish_exec_output(cmd: &str, o: std::process::Output) -> Result<String, Stri
         .to_string())
 }
 
+fn finish_value_source_exec(
+    command: &str,
+    result: Result<std::process::Output, ExecCommandError>,
+) -> Result<String, String> {
+    match result {
+        Ok(output) => finish_exec_output(command, output),
+        Err(ExecCommandError::Io(e)) => Err(format!("failed to execute command {command}: {e}")),
+        Err(ExecCommandError::TimedOut(d)) => Err(format!(
+            "failed to execute command {command}: timed out after {}s",
+            d.as_secs()
+        )),
+    }
+}
+
 impl crate::config::ValueSource {
+    /// Asynchronously resolve the current value from the configured source.
+    /// File sources read and trim the file; exec sources run the command via
+    /// `tokio::process::Command` with `EXEC_TIMEOUT` (10 s) and a 2 s
+    /// post-exit `EXEC_WAIT_DELAY` pipe drain (`#5720`).
+    pub async fn resolve_async(&self) -> Result<String, String> {
+        self.validate()
+            .map_err(|e| format!("invalid auth.tokenSource: {e}"))?;
+        match self.source_type.as_str() {
+            "file" => {
+                let path = &self.file.as_ref().expect("validated").path;
+                std::fs::read_to_string(path)
+                    .map(|content| content.trim().to_string())
+                    .map_err(|e| format!("failed to read file {path}: {e}"))
+            }
+            "exec" => {
+                let exec = self.exec.as_ref().expect("validated");
+                let result = run_command_with_wait_delay_async(
+                    &exec.command,
+                    &exec.args,
+                    &exec.env,
+                    EXEC_TIMEOUT,
+                    EXEC_WAIT_DELAY,
+                )
+                .await;
+                finish_value_source_exec(&exec.command, result)
+            }
+            other => Err(format!("unsupported value source type: {other}")),
+        }
+    }
+
     /// Resolve the current value from the configured source.
     /// File sources read and trim the file; exec sources run the command and
     /// trim stdout.
@@ -1952,83 +2203,32 @@ impl crate::config::ValueSource {
             }
             "exec" => {
                 let exec = self.exec.as_ref().expect("validated");
-                const EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
                 // On tokio multi-thread: block_in_place + Handle::block_on so the
                 // child-process wait parks the driver, not a worker.
-                if tokio::runtime::Handle::try_current()
-                    .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
-                {
-                    return tokio::task::block_in_place(|| {
-                        let rt = tokio::runtime::Handle::current();
-                        let _guard = rt.enter();
-                        let output = rt.block_on(async {
-                            tokio::time::timeout(EXEC_TIMEOUT, async {
-                                let child = tokio::process::Command::new(&exec.command)
-                                    .args(&exec.args)
-                                    .envs(exec.env.iter().map(|e| (&e.name, &e.value)))
-                                    .stdout(std::process::Stdio::piped())
-                                    .stderr(std::process::Stdio::piped())
-                                    .kill_on_drop(true)
-                                    .spawn()
-                                    .map_err(|e| {
-                                        format!("failed to execute command {}: {e}", exec.command)
-                                    })?;
-                                child.wait_with_output().await.map_err(|e| {
-                                    format!("failed to execute command {}: {e}", exec.command)
-                                })
-                            })
-                            .await
-                        });
-                        match output {
-                            Ok(Ok(o)) => finish_exec_output(&exec.command, o),
-                            Ok(Err(e)) => Err(e),
-                            Err(_elapsed) => Err(format!(
-                                "failed to execute command {}: timed out after {}s",
-                                exec.command,
-                                EXEC_TIMEOUT.as_secs()
-                            )),
-                        }
-                    });
-                }
-                // Sync fallback for no-runtime / current-thread runtime contexts.
-                let child = std::process::Command::new(&exec.command)
-                    .args(&exec.args)
-                    .envs(exec.env.iter().map(|e| (&e.name, &e.value)))
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped())
-                    .spawn()
-                    .map_err(|e| format!("failed to execute command {}: {e}", exec.command))?;
-                let pid = child.id();
-                let (tx, rx) = std::sync::mpsc::channel();
-                let waiter = std::thread::spawn(move || {
-                    let output = child.wait_with_output();
-                    let _ = tx.send(output);
-                });
-                let output = match rx.recv_timeout(EXEC_TIMEOUT) {
-                    Ok(Ok(o)) => {
-                        let _ = waiter.join();
-                        o
+                let result = match tokio::runtime::Handle::try_current() {
+                    Ok(handle)
+                        if handle.runtime_flavor()
+                            == tokio::runtime::RuntimeFlavor::MultiThread =>
+                    {
+                        tokio::task::block_in_place(|| {
+                            handle.block_on(run_command_with_wait_delay_async(
+                                &exec.command,
+                                &exec.args,
+                                &exec.env,
+                                EXEC_TIMEOUT,
+                                EXEC_WAIT_DELAY,
+                            ))
+                        })
                     }
-                    Ok(Err(e)) => {
-                        let _ = waiter.join();
-                        return Err(format!("failed to execute command {}: {e}", exec.command));
-                    }
-                    Err(_) => {
-                        #[cfg(unix)]
-                        {
-                            let _ = std::process::Command::new("kill")
-                                .args(["-9", &pid.to_string()])
-                                .status();
-                        }
-                        let _ = waiter.join();
-                        return Err(format!(
-                            "failed to execute command {}: timed out after {}s",
-                            exec.command,
-                            EXEC_TIMEOUT.as_secs()
-                        ));
-                    }
+                    _ => run_command_with_wait_delay_sync(
+                        &exec.command,
+                        &exec.args,
+                        &exec.env,
+                        EXEC_TIMEOUT,
+                        EXEC_WAIT_DELAY,
+                    ),
                 };
-                finish_exec_output(&exec.command, output)
+                finish_value_source_exec(&exec.command, result)
             }
             other => Err(format!("unsupported value source type: {other}")),
         }
