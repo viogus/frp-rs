@@ -97,10 +97,10 @@ struct PluginResponse {
 /// silently pass operations through).
 ///
 /// Timeout policy (Go `#5696` parity): every plugin call is bounded by
-/// per-plugin `timeoutSeconds` (default `30s`, `<= 0` disables the
-/// request timeout), falling back to legacy `timeout` when
-/// `timeoutSeconds` is unset; timed-out calls fail closed instead of
-/// passing operations through.
+/// per-plugin `timeoutSeconds` (default `30s` when unset or `0`; `< 0`
+/// is rejected at config load), falling back to legacy `timeout > 0`
+/// when `timeoutSeconds` is unset or `0`; timed-out calls fail closed
+/// instead of passing operations through.
 ///
 /// Join an HTTP plugin addr + path into a base URL, forgiving style:
 /// - trailing '/' on addr is trimmed (the `http://` scheme is preserved);

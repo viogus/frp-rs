@@ -1,9 +1,9 @@
 # Vendored yamux 0.14.1 (frp-rs)
 
 This directory vendors `yamux` 0.14.1 (crates.io, Parity Technologies)
-with five frp-rs patches, wired in via `[patch.crates-io]` in the
+with eight frp-rs patches, wired in via `[patch.crates-io]` in the
 workspace root `Cargo.toml` (`yamux = { path = "vendor/yamux" }`). On top
-of the five patches it carries a small **vendoring repair** that makes the
+of the eight patches it carries a small **vendoring repair** that makes the
 crate's own test targets buildable at all — see
 [Vendoring hygiene](#vendoring-hygiene-tests-and-standalone-checks). The
 crate is a `[patch.crates-io]` path dependency, **not** a workspace
