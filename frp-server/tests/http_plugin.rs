@@ -92,10 +92,9 @@ async fn mock_handler(
     }
     if let Some(mutation) = state.mutate_response.clone() {
         if mutation.is_null() {
-            // unchange:false + null content: Go decodes the response
-            // `content` into a FRESH zero-value struct (http.go:78) — null
-            // leaves it all-zero. Serve the null verbatim so the server
-            // applies an empty mutation instead of skipping it.
+            // unchange:false + explicit `"content": null` (Go #5792/#5802):
+            // serve the null verbatim so the server rejects mutable ops and
+            // ignores it on CloseProxy.
             return axum::response::IntoResponse::into_response(axum::Json(json!({
                 "reject": false,
                 "unchange": false,
@@ -771,13 +770,10 @@ async fn test_plugin_login_mutation_applied() {
     );
 }
 
-/// Go parity (http.go:78): `unchange:false` with a null/absent `content`
-/// zero-fills the fresh struct (`reflect.New` + `json.Unmarshal` of absent
-/// content leaves the zero *T) — the original content must NOT survive.
-/// Login's fields are all Option: an empty-object mutation zeroes
-/// privilege_key/timestamp, so auth fails on the mutated login instead of
-/// the login proceeding with the original credentials (fail-open
-/// divergence).
+/// Go #5792/#5802: `unchange:false` with an explicit `"content": null`
+/// must fail closed immediately in the plugin manager with
+/// `"send login request to plugin [<name>] error"` (rather than zero-filling
+/// Login fields and failing later in auth).
 #[tokio::test]
 async fn test_plugin_null_content_mutation_rejects_login() {
     let state = Arc::new(MockPluginState {
@@ -800,10 +796,10 @@ async fn test_plugin_null_content_mutation_rejects_login() {
     let (conn, resp) = login_with_test_token(addr)
         .await
         .expect("login returns a response");
-    assert!(
-        resp.error.is_some(),
-        "a null-content unchange:false mutation must zero the Login fields and fail auth, got: {:?}",
-        resp.error
+    assert_eq!(
+        resp.error.as_deref(),
+        Some(format!("send login request to plugin [mock-{port}] error").as_str()),
+        "explicit null content on Login must fail closed in plugin manager"
     );
     drop(conn);
 }
@@ -2420,4 +2416,250 @@ async fn test_http_plugin_pipelined_80_new_proxies_and_queued_close_proxy() {
     );
     drop(probe_bind);
     drop(ctl2);
+}
+
+/// Go #5792/#5802 end-to-end across all server lifecycle hooks:
+/// - Explicit `{"reject":false,"unchange":false,"content":null}` fails closed
+///   with `"send <op> request to plugin [<name>] error"` on `login`,
+///   `new_proxy`, `ping`, `new_work_conn`, and `new_user_conn`, and aborts a
+///   2-plugin chain before plugin #2 is called.
+/// - On `close_proxy`, explicit `"content": null` is tolerated and plugin #2
+///   still receives the `CloseProxy` notification.
+#[tokio::test]
+async fn test_plugin_null_content_fails_closed_across_all_mutable_hooks_and_allows_close_proxy() {
+    let p1 = Arc::new(MockPluginState {
+        mutate_response: Some(serde_json::Value::Null),
+        ..Default::default()
+    });
+    let p2 = Arc::new(MockPluginState::default());
+    let p1_port = start_mock_plugin(p1.clone()).await;
+    let p2_port = start_mock_plugin(p2.clone()).await;
+    let p1_name = format!("mock-{p1_port}");
+
+    // 1) Login: explicit null rejects with exact plugin error and stops p2.
+    let login_cfg = ServerConfig {
+        bind_addr: "127.0.0.1".into(),
+        bind_port: allocate_port(),
+        auth: test_auth_cfg(),
+        http_plugins: vec![
+            plugin_cfg(p1_port, vec!["Login"], true),
+            plugin_cfg(p2_port, vec!["Login"], true),
+        ],
+        ..Default::default()
+    };
+    let login_addr: SocketAddr = format!("127.0.0.1:{}", login_cfg.bind_port)
+        .parse()
+        .unwrap();
+    let (_h_login, _) = start_test_server(login_cfg).await;
+    let (conn, login_resp) = login_with_test_token(login_addr)
+        .await
+        .expect("login returns response");
+    assert_eq!(
+        login_resp.error.as_deref(),
+        Some(format!("send login request to plugin [{p1_name}] error").as_str())
+    );
+    assert!(
+        p2.requests.lock().unwrap().is_empty(),
+        "plugin #2 must not be called on Login null content"
+    );
+    drop(conn);
+
+    // 2) NewProxy, Ping, NewWorkConn, NewUserConn, and CloseProxy on one server.
+    p1.requests.lock().unwrap().clear();
+    p2.requests.lock().unwrap().clear();
+    let cfg = ServerConfig {
+        bind_addr: "127.0.0.1".into(),
+        bind_port: allocate_port(),
+        auth: AuthServerConfig {
+            additional_auth_scopes: vec!["NewWorkConns".into()],
+            ..test_auth_cfg()
+        },
+        http_plugins: vec![
+            plugin_cfg(
+                p1_port,
+                vec![
+                    "NewProxy",
+                    "Ping",
+                    "NewWorkConn",
+                    "NewUserConn",
+                    "CloseProxy",
+                ],
+                true,
+            ),
+            plugin_cfg(
+                p2_port,
+                vec![
+                    "NewProxy",
+                    "Ping",
+                    "NewWorkConn",
+                    "NewUserConn",
+                    "CloseProxy",
+                ],
+                true,
+            ),
+        ],
+        ..Default::default()
+    };
+    let addr: SocketAddr = format!("127.0.0.1:{}", cfg.bind_port).parse().unwrap();
+    let (_h, _) = start_test_server(cfg).await;
+
+    let (mut ctl, login_ok) = login_with_test_token(addr).await.expect("login ok");
+    assert!(login_ok.error.is_none());
+    let run_id = login_ok.run_id.expect("run_id");
+
+    // NewProxy fails closed with plugin error.
+    let np_port = allocate_port();
+    let np_resp = send_new_proxy(&mut ctl, full_new_proxy("null-np", np_port as i32)).await;
+    assert_eq!(
+        np_resp.error.as_deref(),
+        Some(format!("send new_proxy request to plugin [{p1_name}] error").as_str())
+    );
+
+    // Ping fails closed with plugin error.
+    write_msg_v1(
+        &mut ctl,
+        &FrpMessage::Ping(msg::Ping {
+            privilege_key: None,
+            timestamp: None,
+        }),
+    )
+    .await
+    .expect("send Ping");
+    match tokio::time::timeout(Duration::from_secs(2), read_msg_v1(&mut ctl))
+        .await
+        .expect("Pong timeout")
+        .expect("read Pong")
+    {
+        FrpMessage::Pong(pong) => assert_eq!(
+            pong.error.as_deref(),
+            Some(format!("send ping request to plugin [{p1_name}] error").as_str())
+        ),
+        other => panic!("expected Pong, got {:?}", other.v1_type_byte()),
+    }
+
+    // NewWorkConn fails closed with plugin error frame and closes.
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let good_key = frp_core::auth::generate_token(TEST_TOKEN, ts);
+    let mut work = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connect work");
+    write_msg_v1(
+        &mut work,
+        &FrpMessage::NewWorkConn(msg::NewWorkConn {
+            run_id: Some(run_id),
+            timestamp: Some(ts),
+            privilege_key: Some(good_key),
+        }),
+    )
+    .await
+    .expect("send NewWorkConn");
+    match tokio::time::timeout(Duration::from_secs(2), read_msg_v1(&mut work))
+        .await
+        .expect("StartWorkConn rejection timeout")
+        .expect("read StartWorkConn rejection")
+    {
+        FrpMessage::StartWorkConn(swc) => assert_eq!(
+            swc.error.as_deref(),
+            Some(format!("send new_work_conn request to plugin [{p1_name}] error").as_str())
+        ),
+        other => panic!("expected StartWorkConn, got {:?}", other.v1_type_byte()),
+    }
+
+    // Verify none of NewProxy, Ping, or NewWorkConn reached plugin #2.
+    assert!(
+        p2.requests.lock().unwrap().is_empty(),
+        "plugin #2 must not be called after null content on NewProxy/Ping/NewWorkConn, got: {:?}",
+        *p2.requests.lock().unwrap()
+    );
+
+    // Register a proxy with a separate server whose plugins only intercept NewUserConn & CloseProxy.
+    drop(ctl);
+    let nuc_p1 = Arc::new(MockPluginState {
+        mutate_response: Some(serde_json::Value::Null),
+        ..Default::default()
+    });
+    let nuc_p2 = Arc::new(MockPluginState::default());
+    let nuc_p1_port = start_mock_plugin(nuc_p1.clone()).await;
+    let nuc_p2_port = start_mock_plugin(nuc_p2.clone()).await;
+    let cfg_nuc = ServerConfig {
+        bind_addr: "127.0.0.1".into(),
+        bind_port: allocate_port(),
+        auth: test_auth_cfg(),
+        http_plugins: vec![
+            plugin_cfg(nuc_p1_port, vec!["NewUserConn", "CloseProxy"], true),
+            plugin_cfg(nuc_p2_port, vec!["NewUserConn", "CloseProxy"], true),
+        ],
+        ..Default::default()
+    };
+    let addr_nuc: SocketAddr = format!("127.0.0.1:{}", cfg_nuc.bind_port).parse().unwrap();
+    let (_h_nuc, _) = start_test_server(cfg_nuc).await;
+
+    let (mut ctl_nuc, login_nuc) = login_with_test_token(addr_nuc).await.expect("login ok");
+    assert!(login_nuc.error.is_none());
+    let user_port = allocate_port();
+    let mut np_user = full_new_proxy("null-nuc", user_port as i32);
+    np_user.group = None;
+    np_user.group_key = None;
+    let np_user_resp = send_new_proxy(&mut ctl_nuc, np_user).await;
+    assert!(np_user_resp.error.is_none());
+
+    // Connecting a user socket triggers NewUserConn -> null content closes user_sock and stops plugin #2.
+    let mut user_sock = tokio::net::TcpStream::connect(("127.0.0.1", user_port))
+        .await
+        .expect("connect user_sock");
+    let mut buf = [0u8; 16];
+    let eof = tokio::time::timeout(Duration::from_secs(2), user_sock.read(&mut buf)).await;
+    assert!(
+        matches!(eof, Ok(Ok(0)) | Ok(Err(_))),
+        "null content on NewUserConn must close user socket, got: {eof:?}"
+    );
+    assert!(
+        nuc_p1
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(op, _)| op == "NewUserConn"),
+        "plugin #1 must receive NewUserConn"
+    );
+    assert!(
+        !nuc_p2
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(op, _)| op == "NewUserConn"),
+        "plugin #2 must not receive NewUserConn after plugin #1 returned null content"
+    );
+
+    // CloseProxy with explicit null content must succeed and still notify plugin #2.
+    write_msg_v1(
+        &mut ctl_nuc,
+        &FrpMessage::CloseProxy(msg::CloseProxy {
+            proxy_name: "null-nuc".into(),
+        }),
+    )
+    .await
+    .expect("send CloseProxy");
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let seen_p2 = nuc_p2
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(op, _)| op == "CloseProxy");
+        if seen_p2 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "plugin #2 must receive CloseProxy even when plugin #1 returned null content"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(ctl_nuc);
 }
