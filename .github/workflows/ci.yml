@@ -1772,7 +1772,7 @@ jobs:
           guard_subject=scripts/tests/pathline-cite-guard.sh
           guard_subject_pin=fab581a500a64cf2dfe4f65272da18ecbacd0eee76b778528b47f1eb44fdad45
           guard_data_file=scripts/tests/pathline-cite-expectations.txt
-          guard_data_pin=fac6cb17faebf0347efe870af56bd08275090e1ec18c33270d2323b79036ee02
+          guard_data_pin=221049eb61f2b2ea743323b006cfebfc6c0ae05f00b3a313c4ab825be6f0e4d0
           guard_exact=118
           guard_floor=118
           guard_canary='witness M1: one-line insert reddened notes.md:1'
@@ -2246,8 +2246,8 @@ jobs:
       # at "Run frpc CLI tests (admin address resolution)", which is the only
       # step that runs `cargo test -p frpc` and therefore the only place a count
       # for the package as a whole can live. Re-derived on this tree with
-      # `cargo test -p frpc -- --list` (123 `: test` lines), which decomposes as
-      # the bin's 17 inline unit tests (`cargo test -p frpc --bin frpc --
+      # `cargo test -p frpc -- --list` (126 `: test` lines), which decomposes as
+      # the bin's 22 inline unit tests (`cargo test -p frpc --bin frpc --
       # --list`) plus 104 integration tests over 8 files: admin_cli.rs 26,
       # admin_config_get_warning.rs 0 (it compiles to no tests in this feature
       # set — its `Running` line is still required as a target witness, see the
@@ -2257,7 +2257,7 @@ jobs:
       # counted nothing: deleting any of those files left the lane green, which
       # is why the step now keeps a per-target witness list as well as the
       # total.
-      FRPC_CLI_TESTS: "123"
+      FRPC_CLI_TESTS: "126"
       # Absolute floor under the declared count above, for the reason spelled
       # out at `FRPS_CLI_TESTS_FLOOR`: the equality check cannot tell a
       # legitimate count from a test deleted together with its literal. This
@@ -3023,7 +3023,7 @@ jobs:
       - name: Run frpc's log-completion spawn test (the client control)
         # `frpc/tests/log_completion.rs` is the **control** for the empty-CLI-value
         # rule the `frps` log-completion step below pins. The client has never
-        # overlaid its flags onto the loaded config — `frpc/src/main.rs:601-623`
+        # overlaid its flags onto the loaded config — `frpc/src/main.rs:669-691`
         # passes the CLI's `--log-level` value straight to `resolve_log_level` — so "an empty
         # `--log-level` leaves the file's `[log] level` alone" is the outcome it
         # has always had, on both the `-c` and the `--config-dir` lane. The file
@@ -3516,11 +3516,11 @@ jobs:
           echo "frpc admin config-GET guard ok: $n tests listed (expected $want, floor $want_floor), 0 failed"
       - name: Run frpc's `web_server.tls.enable` warning-delivery tests with the admin feature
         # The `admin`-on half of the `frpc` warning-delivery pair, and the only
-        # lane that witnesses the `--config-dir` call site (`frpc/src/main.rs:698`)
+        # lane that witnesses the `--config-dir` call site (`frpc/src/main.rs:766`)
         # in an admin build: the step above this one runs the same file with
         # `admin` off (the no-dashboard clause expected), and the admin config-GET
         # step runs a different file, so before this step a hardcoded `false` at
-        # `frpc/src/main.rs:803` survived every lane in CI. Same three-check guard shape as its
+        # `frpc/src/main.rs:871` survived every lane in CI. Same three-check guard shape as its
         # siblings, with the admin build already warm from the step above.
         shell: bash
         run: |
@@ -4497,7 +4497,7 @@ jobs:
           RUSTFLAGS: "-D warnings"
       - name: Check frp-client tiny test targets compile (isolated, tls+tcp-mux+client-plugins)
         # frp-client's tiny tier is `tls,tcp-mux,client-plugins` (frpc/Cargo.toml:26
-        # `tiny = ["frp-client/tls", "frp-client/tcp-mux", "frp-client/client-plugins"]`), so `http2http` is
+        # `tiny = ["tls", "frp-client/tcp-mux", "frp-client/client-plugins"]`), so `http2http` is
         # OFF here while `tls` is ON. Any test target whose imports come from
         # `http2http` but whose gate only names `tls` therefore fails to compile
         # in this configuration — which is how plugin_h2.rs (gated
@@ -4933,7 +4933,7 @@ jobs:
           set -o pipefail
           status=0
           guard_file=scripts/tests/health-step-log-privacy.sh
-          guard_pin=e418dc5f891918996e93f3c7ebed2e40125a1847ab7252056e5f43218ed4de4b
+          guard_pin=998bc19bb80d171c7ddcf527e87fcd22a0537e33e351fb4491ae6502b9d188b3
           guard_exact=114
           guard_floor=114
           log=/tmp/frp-health-step-log-privacy.$$.log

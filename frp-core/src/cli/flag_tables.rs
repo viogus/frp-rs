@@ -479,7 +479,7 @@ macro_rules! proxy_flag_specs {
                     /// implements. The same spelling means the same thing in
                     /// frp-server's SSH gateway (`frp-server/src/ssh_gateway/args.rs:692`),
                     /// and `ProxyConfig::multiplexer`
-                    /// (`frp-core/src/config/client.rs:1142`) is where it lands.
+                    /// (`frp-core/src/config/client.rs:1146`) is where it lands.
                     mux: Option<String>,
                     opt_str, "mux", [], None, "MUX"
                 ),

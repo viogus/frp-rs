@@ -186,7 +186,7 @@ grep -rn '"tcp"' frp-core/src frp-server/src frp-client/src
 ### 2.2 Config parsing and the type allow-lists
 
 **One struct serves every proxy type.** `ProxyConfig` is
-`frp-core/src/config/client.rs:1092`; there is no per-type config struct and no
+`frp-core/src/config/client.rs:1096`; there is no per-type config struct and no
 per-type parser. All types share the same fields, exactly as Go frp does, so a
 type that reuses `local_ip`/`local_port`/`remote_port` needs **no struct change**.
 Add a field only for a genuinely new knob, and then follow the house rules:
@@ -199,13 +199,13 @@ Add a field only for a genuinely new knob, and then follow the house rules:
   ignored* by Go frp — the config is accepted and the setting is dropped. This is
   the single most expensive compatibility bug class in this repository.
 - The client plugin config struct is separate: `PluginConfig` at
-  `frp-core/src/config/server.rs:1557`.
+  `frp-core/src/config/server.rs:1563`.
 
 **The type name itself is validated by an allow-list, and this is the first wall.**
-`fn validate_proxy_configs` (`frp-core/src/config/loader.rs:1339`) checks
-`p.proxy_type` against `const VALID_PROXY_TYPES` (`frp-core/src/config/loader.rs:1340`).
+`fn validate_proxy_configs` (`frp-core/src/config/loader.rs:1344`) checks
+`p.proxy_type` against `const VALID_PROXY_TYPES` (`frp-core/src/config/loader.rs:1345`).
 It is reached only from `fn validate_client_config`
-(`frp-core/src/config/loader.rs:1635`); the server path has no equivalent, so a
+(`frp-core/src/config/loader.rs:1654`); the server path has no equivalent, so a
 stray `[[proxies]]` block in `frps.toml` is rejected by the *parser* as
 `unknown field "proxies" in config file`, not by this allow-list. Miss the list and
 *every* frpc config file using your type fails to load. (The transcripts in §2.2–§2.6
@@ -221,7 +221,7 @@ $ echo $?
 ```
 
 Note what that demands of you: the message is a **second, hand-maintained copy of
-the list**, inline at `frp-core/src/config/loader.rs:1347`. Adding the name to the
+the list**, inline at `frp-core/src/config/loader.rs:1352`. Adding the name to the
 `const` and not to the message leaves the error text lying about what is valid.
 Change both, in the same commit.
 
@@ -232,8 +232,8 @@ differently:
 
 | # | Site | What it gates | If you skip it |
 |---|---|---|---|
-| 1 | `const VALID_PROXY_TYPES` — `frp-core/src/config/loader.rs:1340` (+ the message at `frp-core/src/config/loader.rs:1347`), checked by `validate_proxy_configs` at `frp-core/src/config/loader.rs:1339` | frpc config-file load | Fatal at startup: `invalid proxy_type '<type>'` (above). **The first wall, always** |
-| 2 | `const VALID_PROXY_TYPES` — `frp-client/src/store.rs:16`, used by `validate_proxy` at `frp-client/src/store.rs:262` | The runtime config store behind the admin API (`/api/store/*`) | Store writes are rejected with `invalid proxy type: <type>`, and an existing store file that contains your type **fails to load** |
+| 1 | `const VALID_PROXY_TYPES` — `frp-core/src/config/loader.rs:1345` (+ the message at `frp-core/src/config/loader.rs:1352`), checked by `validate_proxy_configs` at `frp-core/src/config/loader.rs:1344` | frpc config-file load | Fatal at startup: `invalid proxy_type '<type>'` (above). **The first wall, always** |
+| 2 | `const VALID_PROXY_TYPES` — `frp-client/src/store.rs:16`, used by `validate_proxy` at `frp-client/src/store.rs:266` | The runtime config store behind the admin API (`/api/store/*`) | Store writes are rejected with `invalid proxy type: <type>`, and an existing store file that contains your type **fails to load** |
 | 3 | the seed list in `by_type` — `frp-client/src/admin.rs:392` (feature `admin`) | `/api/proxy/<type>` (Go parity: every known type appears, even empty) | Cosmetic: the endpoint returns no entry for your type |
 | 4 | `const VALID_PROXY_TYPES` — `frp-server/src/ssh_gateway/args.rs:711` (feature `ssh`) | Proxy types accepted over the SSH tunnel gateway | `invalid proxy type: <type>, support types: [tcp http https tcpmux stcp]` |
 | 5 | `let valid_types = [...]` — `frp-server/src/dashboard.rs:752`, guard at `:755` (feature `dashboard`) | The dashboard v1 API's per-type endpoint | `404` for your type (a deliberate divergence from Go, which returns an empty list) |
@@ -263,7 +263,7 @@ mytcp must be an accepted store proxy type: Err(InvalidArgument("invalid proxy t
 Two neighbouring lists are **not** on this path, and it is worth knowing why so
 you do not hunt them: `const VALID_VISITOR_TYPES` (`frp-client/src/store.rs:19`,
 `["stcp", "sudp", "xtcp"]`) enumerates *visitor* types, and `const
-FRPC_SUBCOMMANDS` (`frp-core/src/cli/root.rs:232`, a `[&str; 12]` pinned in both
+FRPC_SUBCOMMANDS` (`frp-core/src/cli/root.rs:229`, a `[&str; 12]` pinned in both
 directions by the tests beside it) enumerates `frpc <subcommand>` names — it needs
 your type only if you are also adding an `frpc <type>` subcommand, which the
 minimal path does not.
@@ -496,7 +496,7 @@ give it a test next to the existing ones in `frp-core/src/config/tests.rs`. Call
 the loader bare, not as `frp_core::config::…`: the file starts with
 `use super::*;` (`frp-core/src/config/tests.rs:3`), and inside the crate its own
 name is not a valid path prefix. `load_client_config_from_str` is defined at
-`frp-core/src/config/loader.rs:176`:
+`frp-core/src/config/loader.rs:181`:
 
 ```rust
 #[test]
@@ -785,7 +785,7 @@ mismatch — server `tcp_mux = false`, client snake_case `tcp_mux = true` — fa
 identically. Do not generalise the drop to every camelCase key: `transport.tcpMux`
 under a `[transport]` table is **not** dropped — `normalize_client_config`
 (`frp-core/src/config/normalize.rs:1203`, called from
-`frp-core/src/config/loader.rs:186`) flattens `[transport]` and maps
+`frp-core/src/config/loader.rs:191`) flattens `[transport]` and maps
 `"tcpMux" => "tcp_mux"` (`frp-core/src/config/normalize.rs:1501`), so that
 spelling logs in and registers fine.
 
@@ -4104,7 +4104,7 @@ would lift it. Unfreezing moves the surface to **Keep** and resumes full parity
 work; a bug fix on a frozen surface never needs an unfreeze.
 
 - **SUDP** (`type = "sudp"`) — a distinct proxy type, not a UDP variant
-  (`frp-core/src/config/loader.rs:1341`), with frp-rs-specific shared-port
+  (`frp-core/src/config/loader.rs:1346`), with frp-rs-specific shared-port
   handling. Unfreeze if a deployment is shown to use it (a user report — the
   repo carries no usage telemetry) or if Go frp changes its SUDP/VisitorManager
   behaviour and compat breaks beyond what a fix can cover.
@@ -4117,7 +4117,7 @@ work; a bug fix on a frozen surface never needs an unfreeze.
   Wintun (`wintun.dll`) integration *and* can test on a Windows host; this
   repo's CI does not exercise vnet on Windows.
 - **Non-default XTCP data plane (KCP+yamux)** — selected by `protocol = "kcp"`;
-  the default is QUIC (`frp-core/src/config/client.rs:1052`,
+  the default is QUIC (`frp-core/src/config/client.rs:1056`,
   `docs/config.md:675`). Unfreeze if a case is reported that the QUIC plane
   cannot serve (for example a hole punch where the QUIC handshake never
   completes but KCP does).
