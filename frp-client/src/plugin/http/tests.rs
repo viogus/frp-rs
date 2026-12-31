@@ -1046,3 +1046,273 @@ async fn http_proxy_connect_authority_host_mode_escapes() {
         );
     }
 }
+
+/// #5780: full-duplex chunked upload/response streaming through http_proxy.
+/// The client waits for `HTTP/1.1 200 OK` + first response chunk *before*
+/// sending the second request chunk and terminating `0\r\n\r\n`, while the
+/// backend keeps reading remaining request chunks after flushing early
+/// response headers + first chunk and then echoes the rest.
+#[tokio::test]
+async fn http_proxy_chunked_upload_streams_full_duplex_after_early_response_headers() {
+    use tokio::net::TcpListener;
+
+    let backend = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind backend");
+    let backend_addr = backend.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = backend.accept().await.expect("accept backend");
+        let mut received = Vec::new();
+        let mut buf = [0u8; 1024];
+
+        // Wait until the full head and first chunk ("5\r\nhello\r\n") arrive.
+        loop {
+            let n = sock.read(&mut buf).await.expect("backend read 1");
+            assert!(n > 0, "unexpected EOF before first chunk");
+            received.extend_from_slice(&buf[..n]);
+            if let Some(end) = frp_core::textproto::head_end(&received) {
+                if received[end..].starts_with(b"5\r\nhello\r\n") {
+                    break;
+                }
+            }
+        }
+
+        // Flush 200 OK headers + first response chunk before reading chunk 2.
+        sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nfirst\r\n")
+            .await
+            .expect("backend write early response");
+
+        // Now wait for the second request chunk and chunk terminator.
+        loop {
+            let end = frp_core::textproto::head_end(&received).unwrap();
+            if received[end..].ends_with(b"0\r\n\r\n") {
+                break;
+            }
+            let n = sock.read(&mut buf).await.expect("backend read 2");
+            assert!(n > 0, "backend saw premature EOF before chunk terminator");
+            received.extend_from_slice(&buf[..n]);
+        }
+
+        // Keep the connection open briefly after `0\r\n\r\n` to ensure the
+        // proxy does not prematurely abort/half-close the upstream write side.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        sock.write_all(b"6\r\n world\r\n0\r\n\r\n")
+            .await
+            .expect("backend write final chunk");
+        let end = frp_core::textproto::head_end(&received).unwrap();
+        assert_eq!(
+            &received[end..],
+            b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+            "backend received unexpected request body"
+        );
+    });
+
+    let cfg = PluginConfig::default();
+    let handle = start_http_proxy(&cfg).await.expect("start http_proxy");
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut client = TcpStream::connect(handle.local_addr)
+            .await
+            .expect("connect proxy");
+        let head_and_first = format!(
+            "POST http://{backend_addr}/stream HTTP/1.1\r\n\
+             Host: {backend_addr}\r\n\
+             Transfer-Encoding: chunked\r\n\
+             \r\n\
+             5\r\nhello\r\n"
+        );
+        client
+            .write_all(head_and_first.as_bytes())
+            .await
+            .expect("client write first chunk");
+
+        // Must observe early 200 OK + first chunk BEFORE sending chunk 2.
+        let mut resp = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            let n = client.read(&mut buf).await.expect("client read early");
+            assert!(n > 0, "unexpected EOF waiting for early response");
+            resp.extend_from_slice(&buf[..n]);
+            if resp
+                .windows(b"5\r\nfirst\r\n".len())
+                .any(|w| w == b"5\r\nfirst\r\n")
+            {
+                break;
+            }
+        }
+        assert!(
+            resp.starts_with(b"HTTP/1.1 200 OK\r\n"),
+            "expected 200 OK, got: {:?}",
+            String::from_utf8_lossy(&resp)
+        );
+
+        client
+            .write_all(b"6\r\n world\r\n0\r\n\r\n")
+            .await
+            .expect("client write second chunk");
+        client
+            .read_to_end(&mut resp)
+            .await
+            .expect("client read rest");
+        assert!(
+            resp.ends_with(b"5\r\nfirst\r\n6\r\n world\r\n0\r\n\r\n"),
+            "expected full chunked response, got: {:?}",
+            String::from_utf8_lossy(&resp)
+        );
+    })
+    .await
+    .expect("full-duplex chunked upload/response timed out (deadlock)");
+
+    server.await.expect("backend task failed");
+}
+
+/// #5780: early backend 413 response must be delivered cleanly while the
+/// client's chunked upload is still open (neither side hangs).
+#[tokio::test]
+async fn http_proxy_early_413_response_delivered_while_upload_pending() {
+    use tokio::net::TcpListener;
+
+    let backend = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind backend");
+    let backend_addr = backend.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = backend.accept().await.expect("accept backend");
+        let mut received = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            let n = sock.read(&mut buf).await.expect("backend read");
+            assert!(n > 0, "unexpected EOF before first chunk");
+            received.extend_from_slice(&buf[..n]);
+            if let Some(end) = frp_core::textproto::head_end(&received) {
+                if received[end..].starts_with(b"5\r\nhello\r\n") {
+                    break;
+                }
+            }
+        }
+        sock.write_all(
+            b"HTTP/1.1 413 Payload Too Large\r\n\
+              Content-Length: 9\r\n\
+              Connection: close\r\n\
+              \r\n\
+              too large",
+        )
+        .await
+        .expect("backend write 413");
+    });
+
+    let cfg = PluginConfig::default();
+    let handle = start_http_proxy(&cfg).await.expect("start http_proxy");
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut client = TcpStream::connect(handle.local_addr)
+            .await
+            .expect("connect proxy");
+        let partial = format!(
+            "POST http://{backend_addr}/upload HTTP/1.1\r\n\
+             Host: {backend_addr}\r\n\
+             Transfer-Encoding: chunked\r\n\
+             \r\n\
+             5\r\nhello\r\n"
+        );
+        client
+            .write_all(partial.as_bytes())
+            .await
+            .expect("client write partial upload");
+
+        let mut resp = Vec::new();
+        client
+            .read_to_end(&mut resp)
+            .await
+            .expect("client read 413");
+        assert_eq!(
+            resp,
+            b"HTTP/1.1 413 Payload Too Large\r\n\
+              Content-Length: 9\r\n\
+              Connection: close\r\n\
+              \r\n\
+              too large",
+            "expected early 413 response, got: {:?}",
+            String::from_utf8_lossy(&resp)
+        );
+    })
+    .await
+    .expect("early 413 response timed out while upload pending");
+
+    server.await.expect("backend task failed");
+}
+
+/// #5780: if the client disconnects mid-body before completing Content-Length,
+/// the proxy half-closes the upstream write side so the backend observes EOF
+/// instead of hanging, while still relaying any response back to the client.
+#[tokio::test]
+async fn http_proxy_truncated_upload_half_closes_remote_and_relays_response() {
+    use tokio::net::TcpListener;
+
+    let backend = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind backend");
+    let backend_addr = backend.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = backend.accept().await.expect("accept backend");
+        let mut received = Vec::new();
+        sock.read_to_end(&mut received)
+            .await
+            .expect("backend read until half-close EOF");
+        let end = frp_core::textproto::head_end(&received).expect("backend received head");
+        assert_eq!(&received[end..], b"hello");
+        sock.write_all(
+            b"HTTP/1.1 400 Bad Request\r\n\
+              Content-Length: 9\r\n\
+              Connection: close\r\n\
+              \r\n\
+              truncated",
+        )
+        .await
+        .expect("backend write 400");
+    });
+
+    let cfg = PluginConfig::default();
+    let handle = start_http_proxy(&cfg).await.expect("start http_proxy");
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut client = TcpStream::connect(handle.local_addr)
+            .await
+            .expect("connect proxy");
+        let partial = format!(
+            "POST http://{backend_addr}/upload HTTP/1.1\r\n\
+             Host: {backend_addr}\r\n\
+             Content-Length: 100\r\n\
+             \r\n\
+             hello"
+        );
+        client
+            .write_all(partial.as_bytes())
+            .await
+            .expect("client write truncated body");
+        client.shutdown().await.expect("client half-close");
+
+        let mut resp = Vec::new();
+        client
+            .read_to_end(&mut resp)
+            .await
+            .expect("client read 400");
+        assert_eq!(
+            resp,
+            b"HTTP/1.1 400 Bad Request\r\n\
+              Content-Length: 9\r\n\
+              Connection: close\r\n\
+              \r\n\
+              truncated",
+            "expected truncated-body 400 response, got: {:?}",
+            String::from_utf8_lossy(&resp)
+        );
+    })
+    .await
+    .expect("truncated upload response timed out");
+
+    server.await.expect("backend task failed");
+}

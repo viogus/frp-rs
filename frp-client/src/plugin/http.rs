@@ -1360,19 +1360,60 @@ async fn handle_http_forward(
         .await
         .map_err(|e| format!("write forward request: {e}"))?;
 
-    // Stream the request body (pre-read bytes plus the rest per its framing)
-    // before relaying the response — Go's http.DefaultTransport streams it,
-    // and a backend that waits for the full request would stall otherwise.
-    // A body-forward error must NOT drop the connection: backends reply early
-    // without reading the full request (e.g. nginx's 413 client_max_body_size),
-    // and Go's Transport still delivers those responses.
-    if let Err(e) =
-        super::forward_request_body(&mut client, &mut remote, body_bytes, framing, method).await
-    {
-        tracing::debug!(error = %e, "request body forward failed, relaying response anyway: {}", e);
+    // Stream request body and response concurrently (#5780) so full-duplex
+    // endpoints (where the server flushes response headers/chunks before the
+    // request body completes) never deadlock, and early error responses (e.g.
+    // nginx 413) are delivered cleanly while the upload is still open.
+    if framing.is_some() && !method.eq_ignore_ascii_case("HEAD") {
+        let (mut client_r, mut client_w) = client.into_split();
+        let (remote_r, mut remote_w) = remote.into_split();
+        let req_fut = async {
+            let res = super::forward_request_body(
+                &mut client_r,
+                &mut remote_w,
+                body_bytes,
+                framing,
+                method,
+            )
+            .await;
+            if let Err(ref e) = res {
+                tracing::debug!(
+                    error = %e,
+                    "request body forward failed, relaying response anyway: {}",
+                    e
+                );
+                // Half-close the upstream write side only on upload error so
+                // the backend observes truncation instead of hanging, while
+                // keeping `remote_r` open for any early response.
+                let _ = remote_w.shutdown().await;
+            }
+            res
+        };
+        let resp_fut = async {
+            let res = super::copy_stream_large(remote_r, &mut client_w).await;
+            if let Err(ref e) = res {
+                tracing::debug!(error = %e, "plugin relay error: {}", e);
+            }
+            res
+        };
+        tokio::pin!(req_fut);
+        tokio::pin!(resp_fut);
+        tokio::select! {
+            _ = &mut req_fut => {
+                // Keep `remote_w` alive (on Ok(())) until `resp_fut` finishes
+                // so backends treating TCP FIN as disconnect do not abort a
+                // still-streaming response.
+                let _ = resp_fut.await;
+            }
+            // If the backend already finished and closed the response stream
+            // (e.g. early 413), return immediately instead of hanging in
+            // `client_r.read()` waiting for more upload bytes.
+            _ = &mut resp_fut => {}
+        }
+        return Ok(());
     }
 
-    // Copy response back to client
+    // No request body to forward (or HEAD): relay response directly.
     if let Err(e) = super::copy_stream_large(remote, &mut client).await {
         tracing::debug!(error = %e, "plugin relay error: {}", e);
     }

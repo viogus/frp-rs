@@ -189,6 +189,7 @@ async fn handle_static_file_conn(
         }
         return Err(format!("bad request line: {request_line}"));
     };
+    let is_head = method == "HEAD";
 
     // Go url.Parse parity (audit round-7 finding): the request target
     // splits at the FIRST '?'. The path is decoded and resolved below;
@@ -209,15 +210,13 @@ async fn handle_static_file_conn(
     // (mux.go Router.Match: chain built iff match.MatchErr == nil). The
     // gates therefore fire in this order, each short-circuiting the rest:
     //   1. PathPrefix miss → http.NotFound 404 page (auth NOT run)
-    //   2. method != "GET" → bare 405 (methodNotAllowedHandler; auth NOT
-    //      run). The match is on the raw request token: HEAD is NOT
-    //      rewritten onto the GET route (round-13-era claim, false —
-    //      route.go methodMatcher does an exact matchInArray on r.Method;
-    //      mux_test.go:2643 pins HEAD against GET-only routes → no match),
-    //      and a lowercase "get" is a 405 too (no canonicalization).
+    //   2. method != "GET" && method != "HEAD" → bare 405
+    //      (methodNotAllowedHandler; auth NOT run). Matches Go frp #5682
+    //      (`Methods("GET", "HEAD")`): the match is exact-case on the raw
+    //      request token, so lowercase "get"/"head" still answer 405.
     //   3. auth middleware → 401 page (Go frp router.Use wraps the
-    //      handler): wrong-creds GET answers 401, wrong-creds non-GET
-    //      already stopped at the bare 405 above.
+    //      handler): wrong-creds GET/HEAD answers 401 (HEAD omits body),
+    //      wrong-creds non-GET/HEAD already stopped at the bare 405 above.
     //   4. http.FileServer → 301 localRedirect / index.html / dirList /
     //      file serve.
     // Decode the URL path to BYTES (round-16 FIX 2 — byte-level decode, see
@@ -235,9 +234,12 @@ async fn handle_static_file_conn(
             // then closes. Never a silent close, and never the old code's
             // prefix-passthrough that served "/staticx/y" as "x/y". Precedes
             // auth and the method gate (route gate, not middleware).
-            if let Err(we) = client
-                .write_all(super::GO_404_NOT_FOUND_RENDER.as_bytes())
-                .await
+            if let Err(we) = write_response(
+                &mut client,
+                super::GO_404_NOT_FOUND_RENDER.as_bytes(),
+                is_head,
+            )
+            .await
             {
                 tracing::debug!(error = %we, "plugin relay error: {}", we);
             }
@@ -245,21 +247,10 @@ async fn handle_static_file_conn(
         }
     };
 
-    // Method gate — gorilla Methods("GET") exact-string match, on the ROUTE
-    // ahead of the auth middleware, so it fires before auth: an
-    // unauthenticated non-GET with a valid prefix path answers bare 405,
-    // not 401 (probe-verified vs gorilla v1.8.1: HEAD and POST on a valid
-    // path → 405, no auth in the chain). It also precedes the
-    // FileServer-internal directory redirect below — a non-GET
-    // slash-less-dir URL is a 405, never the 301 (probe: POST /static/sub
-    // → 405 while GET /static/sub → 301). HEAD is not a route match (no
-    // HEAD→GET rewrite — the round-13-era claim was false), so it answers
-    // the same bare 405. Render mirrors Go's methodNotAllowedHandler (a
-    // bare status write; Go's wire adds Date and — for non-HEAD — an auto
-    // Content-Length: 0; frp-rs's fixed CL:0 + Connection: close head is
-    // the repo's established bodyless render, also for HEAD where Go omits
-    // the CL).
-    if method != "GET" {
+    // Method gate — matches Go frp #5682 (`Methods("GET", "HEAD")`), exact-case
+    // match ahead of the auth middleware and FileServer handlers. Other
+    // methods (POST/PUT/DELETE, lowercase "get"/"head") answer bare 405.
+    if method != "GET" && !is_head {
         let resp =
             b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         if let Err(e) = client.write_all(resp).await {
@@ -371,7 +362,7 @@ async fn handle_static_file_conn(
                        X-Content-Type-Options: nosniff\r\n\
                        \r\n\
                        Unauthorized\n";
-        if let Err(e) = client.write_all(resp).await {
+        if let Err(e) = write_response(&mut client, resp, is_head).await {
             tracing::debug!(error = %e, "plugin relay error: {}", e);
         }
         return Err("auth failed".into());
@@ -485,6 +476,7 @@ async fn handle_static_file_conn(
         from_index: bool,
         slash_terminated: bool,
         ims_parsed: Option<u64>,
+        is_head: bool,
     ) -> StaticFsResolution {
         use std::io::{Read, Seek, SeekFrom};
 
@@ -501,9 +493,9 @@ async fn handle_static_file_conn(
         // Fast-path small regular files (<= 64 KiB) right inside this single
         // `spawn_blocking` hop using a pooled 64 KiB buffer, avoiding both
         // `tokio::fs::File`'s extra `spawn_blocking` read/drop hops and its
-        // internal staging-buffer allocation.
+        // internal staging-buffer allocation. Skip reading entirely for HEAD.
         const SMALL_FILE_MAX: u64 = 64 * 1024;
-        if meta.is_file() && size <= SMALL_FILE_MAX {
+        if !is_head && meta.is_file() && size <= SMALL_FILE_MAX {
             let mut buf = frp_core::buffer_pool::PoolGuard::acquire();
             let cap = buf.as_mut_slice().len();
             if size <= cap as u64 {
@@ -638,6 +630,7 @@ async fn handle_static_file_conn(
                     true,
                     slash_terminated,
                     ims_parsed,
+                    is_head,
                 );
             }
 
@@ -655,7 +648,15 @@ async fn handle_static_file_conn(
                 },
             }
         } else {
-            resolve_open_file_in_blocking(f, f_meta, f_canon, false, slash_terminated, ims_parsed)
+            resolve_open_file_in_blocking(
+                f,
+                f_meta,
+                f_canon,
+                false,
+                slash_terminated,
+                ims_parsed,
+                is_head,
+            )
         }
     })
     .await
@@ -673,16 +674,19 @@ async fn handle_static_file_conn(
                 }
                 _ => http_error_render("500 Internal Server Error", "500 Internal Server Error\n"),
             };
-            if let Err(we) = client.write_all(resp.as_bytes()).await {
+            if let Err(we) = write_response(&mut client, resp.as_bytes(), is_head).await {
                 tracing::debug!(error = %we, "plugin relay error: {}", we);
             }
             return Err(format!("failed to open {}: {e}", full_path.display()));
         }
         StaticFsResolution::BaseResolveFailed(e) => {
             // Round-17 finding G — reachable only as a post-open race now.
-            if let Err(we) = client
-                .write_all(super::GO_404_NOT_FOUND_RENDER.as_bytes())
-                .await
+            if let Err(we) = write_response(
+                &mut client,
+                super::GO_404_NOT_FOUND_RENDER.as_bytes(),
+                is_head,
+            )
+            .await
             {
                 tracing::debug!(error = %we, "plugin relay error: {}", we);
             }
@@ -746,8 +750,10 @@ async fn handle_static_file_conn(
             if let Err(we) = client.write_all(head.as_bytes()).await {
                 tracing::debug!(error = %we, "plugin relay error: {}", we);
             }
-            if let Err(we) = client.write_all(err_body.as_bytes()).await {
-                tracing::debug!(error = %we, "plugin relay error: {}", we);
+            if !is_head {
+                if let Err(we) = client.write_all(err_body.as_bytes()).await {
+                    tracing::debug!(error = %we, "plugin relay error: {}", we);
+                }
             }
             return Err(format!("dirList failed for {}: {err}", canon.display()));
         }
@@ -765,10 +771,12 @@ async fn handle_static_file_conn(
                 .write_all(head.as_bytes())
                 .await
                 .map_err(|e| format!("write headers: {e}"))?;
-            client
-                .write_all(body.as_bytes())
-                .await
-                .map_err(|e| format!("write body: {e}"))?;
+            if !is_head {
+                client
+                    .write_all(body.as_bytes())
+                    .await
+                    .map_err(|e| format!("write body: {e}"))?;
+            }
             return Ok(());
         }
         StaticFsResolution::FileNeedsSlashRedirect => {
@@ -791,8 +799,14 @@ async fn handle_static_file_conn(
             mtime,
             canon,
         } => {
-            return write_small_file_response(&mut client, &buf.raw_buf()[..len], mtime, &canon)
-                .await;
+            return write_small_file_response(
+                &mut client,
+                &buf.raw_buf()[..len],
+                mtime,
+                &canon,
+                is_head,
+            )
+            .await;
         }
         StaticFsResolution::SmallFileReadFailed(e) => {
             // Preserve pre-optimization error behavior if reading at offset 0
@@ -800,7 +814,7 @@ async fn handle_static_file_conn(
             // serveError shape rather than silently dropping an unwritten conn.
             let resp =
                 http_error_render("500 Internal Server Error", "500 Internal Server Error\n");
-            let _ = client.write_all(resp.as_bytes()).await;
+            let _ = write_response(&mut client, resp.as_bytes(), is_head).await;
             return Err(format!("failed to read file: {e}"));
         }
         StaticFsResolution::LargeFile {
@@ -809,7 +823,7 @@ async fn handle_static_file_conn(
             mtime,
             canon,
         } => {
-            return serve_open_file(&mut client, file, size, mtime, &canon).await;
+            return serve_open_file(&mut client, file, size, mtime, &canon, is_head).await;
         }
     }
 
@@ -851,7 +865,7 @@ async fn handle_static_file_conn(
                 BODY.len(),
                 BODY
             );
-            if let Err(e) = client.write_all(resp.as_bytes()).await {
+            if let Err(e) = write_response(&mut client, resp.as_bytes(), is_head).await {
                 tracing::debug!(error = %e, "plugin relay error: {}", e);
             }
             return Err(format!("file root target: {url_path}"));
@@ -870,6 +884,20 @@ async fn handle_static_file_conn(
     unreachable!("all non-slash-redirect resolutions returned above")
 }
 
+/// Write a full HTTP/1.1 response, omitting the message body on `HEAD` while
+/// preserving all headers (including `Content-Length`).
+async fn write_response(client: &mut TcpStream, resp: &[u8], is_head: bool) -> std::io::Result<()> {
+    let out = if is_head {
+        match resp.windows(4).position(|w| w == b"\r\n\r\n") {
+            Some(sep) => &resp[..sep + 4],
+            None => resp,
+        }
+    } else {
+        resp
+    };
+    client.write_all(out).await
+}
+
 /// Write a pre-read small file (`<= 64 KiB`) in a single vectored write pass
 /// (`writev` of HTTP response headers + body slice), avoiding both a second
 /// `write` syscall and any heap copy of the body.
@@ -878,6 +906,7 @@ async fn write_small_file_response(
     body: &[u8],
     mtime: Option<u64>,
     mime_path: &std::path::Path,
+    is_head: bool,
 ) -> Result<(), String> {
     let mime = mime_from_path(mime_path);
     let mut head = String::with_capacity(192);
@@ -897,6 +926,13 @@ async fn write_small_file_response(
     );
 
     let head_bytes = head.as_bytes();
+    if is_head {
+        client
+            .write_all(head_bytes)
+            .await
+            .map_err(|e| format!("write headers: {e}"))?;
+        return Ok(());
+    }
     let mut head_pos = 0usize;
     let mut body_pos = 0usize;
     while head_pos < head_bytes.len() || body_pos < body.len() {
@@ -949,19 +985,15 @@ async fn serve_open_file(
     size: u64,
     mtime: Option<u64>,
     mime_path: &std::path::Path,
+    is_head: bool,
 ) -> Result<(), String> {
     use tokio::io::AsyncBufReadExt;
 
     let mime = mime_from_path(mime_path);
 
-    // The 200 arm gains Last-Modified: <mtime as RFC 1123 GMT> (Go
-    // serveContent setLastModified). Method is exactly "GET" when this arm
-    // runs — the gorilla route gate above (Methods("GET") exact-string
-    // match, NO HEAD rewrite) already answered every other method with a
-    // bare 405, so no HEAD body-skip is needed here. Go's own
-    // `if r.Method == "HEAD" { return }` arm in serveContent is likewise
-    // unreachable under Go frp's router (gorilla never routes HEAD to the
-    // FileServer) and exists only for direct http.FileServer users.
+    // The 200 arm carries Last-Modified: <mtime as RFC 1123 GMT> (Go
+    // serveContent setLastModified). On HEAD (#5682), return the exact same
+    // headers (including Content-Length) and skip reading/writing the body.
     let mut head = format!("HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\n");
     if let Some(mt) = mtime {
         head.push_str(&format!("Last-Modified: {}\r\n", format_http_date(mt)));
@@ -973,6 +1005,9 @@ async fn serve_open_file(
         .write_all(head.as_bytes())
         .await
         .map_err(|e| format!("write headers: {e}"))?;
+    if is_head {
+        return Ok(());
+    }
 
     // Documented gaps vs Go frp's handler stack (audit finding D3; each
     // pinned e2e in frp-client/tests/plugin_static_file.rs):
