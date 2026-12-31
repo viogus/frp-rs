@@ -97,7 +97,7 @@ macro_rules! frps_flag_specs {
                 ( dashboard_pwd: Option<String>, go ( long: "dashboard-pwd", short: None, varname: Some("string"), usage: "dashboard password (default \"admin\")" ) ),
                 ( dashboard_tls_cert_file: Option<String>, go ( long: "dashboard-tls-cert-file", short: None, varname: Some("string"), usage: "dashboard tls cert file" ) ),
                 ( dashboard_tls_key_file: Option<String>, go ( long: "dashboard-tls-key-file", short: None, varname: Some("string"), usage: "dashboard tls key file" ) ),
-                ( dashboard_tls_mode: bool, go ( long: "dashboard-tls-mode", short: None, varname: None, usage: "if enable dashboard tls mode" ) ),
+                ( dashboard_tls_mode: Option<bool>, go ( long: "dashboard-tls-mode", short: None, varname: None, usage: "if enable dashboard tls mode" ) ),
                 ( enable_prometheus: bool, go ( long: "enable-prometheus", short: None, varname: None, usage: "enable prometheus dashboard" ) ),
             }
             SvrLog as log {

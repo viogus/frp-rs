@@ -1612,7 +1612,21 @@ fn validate_metrics_server(
     Ok(())
 }
 
-pub(super) fn validate_server_config(cfg: &mut ServerConfig) -> Result<(), String> {
+/// Enforce Go v0.73.0 (`#5721`/`#5722`) required dashboard TLS files when
+/// `--dashboard-tls-mode` was explicitly enabled on the CLI (`Some(true)`).
+pub fn validate_web_server_tls(ws: &super::server::WebServerConfig) -> Result<(), String> {
+    if ws.cli_tls_mode_requested {
+        if ws.tls_cert().is_empty() {
+            return Err("tls.certFile must be specified when tls is enabled".to_string());
+        }
+        if ws.tls_key().is_empty() {
+            return Err("tls.keyFile must be specified when tls is enabled".to_string());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_server_config(cfg: &mut ServerConfig) -> Result<(), String> {
     // `auth.method` first, in Go's order: `ServerConfig.Complete()` runs
     // `Auth.Complete()` — the empty→token fill, `pkg/config/v1/server.go:136-139`
     // — and only then does `ValidateServerConfig` (`validation/server.go:31`)
@@ -1633,6 +1647,7 @@ pub(super) fn validate_server_config(cfg: &mut ServerConfig) -> Result<(), Strin
         &cfg.metrics_server,
         Some((&cfg.web_server.addr, cfg.web_server.port)),
     )?;
+    validate_web_server_tls(&cfg.web_server)?;
     // Go frp v0.72.0 `validation/server.go`: the system-CA switch is a client
     // transport feature only (message text is Go's).
     if cfg.tls_use_system_ca {

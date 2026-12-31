@@ -2817,13 +2817,11 @@ fn verify_strict_config_true_still_refuses_the_unknown_key() {
 /// frps verify -c good.toml -c later.toml            → pflag last-wins on the persistent `-c`
 /// ```
 ///
-/// The counter-example that keeps this honest is `--dashboard-tls-mode`, which is
-/// **not** a pflag bool on Go (`VarP(BoolFuncFlag{…})`, `pkg/config/flags.go:256`)
-/// and therefore *does* swallow `verify`: Go then starts the server instead of
-/// verifying. It is not asserted here — frp-rs models that flag as a bool and
-/// refuses the leftover token instead (rc 1, a recorded divergence in
-/// `docs/developing.md` § CLI inputs) — but it is the row that decides the
-/// exemption list in `consumes_value`.
+/// Since Go v0.73.0 (`#5721`/`#5722`), `--dashboard-tls-mode` is also a pflag
+/// bool (`BoolVarP`), so it does not swallow `verify` either: both
+/// `--dashboard-tls-mode verify` and `--dashboard_tls_mode=false verify` hoist
+/// and exit 0, and non-`-c` startup with `--dashboard-tls-mode` without
+/// cert/key fails with Go's exact `tls.certFile` / `tls.keyFile` errors.
 #[test]
 fn verify_resolves_leading_root_flags_and_ignores_the_rest() {
     let dir = TempDir::new();
@@ -2836,11 +2834,15 @@ fn verify_resolves_leading_root_flags_and_ignores_the_rest() {
     let swallowed = ephemeral_port().to_string();
     let after_cmd = ephemeral_port().to_string();
 
-    let rows: [Vec<&str>; 6] = [
+    let rows: [Vec<&str>; 10] = [
         vec!["-c", &cfg, "verify"],
         vec!["-p", swallowed.as_str(), "verify", "-c", &cfg],
         vec!["--tls-only", "verify", "-c", &cfg],
         vec!["--enable-prometheus", "verify", "-c", &cfg],
+        vec!["--dashboard-tls-mode", "verify", "-c", &cfg],
+        vec!["--dashboard_tls_mode=false", "verify", "-c", &cfg],
+        vec!["--dashboard-tls-mode=true", "verify", "-c", &cfg],
+        vec!["verify", "--dashboard-tls-mode", "-c", &cfg],
         vec!["verify", "--bind-port", after_cmd.as_str(), "-c", &cfg],
         vec!["verify", "--allow-unsafe", "X", "--version", "-c", &cfg],
     ];
@@ -2889,6 +2891,52 @@ fn verify_resolves_leading_root_flags_and_ignores_the_rest() {
         "the **last** `-c` is the one loaded, as Go's StringVar makes it; stderr={:?}",
         stderr_of(&out),
     );
+
+    // Non-`-c` startup with `./frps.toml` and `--dashboard-tls-mode` without
+    // cert/key fails with Go's exact error strings (`#5721`/`#5722`).
+    let default_cfg = format!(
+        "bindAddr = \"127.0.0.1\"\nbindPort = {}\n[auth]\ntoken = \"cli-exit-test\"\n",
+        ephemeral_port()
+    );
+    dir.write("frps.toml", &default_cfg);
+    for (args, expected_err) in [
+        (
+            vec!["--dashboard-tls-mode"],
+            "tls.certFile must be specified when tls is enabled",
+        ),
+        (
+            vec![
+                "--dashboard-tls-mode=true",
+                "--dashboard-tls-cert-file",
+                "c.pem",
+            ],
+            "tls.keyFile must be specified when tls is enabled",
+        ),
+    ] {
+        let out = Command::new(bin())
+            .current_dir(&dir.0)
+            .args(&args)
+            .output()
+            .expect("spawn frps");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{args:?} must fail with rc 1 (stdout={:?} stderr={:?})",
+            stdout_of(&out),
+            stderr_of(&out),
+        );
+        assert_eq!(
+            stdout_of(&out),
+            format!("{expected_err}\n"),
+            "{args:?} must report exact Go error on stdout; stderr={:?}",
+            stderr_of(&out),
+        );
+        assert!(
+            stderr_of(&out).is_empty(),
+            "{args:?} must keep stderr empty; stderr={:?}",
+            stderr_of(&out),
+        );
+    }
 }
 
 /// The other side of the same pflag rule, pinned so the help-precedence change

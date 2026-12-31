@@ -10,6 +10,8 @@ mod metrics_server;
 pub use client::*;
 
 mod loader;
+#[cfg(test)]
+pub(crate) use loader::validate_server_config;
 pub use loader::*;
 
 mod normalize;

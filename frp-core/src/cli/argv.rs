@@ -266,12 +266,10 @@ pub(crate) fn attach_flag_shaped_values(argv: Vec<OsString>, root: RootCommand) 
         //
         // It is deliberately *not* `consumes_value`, which answers cobra's
         // question about the **root** command's pflag set: that says "takes a
-        // value" for `--dashboard_tls_mode` (registered with
-        // `VarP(BoolFuncFlag{…})`, no `NoOptDefVal`) and for names frp-rs does
-        // not know at all, so attaching turned `frps verify --dashboard_tls_mode
-        // -c CFG` into a refused bool value (Go and the base: rc 0, 114 B) and
-        // `frpc tcp --disable-log-color -h` into an error where Go and the base
-        // print help with rc 0.
+        // value" for names frp-rs does not know at all, and attaching a
+        // separate token to any `.adjacent()` bool flag (including
+        // `--dashboard_tls_mode`) would turn `frps verify --dashboard_tls_mode
+        // -c CFG` into a refused bool value instead of passing `-c CFG` through.
         let takes_value = claims_the_next_token(arg, context, root)
             && help_cluster_naming_a_value_short(arg, context).is_none();
         // A flag-shaped next token is this flag's value whatever it contains —
@@ -310,13 +308,11 @@ pub(crate) fn attach_flag_shaped_values(argv: Vec<OsString>, root: RootCommand) 
 ///
 /// * `consumes_value` answers cobra's `stripFlags` question — "what does the
 ///   *root* command's pflag set do with this token" — which is right for command
-///   resolution and wrong here: it says yes for every flag Go registers as a
-///   `VarP(BoolFuncFlag{…})` (no `NoOptDefVal`) and for every unknown name. Using
-///   it made `frps verify --dashboard_tls_mode -c CFG` become
-///   `--dashboard_tls_mode=-c` and the **bool** parser refuse the value (Go and
-///   the base: rc 0 with 114 B on stdout; that head: rc 1), and turned
-///   `frpc tcp --disable-log-color -h` into an error where Go and the base print
-///   help with rc 0.
+///   resolution and wrong here: it says yes for every unknown name. Attaching a
+///   separate token to a `.adjacent()` bool flag such as `--dashboard_tls_mode`
+///   would make `frps verify --dashboard_tls_mode -c CFG` become
+///   `--dashboard_tls_mode=-c` and fail bool parsing, and turn
+///   `frpc tcp --disable-log-color -h` into an error where help is expected.
 /// * "not a bool" is not decidable either: a flag can be a bool on one command
 ///   and an argument on another.
 ///

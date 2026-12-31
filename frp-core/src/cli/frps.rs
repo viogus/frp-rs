@@ -249,13 +249,10 @@ pub(crate) fn svr_dashboard() -> impl Parser<SvrDashboard> {
         .long("dashboard_tls_key_file")
         .argument::<String>("FILE")
         .optional();
-    // Go's `--dashboard-tls-mode` is a **string** flag, not a bool: it accepts
-    // any value at parse time (`=auto`, `=bogus` and the empty string all start
-    // frps, rc 124) and its bare form consumes the next token (`frps
-    // --dashboard-tls-mode -c cfg` → `unknown command "cfg"`). frp-rs models
-    // the field as a bool, so only Go's bool-shaped spellings can be honoured
-    // here; the string residue is recorded in `docs/developing.md`.
-    let dashboard_tls_mode = go_bool_flag_go_string!(
+    // Go v0.73.0 (`#5721`/`#5722`): `--dashboard-tls-mode` is an optional bool
+    // flag (`None` when omitted, `Some(true)` on bare/`=true`, `Some(false)` on
+    // `=false`, last-wins when repeated).
+    let dashboard_tls_mode = go_opt_bool_flag!(
         "dashboard-tls-mode",
         Some("dashboard_tls_mode"),
         None,
@@ -599,17 +596,13 @@ impl FrpsArgs {
         // with its parser arm: `dashboard_user: _` for a flag the overlay
         // should have applied compiles and is caught by no test unless the
         // overlay is witnessed field by field.
-        // The seven rows this overlay does not apply, and where each is read
+        // The six rows this overlay does not apply, and where each is read
         // instead: `config`/`strict_config` by `FrpsArgs::config_path` (the
         // loader's input and its strict-parse decision), `config_dir` by
         // `FrpsArgs::cli_overrides_enabled` and the config-dir lane
         // (`frps/src/main.rs:656`), `show_version` at `frps/src/main.rs:645-647`
         // (printed, never merged), `allow_unsafe` at `frps/src/main.rs:651`,
-        // `disable_log_color` at `frps/src/main.rs:606`, and
-        // `dashboard_tls_mode`, which has no effective field:
-        // `web_server.tls.enable` is inert (`frp-core/src/config/server.rs:979`)
-        // and TLS is decided by the two files
-        // (`frp-server/src/dashboard.rs:3166`).
+        // and `disable_log_color` at `frps/src/main.rs:606`.
         let Self {
             config: _,
             config_dir: _,
@@ -617,7 +610,7 @@ impl FrpsArgs {
             show_version: _,
             allow_unsafe: _,
             disable_log_color: _,
-            dashboard_tls_mode: _,
+            dashboard_tls_mode,
             bind_addr,
             bind_port,
             proxy_bind_addr,
@@ -770,8 +763,25 @@ impl FrpsArgs {
         if let Some(ref v) = dashboard_tls_key_file {
             cfg.web_server.tls_key_file = v.clone();
         }
-        // dashboard_tls_mode: no config field needed — TLS activates when both
-        // cert_file and key_file are non-empty (implicit detection, matching Go frp).
+        // Go v0.73.0 (`#5721`/`#5722`) tri-state dashboard TLS mode overlay:
+        // - `None`: flag omitted, preserve config `[webServer.tls]` and any CLI
+        //   cert/key overrides;
+        // - `Some(false)`: explicitly disable dashboard TLS by clearing both
+        //   flat and nested cert/key even if config or CLI flags set them;
+        // - `Some(true)`: require non-empty cert/key at validation time.
+        match *dashboard_tls_mode {
+            Some(false) => {
+                cfg.web_server.tls_cert_file.clear();
+                cfg.web_server.tls_key_file.clear();
+                cfg.web_server.tls.cert_file.clear();
+                cfg.web_server.tls.key_file.clear();
+                cfg.web_server.cli_tls_mode_requested = false;
+            }
+            Some(true) => {
+                cfg.web_server.cli_tls_mode_requested = true;
+            }
+            None => {}
+        }
         applied
     }
 }

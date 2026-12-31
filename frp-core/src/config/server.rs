@@ -1052,6 +1052,11 @@ pub struct WebServerConfig {
     /// Go frp compat: custom_404_page.
     #[serde(default, alias = "custom404Page")]
     pub custom_404_page: String,
+    /// Set by `FrpsArgs::override_server_config` when `--dashboard-tls-mode`
+    /// was explicitly enabled on the CLI (`Some(true)`), so validation
+    /// requires both `certFile` and `keyFile` even when both are empty.
+    #[serde(skip)]
+    pub cli_tls_mode_requested: bool,
 }
 
 impl WebServerConfig {
@@ -1098,6 +1103,7 @@ impl Default for WebServerConfig {
             tls_ca_file: String::new(),
             tls_server_name: String::new(),
             custom_404_page: String::new(),
+            cli_tls_mode_requested: false,
         }
     }
 }

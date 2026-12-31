@@ -645,9 +645,11 @@ registers — `frps --tls-only=false`, `--enable-prometheus=false`,
 non-bool value exits 1 as it does on Go's pflag, and the space-separated
 `--flag false` is refused (Go's pflag never consumes that token either). Three
 of those names are frp-rs's own (`frpc tcp`'s pair is Go's `--ue`/`--uc`, and
-`frpc status --json` has no Go counterpart), and `--dashboard-tls-mode` is a
-**string** flag on Go, which therefore also accepts `=auto`/`=disable` and any
-other value. The per-flag Go comparison, the deliberate divergences and the Go
+`frpc status --json` has no Go counterpart), and `--dashboard-tls-mode` is an
+optional bool flag matching Go v0.73.0 (`#5721`/`#5722`): omitting it preserves
+config TLS settings, `=false` clears them, and bare/`=true` requires both
+`certFile` and `keyFile`. The per-flag Go comparison, the deliberate
+divergences and the Go
 flags frp-rs does not register (`--ue`/`--uc`, `--tls-enable`) are tabulated in
 `docs/developing.md` § `--flag=<bool>`.
 A config that fails to load is

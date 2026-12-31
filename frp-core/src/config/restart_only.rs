@@ -360,6 +360,8 @@ fn web_server_restart_changes(
         tls_ca_file: _old_tls_ca_file,
         tls_server_name: _old_tls_server_name,
         custom_404_page: old_custom_404_page,
+        // CLI-only validation flag, never deserialized from config on reload.
+        cli_tls_mode_requested: _old_cli_tls_mode_requested,
     } = old;
     let WebServerConfig {
         addr: new_addr,
@@ -375,6 +377,7 @@ fn web_server_restart_changes(
         tls_ca_file: _new_tls_ca_file,
         tls_server_name: _new_tls_server_name,
         custom_404_page: new_custom_404_page,
+        cli_tls_mode_requested: _new_cli_tls_mode_requested,
     } = new;
     // **Every** field of the nested section is unreachable through the loader:
     // `normalize_web_server_section` removes the `web_server.tls` table's mapped

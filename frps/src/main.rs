@@ -1222,6 +1222,12 @@ async fn run(mut cli: FrpsArgs) {
     }
     // Completion runs on the merged config, never before it (Go order).
     cfg.complete();
+    // Enforce Go v0.73.0 (`#5721`/`#5722`) required dashboard TLS files when
+    // `--dashboard-tls-mode` was explicitly enabled on the non-`-c` lane.
+    if let Err(e) = frp_core::config::validate_web_server_tls(&cfg.web_server) {
+        println!("{e}");
+        process::exit(frp_core::EXIT_RUNTIME);
+    }
     init_logging(&cli, Some(&cfg));
 
     // The sink exists from here on. `[web_server.tls] enable` is inert and the
@@ -1517,7 +1523,7 @@ mod worker_thread_tests {
             dashboard_pwd: None,
             dashboard_tls_cert_file: None,
             dashboard_tls_key_file: None,
-            dashboard_tls_mode: false,
+            dashboard_tls_mode: None,
             enable_prometheus: false,
             disable_log_color: false,
             log_file: None,
