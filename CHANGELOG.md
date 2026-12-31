@@ -13,7 +13,7 @@ User-facing release notes for frp-rs.
 
 ## v0.73.0 (2026-12-31)
 
-Aligned with upstream Go [`fatedier/frp v0.73.0`](https://github.com/fatedier/frp/releases/tag/v0.73.0) (plus post-`v0.72.1` upstream `dev` parity fixes landed in `#707`–`#711`), adding `httpPlugins` timeout/lifecycle hardening, 512 KiB `yamux` initial stream windows, periodic streaming traffic metrics, full-duplex `http_proxy` streaming, CLI/config bounds parity, and QUIC/SSH/accept-loop hardening.
+Aligned with upstream Go [`fatedier/frp v0.73.0`](https://github.com/fatedier/frp/releases/tag/v0.73.0) (landed across `#707`–`#711`, including post-`v0.73.0` upstream `dev` bugfixes `#5792`/`#5802` and `#5790`/`#5804`), adding `httpPlugins` timeout/lifecycle hardening, 512 KiB `yamux` initial stream windows, periodic streaming traffic metrics, full-duplex `http_proxy` streaming, CLI/config bounds parity, and QUIC/SSH/accept-loop hardening.
 
 ### Server, Transport & Compatibility
 

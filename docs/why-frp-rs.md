@@ -42,9 +42,10 @@ frp at the default tier, and **8.9× smaller** at `micro`.
 
 The small tiers are a **new deployment**, not a replacement: 2.1 MB of frps and
 2.2 MB of frpc fit on OpenWrt routers, IoT devices, and size-capped container
-images where a 17 MB Go binary is not an option at all. Idle `frps` RSS is
-measured at **7.7 MB** (`tiny`) and **3.5 MB** (`micro`); `frpc` idle RSS at
-those reduced tiers is omitted (`—` in the README table).
+images where a 17 MB Go binary is not an option at all. Idle RSS is measured at
+**9.1 MB** `frps` / **8.8 MB** `frpc` (`tiny`) and **4.2 MB** `frps` / **4.4 MB**
+`frpc` (`micro`; `micro` runs without TLS or `tcpMux`, matching its compiled
+feature set).
 
 #### 3. Memory, and the absence of a GC
 
@@ -140,7 +141,7 @@ cargo build --release -p frps -p frpc --no-default-features --features micro
 
 数字见 [README § Technical Differences vs Go frp](../README.md#technical-differences-vs-go-frp)——由 `scripts/compare-go-frp.sh` 生成，同平台同版本，平台或版本不符即**拒绝比较**。默认档位比 Go frp **小 3.5 倍、轻 2.0 倍**，`micro` 档位可达 **8.9 倍**。
 
-`tiny`/`micro` 是**新增场景**而非替代：2.1 MB 的 frps 与 2.2 MB 的 frpc 可以放进 OpenWrt 路由、IoT 设备、以及有镜像体积上限的容器——那些地方原本根本不会跑 frp（`frps` 空闲 RSS 已实测为 **7.7 MB** / **3.5 MB**，`frpc` 精简档位暂未单测）。
+`tiny`/`micro` 是**新增场景**而非替代：2.1 MB 的 frps 与 2.2 MB 的 frpc 可以放进 OpenWrt 路由、IoT 设备、以及有镜像体积上限的容器——那些地方原本根本不会跑 frp（空闲 RSS 实测：`tiny` 为 `frps` **9.1 MB** / `frpc` **8.8 MB**，`micro` 为 `frps` **4.2 MB** / `frpc` **4.4 MB**；`micro` 按其编译特性关闭 TLS 与 `tcpMux`）。
 
 #### 3. 内存，以及"没有 GC"这件事
 

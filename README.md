@@ -34,7 +34,7 @@ version number is deliberately not independent (see
   to a Go `frps`, and an frp-rs `frps` serves Go `frpc` clients, with the same config
   files, encryption and authentication. This is a CI gate rather than a claim:
   `scripts/compat-test.sh` runs 86 scenarios plus a 17-case XTCP pairwise matrix
-  against the **real Go frp v0.73.0 release** in both directions on every push, and
+  (daily on a live VPS) against the **real Go frp v0.73.0 release** in both directions on every push, and
   `scripts/protocol-matrix.sh` asserts that all 11 transport rows actually move
   bytes and stay above a per-row throughput floor. Each of those counts is re-measured by `scripts/repo-health.sh`, which
   fails if this line drifts.
@@ -43,7 +43,7 @@ version number is deliberately not independent (see
   size-capped images where a 17 MB Go binary does not fit at all. Every figure in
   this bullet is read off the measured, generated table in
   [Technical Differences](#technical-differences-vs-go-frp) (produced by
-  `scripts/compare-go-frp.sh`, its only copy): 18.7/5.3 = 3.5×, 20.3/10.0 = 2.0×.
+  `scripts/compare-go-frp.sh`, its only copy): 18.7/5.3 = 3.5×, 20.6/10.1 = 2.0×.
 - **No garbage collector** — a stable heap instead of one that grows to roughly 2×
   live, and no stop-the-world component in the tail. Long-uptime head-to-head RSS
   is still an open measurement: see [TODO.md](TODO.md).
@@ -479,8 +479,8 @@ links. The short version:
 |--------|---------------|------------------|-----------------|-------------------|
 | frps binary | 18.7 MB | 5.3 MB | 3.4 MB | 2.1 MB |
 | frpc binary | 15.1 MB | 4.5 MB | 3.1 MB | 2.2 MB |
-| Memory (idle, frps) | 20.3 MB | 10.0 MB | 7.7 MB | 3.5 MB |
-| Memory (idle, frpc) | 18.8 MB | 9.7 MB | — | — |
+| Memory (idle, frps) | 20.6 MB | 10.1 MB | 9.1 MB | 4.2 MB |
+| Memory (idle, frpc) | 18.7 MB | 9.6 MB | 8.8 MB | 4.4 MB |
 
 Measured on **macOS arm64**, both implementations at **v0.73.0**, with the declared
 release profile (`fat-LTO`, `opt-level=z`, `codegen-units=1`, `strip = "symbols"`,
