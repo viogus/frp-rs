@@ -215,10 +215,11 @@ pub(crate) async fn register_vnet_tun(
 ) -> anyhow::Result<()> {
     let tun_name = tun.name().to_string();
     if let Err(e) = tun.configure(params.0, params.1, params.2) {
-        tracing::warn!(proxy_name = %proxy_name, error = %e, "TUN configure failed");
-    } else {
-        tracing::info!(proxy_name = %proxy_name, name = %tun_name, "TUN device ready");
+        tracing::warn!(proxy_name = %proxy_name, name = %tun_name, error = %e, "TUN configure failed");
+        drop(tun);
+        return Err(e);
     }
+    tracing::info!(proxy_name = %proxy_name, name = %tun_name, "TUN device ready");
     vnet_tun_names
         .lock()
         .await
@@ -507,5 +508,117 @@ mod tests {
         assert!(!valid_cidr("10.0.0.0/99"));
         assert!(!valid_cidr(""));
         assert!(!valid_cidr("-x"));
+    }
+
+    struct FailingDropTrackingTun {
+        inner: tokio::io::DuplexStream,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+        should_fail: bool,
+    }
+
+    impl Drop for FailingDropTrackingTun {
+        fn drop(&mut self) {
+            self.dropped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl tokio::io::AsyncRead for FailingDropTrackingTun {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl tokio::io::AsyncWrite for FailingDropTrackingTun {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    impl frp_vnet::tun::TunDevice for FailingDropTrackingTun {
+        fn configure(
+            &self,
+            _addr: std::net::Ipv4Addr,
+            _netmask: std::net::Ipv4Addr,
+            _mtu: u16,
+        ) -> anyhow::Result<()> {
+            if self.should_fail {
+                anyhow::bail!("simulated configure failure");
+            }
+            Ok(())
+        }
+
+        fn name(&self) -> &str {
+            "utun-test"
+        }
+
+        fn mtu(&self) -> u16 {
+            1420
+        }
+    }
+
+    #[tokio::test]
+    async fn register_vnet_tun_drops_device_and_returns_err_when_configure_fails() {
+        let vnet_tuns: VnetTunMap = Arc::new(Mutex::new(HashMap::new()));
+        let vnet_tun_names = Arc::new(Mutex::new(HashMap::new()));
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tun = Box::new(FailingDropTrackingTun {
+            inner: tokio::io::duplex(64).0,
+            dropped: dropped.clone(),
+            should_fail: true,
+        });
+
+        let err = register_vnet_tun(
+            &vnet_tuns,
+            &vnet_tun_names,
+            "vnet-fail",
+            (
+                std::net::Ipv4Addr::new(10, 0, 0, 1),
+                std::net::Ipv4Addr::new(255, 255, 255, 0),
+                1420,
+            ),
+            tun,
+        )
+        .await
+        .expect_err("configure failure must return Err");
+
+        assert!(
+            err.to_string().contains("simulated configure failure"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "TUN device must be dropped immediately when configure fails"
+        );
+        assert!(
+            !vnet_tuns.lock().await.contains_key("vnet-fail"),
+            "vnet_tuns must not store a half-configured device"
+        );
+        assert!(
+            !vnet_tun_names.lock().await.contains_key("vnet-fail"),
+            "vnet_tun_names must not store a half-configured device"
+        );
     }
 }

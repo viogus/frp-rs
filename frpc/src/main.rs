@@ -23,11 +23,19 @@ use frp_core::base64::encode as base64_encode;
 
 // ── Admin HTTP client (raw TCP, zero deps) ─────────────────────────────────────
 
+#[cfg_attr(not(feature = "tls"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AdminTlsConfig {
+    trusted_ca_file: String,
+    server_name: String,
+}
+
 #[derive(Debug)]
 struct AdminConnection {
     addr: String,
     user: String,
     password: String,
+    tls: Option<AdminTlsConfig>,
 }
 
 /// Why the admin address could not be resolved for `reload`/`status`/`stop`.
@@ -107,21 +115,32 @@ fn resolve_admin_connection(
     if let Some(path) = config_path {
         let cfg = load_client_config(path, strict_config)
             .map_err(|e| AdminResolveError::Config(e.to_string()))?;
-        let (addr, port, user, password) = match (cli_addr, cli_port) {
+        let (addr, port, user, password, tls) = match (cli_addr, cli_port) {
             // Priority 1: CLI flags (need both addr AND port).
+            // Explicit CLI admin overrides do not inherit config-file TLS.
             (Some(addr), Some(port)) => (
                 addr.to_string(),
                 port,
                 cli_user.unwrap_or("").to_string(),
                 cli_pwd.unwrap_or("").to_string(),
+                None,
             ),
             // Priority 2: config file [web_server] section.
-            _ => (
-                cfg.web_server.addr.clone(),
-                cfg.web_server.port,
-                cfg.web_server.user.clone(),
-                cfg.web_server.password.clone(),
-            ),
+            _ => {
+                let tls = (!cfg.web_server.tls_cert().is_empty()
+                    && !cfg.web_server.tls_key().is_empty())
+                .then(|| AdminTlsConfig {
+                    trusted_ca_file: cfg.web_server.tls_ca_file.clone(),
+                    server_name: cfg.web_server.tls_server_name.clone(),
+                });
+                (
+                    cfg.web_server.addr.clone(),
+                    cfg.web_server.port,
+                    cfg.web_server.user.clone(),
+                    cfg.web_server.password.clone(),
+                    tls,
+                )
+            }
         };
         // An explicit `--admin-port 0` is rejected with Go's message rather than
         // treated as "not supplied": falling back to the config port would
@@ -131,9 +150,10 @@ fn resolve_admin_connection(
             return Err(AdminResolveError::NoPort);
         }
         return Ok(AdminConnection {
-            addr: format!("{addr}:{port}"),
+            addr: frp_core::format_socket_addr(&addr, port),
             user,
             password,
+            tls,
         });
     }
     // No config path supplied. Go defaults `-c` to `./frpc.ini`; frp-rs keeps
@@ -144,15 +164,17 @@ fn resolve_admin_connection(
             return Err(AdminResolveError::NoPort);
         }
         return Ok(AdminConnection {
-            addr: format!("{addr}:{port}"),
+            addr: frp_core::format_socket_addr(addr, port),
             user: cli_user.unwrap_or("").into(),
             password: cli_pwd.unwrap_or("").into(),
+            tls: None,
         });
     }
     Ok(AdminConnection {
         addr: "127.0.0.1:7400".into(),
         user: String::new(),
         password: String::new(),
+        tls: None,
     })
 }
 
@@ -207,27 +229,32 @@ async fn admin_get(
     with_admin_timeout(timeout, admin_get_inner(conn, path)).await
 }
 
-async fn admin_get_inner(conn: &AdminConnection, path: &str) -> Result<String, String> {
-    let mut stream = tokio::net::TcpStream::connect(&conn.addr)
-        .await
-        .map_err(|e| format!("connect {}: {e}", conn.addr))?;
-    frp_core::transport::set_nodelay(&stream);
+#[cfg(any(feature = "tls", test))]
+fn extract_host(addr: &str) -> &str {
+    if let Some(rest) = addr.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or(rest);
+    }
+    match addr.rsplit_once(':') {
+        // Unbracketed IPv6 literal (e.g. "::1") contains multiple colons.
+        Some((host, _port)) if !host.contains(':') => host,
+        _ => addr,
+    }
+}
 
-    let auth = basic_auth_header(&conn.user, &conn.password);
-    let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {}\r\n{}{}\r\n",
-        conn.addr, auth, "Connection: close\r\n",
-    );
-    tokio::io::AsyncWriteExt::write_all(&mut stream, req.as_bytes())
-        .await
-        .map_err(|e| format!("write: {e}"))?;
+#[cfg(any(feature = "tls", test))]
+fn tls_server_name_str<'a>(configured: &'a str, addr: &'a str) -> &'a str {
+    let raw = if !configured.is_empty() {
+        configured
+    } else {
+        extract_host(addr)
+    };
+    raw.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw)
+}
 
-    let mut buf = Vec::new();
-    tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut buf)
-        .await
-        .map_err(|e| format!("read: {e}"))?;
-
-    let response = String::from_utf8_lossy(&buf);
+fn parse_admin_http_response(buf: &[u8]) -> Result<String, String> {
+    let response = String::from_utf8_lossy(buf);
     let body = response.split("\r\n\r\n").nth(1).unwrap_or("");
     let status_line = response.lines().next().unwrap_or("");
 
@@ -236,6 +263,69 @@ async fn admin_get_inner(conn: &AdminConnection, path: &str) -> Result<String, S
     } else {
         Err(status_line.to_string())
     }
+}
+
+async fn send_admin_http_request(conn: &AdminConnection, req: &[u8]) -> Result<String, String> {
+    #[cfg(not(feature = "tls"))]
+    if conn.tls.is_some() {
+        return Err("TLS feature not enabled; cannot connect to HTTPS webServer".to_string());
+    }
+
+    let mut stream = tokio::net::TcpStream::connect(&conn.addr)
+        .await
+        .map_err(|e| format!("connect {}: {e}", conn.addr))?;
+    frp_core::transport::set_nodelay(&stream);
+
+    let mut buf = Vec::new();
+    #[cfg(feature = "tls")]
+    if let Some(tls) = &conn.tls {
+        let ca_file = (!tls.trusted_ca_file.is_empty()).then_some(tls.trusted_ca_file.as_str());
+        let skip_verify = ca_file.is_none();
+        let connector = frp_core::transport::build_tls_connector_skip_verify(
+            ca_file,
+            None,
+            None,
+            skip_verify,
+            false,
+        )
+        .map_err(|e| format!("tls config: {e}"))?;
+        let raw_host = tls_server_name_str(&tls.server_name, &conn.addr);
+        let server_name = raw_host
+            .to_string()
+            .try_into()
+            .map_err(|e| format!("invalid tls server name {raw_host:?}: {e}"))?;
+        let mut tls_stream = connector
+            .connect(server_name, stream)
+            .await
+            .map_err(|e| format!("tls connect {}: {e}", conn.addr))?;
+        tokio::io::AsyncWriteExt::write_all(&mut tls_stream, req)
+            .await
+            .map_err(|e| format!("write: {e}"))?;
+        tokio::io::AsyncWriteExt::flush(&mut tls_stream)
+            .await
+            .map_err(|e| format!("flush: {e}"))?;
+        tokio::io::AsyncReadExt::read_to_end(&mut tls_stream, &mut buf)
+            .await
+            .map_err(|e| format!("read: {e}"))?;
+        return parse_admin_http_response(&buf);
+    }
+
+    tokio::io::AsyncWriteExt::write_all(&mut stream, req)
+        .await
+        .map_err(|e| format!("write: {e}"))?;
+    tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut buf)
+        .await
+        .map_err(|e| format!("read: {e}"))?;
+    parse_admin_http_response(&buf)
+}
+
+async fn admin_get_inner(conn: &AdminConnection, path: &str) -> Result<String, String> {
+    let auth = basic_auth_header(&conn.user, &conn.password);
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {}\r\n{}{}\r\n",
+        conn.addr, auth, "Connection: close\r\n",
+    );
+    send_admin_http_request(conn, req.as_bytes()).await
 }
 
 async fn admin_post_json(
@@ -252,34 +342,12 @@ async fn admin_post_json_inner(
     path: &str,
     json_body: &str,
 ) -> Result<String, String> {
-    let mut stream = tokio::net::TcpStream::connect(&conn.addr)
-        .await
-        .map_err(|e| format!("connect {}: {e}", conn.addr))?;
-    frp_core::transport::set_nodelay(&stream);
-
     let auth = basic_auth_header(&conn.user, &conn.password);
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: {}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
         conn.addr, auth, json_body.len(),
     );
-    tokio::io::AsyncWriteExt::write_all(&mut stream, req.as_bytes())
-        .await
-        .map_err(|e| format!("write: {e}"))?;
-
-    let mut buf = Vec::new();
-    tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut buf)
-        .await
-        .map_err(|e| format!("read: {e}"))?;
-
-    let response = String::from_utf8_lossy(&buf);
-    let body = response.split("\r\n\r\n").nth(1).unwrap_or("");
-    let status_line = response.lines().next().unwrap_or("");
-
-    if status_line.contains("200") {
-        Ok(body.to_string())
-    } else {
-        Err(status_line.to_string())
-    }
+    send_admin_http_request(conn, req.as_bytes()).await
 }
 
 #[cfg(all(feature = "mimalloc", not(feature = "mem-profile")))]
@@ -1536,6 +1604,328 @@ mod tests {
                 );
             }
             other => panic!("expected a config error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_admin_connection_captures_webserver_tls_and_cli_override_clears_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "frpc-admin-tls-resolve-{}-{}",
+            std::process::id(),
+            frp_core::new_uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let cfg_path = dir.join("frpc.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+serverAddr = "127.0.0.1"
+serverPort = 7000
+
+[webServer]
+addr = "::1"
+port = 7443
+user = "admin"
+password = "secret"
+
+[webServer.tls]
+certFile = "/etc/frpc/admin.crt"
+keyFile = "/etc/frpc/admin.key"
+trustedCaFile = "/etc/frpc/ca.crt"
+serverName = "admin.example.com"
+"#,
+        )
+        .expect("write config");
+        let cfg_str = cfg_path.display().to_string();
+
+        let conn = resolve_admin_connection(
+            AdminCli {
+                addr: None,
+                port: None,
+                user: None,
+                pwd: None,
+            },
+            Some(&cfg_str),
+            true,
+        )
+        .expect("resolve config with webServer.tls");
+        assert_eq!(conn.addr, "[::1]:7443");
+        assert_eq!(conn.user, "admin");
+        assert_eq!(conn.password, "secret");
+        assert_eq!(
+            conn.tls,
+            Some(AdminTlsConfig {
+                trusted_ca_file: "/etc/frpc/ca.crt".to_string(),
+                server_name: "admin.example.com".to_string(),
+            })
+        );
+
+        let overridden = resolve_admin_connection(
+            AdminCli {
+                addr: Some("127.0.0.1"),
+                port: Some(8443),
+                user: Some("cli-u"),
+                pwd: Some("cli-p"),
+            },
+            Some(&cfg_str),
+            true,
+        )
+        .expect("resolve config with CLI override");
+        assert_eq!(overridden.addr, "127.0.0.1:8443");
+        assert_eq!(overridden.user, "cli-u");
+        assert_eq!(overridden.password, "cli-p");
+        assert_eq!(overridden.tls, None);
+
+        let partial_path = dir.join("partial.toml");
+        std::fs::write(
+            &partial_path,
+            r#"
+serverAddr = "127.0.0.1"
+serverPort = 7000
+
+[webServer]
+addr = "127.0.0.1"
+port = 7443
+
+[webServer.tls]
+certFile = "/etc/frpc/admin.crt"
+"#,
+        )
+        .expect("write partial config");
+        let partial = resolve_admin_connection(
+            AdminCli {
+                addr: None,
+                port: None,
+                user: None,
+                pwd: None,
+            },
+            Some(&partial_path.display().to_string()),
+            true,
+        )
+        .expect("resolve partial tls config");
+        assert_eq!(partial.tls, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_host_and_tls_server_name_handle_ipv4_ipv6_and_dns() {
+        assert_eq!(extract_host("127.0.0.1:7400"), "127.0.0.1");
+        assert_eq!(extract_host("admin.example.com:7400"), "admin.example.com");
+        assert_eq!(extract_host("[::1]:7400"), "::1");
+        assert_eq!(extract_host("[fe80::1%lo0]:7400"), "fe80::1%lo0");
+        assert_eq!(extract_host("::1"), "::1");
+        assert_eq!(tls_server_name_str("", "[::1]:7400"), "::1");
+        assert_eq!(tls_server_name_str("", "127.0.0.1:7400"), "127.0.0.1");
+        assert_eq!(tls_server_name_str("localhost", "[::1]:7400"), "localhost");
+        assert_eq!(tls_server_name_str("[::1]", "127.0.0.1:7400"), "::1");
+    }
+
+    #[cfg(feature = "tls")]
+    async fn spawn_tls_admin_server(
+        bind_addr: &str,
+        cert_file: &str,
+        key_file: &str,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let acceptor =
+            frp_core::transport::build_tls_acceptor_or_generate(cert_file, key_file, None)
+                .expect("build tls acceptor");
+        let listener = tokio::net::TcpListener::bind(bind_addr)
+            .await
+            .expect("bind tls listener");
+        let local_addr = listener.local_addr().expect("local addr").to_string();
+
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut req_buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        let Ok(n) = tls.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        req_buf.extend_from_slice(&chunk[..n]);
+                        if let Some(hdr_end) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let body_start = hdr_end + 4;
+                            let headers = String::from_utf8_lossy(&req_buf[..hdr_end]);
+                            let content_len = headers
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())?
+                                })
+                                .unwrap_or(0);
+                            if req_buf.len() >= body_start + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&req_buf);
+                    let request_line = req.lines().next().unwrap_or("");
+                    let body = if request_line.starts_with("GET /api/status ") {
+                        r#"{"tcp":[]}"#
+                    } else if request_line.starts_with("POST /api/reload ") {
+                        "reloaded"
+                    } else if request_line.starts_with("POST /api/stop ") {
+                        "stopped"
+                    } else {
+                        "unknown"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = tls.write_all(resp.as_bytes()).await;
+                    let _ = tls.flush().await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+
+        (local_addr, task)
+    }
+
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn admin_http_over_tls_supports_skip_verify_ca_verify_wrong_ca_and_ipv6() {
+        let cert_dir =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../frp-core/tests/certs");
+        let ca_crt = cert_dir.join("ca.crt").display().to_string();
+        let server_crt = cert_dir.join("server.crt").display().to_string();
+        let server_key = cert_dir.join("server.key").display().to_string();
+        let timeout = Duration::from_secs(5);
+
+        // 1. Self-signed cert with empty trustedCaFile (insecure skip-verify).
+        let (self_signed_addr, self_signed_task) =
+            spawn_tls_admin_server("127.0.0.1:0", "", "").await;
+        let skip_conn = AdminConnection {
+            addr: self_signed_addr.clone(),
+            user: String::new(),
+            password: String::new(),
+            tls: Some(AdminTlsConfig {
+                trusted_ca_file: String::new(),
+                server_name: String::new(),
+            }),
+        };
+        assert_eq!(
+            admin_get(&skip_conn, "/api/status", timeout).await.unwrap(),
+            r#"{"tcp":[]}"#
+        );
+        assert_eq!(
+            admin_post_json(
+                &skip_conn,
+                "/api/reload",
+                r#"{"strictConfig":true}"#,
+                timeout
+            )
+            .await
+            .unwrap(),
+            "reloaded"
+        );
+        assert_eq!(
+            admin_post_json(&skip_conn, "/api/stop", "", timeout)
+                .await
+                .unwrap(),
+            "stopped"
+        );
+
+        // 2. Wrong CA (server uses auto-generated self-signed cert, client trusts ca.crt).
+        let wrong_ca_conn = AdminConnection {
+            addr: self_signed_addr,
+            user: String::new(),
+            password: String::new(),
+            tls: Some(AdminTlsConfig {
+                trusted_ca_file: ca_crt.clone(),
+                server_name: "localhost".to_string(),
+            }),
+        };
+        assert!(
+            admin_get(&wrong_ca_conn, "/api/status", timeout)
+                .await
+                .is_err(),
+            "mismatched trustedCaFile must fail TLS verification"
+        );
+        self_signed_task.abort();
+
+        // 3. Valid CA + explicit serverName.
+        let (ca_addr, ca_task) =
+            spawn_tls_admin_server("127.0.0.1:0", &server_crt, &server_key).await;
+        let verified_name_conn = AdminConnection {
+            addr: ca_addr.clone(),
+            user: String::new(),
+            password: String::new(),
+            tls: Some(AdminTlsConfig {
+                trusted_ca_file: ca_crt.clone(),
+                server_name: "localhost".to_string(),
+            }),
+        };
+        assert_eq!(
+            admin_get(&verified_name_conn, "/api/status", timeout)
+                .await
+                .unwrap(),
+            r#"{"tcp":[]}"#
+        );
+        assert_eq!(
+            admin_post_json(&verified_name_conn, "/api/stop", "", timeout)
+                .await
+                .unwrap(),
+            "stopped"
+        );
+
+        // 4. Valid CA + empty serverName falls back to IPv4 host ("127.0.0.1" SAN).
+        let verified_ip_conn = AdminConnection {
+            addr: ca_addr,
+            user: String::new(),
+            password: String::new(),
+            tls: Some(AdminTlsConfig {
+                trusted_ca_file: ca_crt,
+                server_name: String::new(),
+            }),
+        };
+        assert_eq!(
+            admin_post_json(
+                &verified_ip_conn,
+                "/api/reload",
+                r#"{"strictConfig":true}"#,
+                timeout
+            )
+            .await
+            .unwrap(),
+            "reloaded"
+        );
+        ca_task.abort();
+
+        // 5. Bracketed IPv6 literal "[::1]:port" with empty serverName must not fail InvalidDnsName.
+        if let Ok(probe) = tokio::net::TcpListener::bind("[::1]:0").await {
+            drop(probe);
+            let (v6_addr, v6_task) = spawn_tls_admin_server("[::1]:0", "", "").await;
+            let v6_conn = AdminConnection {
+                addr: v6_addr,
+                user: String::new(),
+                password: String::new(),
+                tls: Some(AdminTlsConfig {
+                    trusted_ca_file: String::new(),
+                    server_name: String::new(),
+                }),
+            };
+            assert_eq!(
+                admin_get(&v6_conn, "/api/status", timeout).await.unwrap(),
+                r#"{"tcp":[]}"#
+            );
+            v6_task.abort();
         }
     }
 }
