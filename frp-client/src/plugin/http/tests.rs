@@ -1094,9 +1094,16 @@ async fn http_proxy_chunked_upload_streams_full_duplex_after_early_response_head
             received.extend_from_slice(&buf[..n]);
         }
 
-        // Keep the connection open briefly after `0\r\n\r\n` to ensure the
-        // proxy does not prematurely abort/half-close the upstream write side.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Probe the upstream read side after `0\r\n\r\n` before writing the
+        // final response chunk: an EOF here would mean the proxy half-closed
+        // `remote_w` (`SHUT_WR`) on normal upload completion.
+        let mut probe = [0u8; 1];
+        let probe_res =
+            tokio::time::timeout(Duration::from_millis(30), sock.read(&mut probe)).await;
+        assert!(
+            probe_res.is_err(),
+            "expected no EOF/SHUT_WR after chunk terminator, got: {probe_res:?}"
+        );
         sock.write_all(b"6\r\n world\r\n0\r\n\r\n")
             .await
             .expect("backend write final chunk");
@@ -1240,6 +1247,104 @@ async fn http_proxy_early_413_response_delivered_while_upload_pending() {
     })
     .await
     .expect("early 413 response timed out while upload pending");
+
+    server.await.expect("backend task failed");
+}
+
+/// #5780: when the backend replies 413 and closes while the client is actively
+/// streaming a multi-chunk body, the proxy must half-close the client write
+/// side and briefly drain unread request bytes so the client reads the full
+/// 413 response cleanly without a TCP RST (`ConnectionReset`).
+#[tokio::test]
+async fn http_proxy_early_413_while_actively_streaming_no_rst() {
+    use tokio::net::TcpListener;
+
+    let backend = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind backend");
+    let backend_addr = backend.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = backend.accept().await.expect("accept backend");
+        let mut received = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            let n = sock.read(&mut buf).await.expect("backend read");
+            assert!(n > 0, "unexpected EOF before first chunk");
+            received.extend_from_slice(&buf[..n]);
+            if let Some(end) = frp_core::textproto::head_end(&received) {
+                if received[end..].starts_with(b"5\r\nhello\r\n") {
+                    break;
+                }
+            }
+        }
+        sock.write_all(
+            b"HTTP/1.1 413 Payload Too Large\r\n\
+              Content-Length: 9\r\n\
+              Connection: close\r\n\
+              \r\n\
+              too large",
+        )
+        .await
+        .expect("backend write 413");
+    });
+
+    let cfg = PluginConfig::default();
+    let handle = start_http_proxy(&cfg).await.expect("start http_proxy");
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let client = TcpStream::connect(handle.local_addr)
+            .await
+            .expect("connect proxy");
+        let (mut client_r, mut client_w) = client.into_split();
+        let head_and_first = format!(
+            "POST http://{backend_addr}/upload HTTP/1.1\r\n\
+             Host: {backend_addr}\r\n\
+             Transfer-Encoding: chunked\r\n\
+             \r\n\
+             5\r\nhello\r\n"
+        );
+        client_w
+            .write_all(head_and_first.as_bytes())
+            .await
+            .expect("client write first chunk");
+
+        // Actively stream 16 x 8 KiB chunks (128 KiB total, leaving unread
+        // bytes in the proxy's receive buffer while the backend sends 413).
+        let writer = tokio::spawn(async move {
+            let payload = vec![b'A'; 8 * 1024];
+            let mut chunk = Vec::with_capacity(payload.len() + 16);
+            chunk.extend_from_slice(format!("{:x}\r\n", payload.len()).as_bytes());
+            chunk.extend_from_slice(&payload);
+            chunk.extend_from_slice(b"\r\n");
+            for _ in 0..16 {
+                if client_w.write_all(&chunk).await.is_err() {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+            let _ = client_w.write_all(b"0\r\n\r\n").await;
+        });
+
+        let mut resp = Vec::new();
+        client_r
+            .read_to_end(&mut resp)
+            .await
+            .expect("client must read 413 cleanly without ConnectionReset");
+        assert_eq!(
+            resp,
+            b"HTTP/1.1 413 Payload Too Large\r\n\
+              Content-Length: 9\r\n\
+              Connection: close\r\n\
+              \r\n\
+              too large",
+            "expected full early 413 response, got: {:?}",
+            String::from_utf8_lossy(&resp)
+        );
+        let _ = writer.await;
+    })
+    .await
+    .expect("active-streaming early 413 response timed out");
 
     server.await.expect("backend task failed");
 }
