@@ -276,7 +276,7 @@ pub(crate) fn is_known_subcommand(s: &str, root: RootCommand) -> bool {
 /// "true"` (`pflag-1.0.5/bool.go:56`, reached from `BoolVarP`) — but the list is
 /// **per root command**: [`RootCommand::bool_root_flags`] carries the two sets
 /// with their `file:line` sources and the probes that pin them, and `frps`'s is
-/// the longer one (five names against `frpc`'s two) because Go hangs the whole
+/// the longer one (six names against `frpc`'s two) because Go hangs the whole
 /// server flag surface off `frps`'s root
 /// (`config.RegisterServerConfigFlags(rootCmd, &serverCfg)`,
 /// `cmd/frps/root.go:50`).
