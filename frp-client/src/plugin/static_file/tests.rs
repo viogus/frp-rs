@@ -662,9 +662,9 @@ async fn test_static_file_e2e_malformed_line_400() {
 
 /// Audit FIX 10 e2e: Last-Modified on 200, If-Modified-Since → 304
 /// (mtime <= IMS, whole-second truncation), unparsable IMS → 200, and
-/// HEAD answering the gorilla route method gate: Methods("GET") matches
-/// GET only (no HEAD rewrite), so HEAD on a served file is a bare 405 —
-/// never a head-without-body 200.
+/// HEAD answering the gorilla route method gate: Methods("GET", "HEAD")
+/// (#5682) matches both GET and HEAD, so HEAD on a served file returns
+/// the matching 200/304 headers with zero body bytes.
 #[tokio::test]
 async fn test_static_file_e2e_last_modified_and_304() {
     let dir = tempfile::tempdir().unwrap();
@@ -765,9 +765,9 @@ async fn test_static_file_e2e_last_modified_and_304() {
 /// RELATIVE Location path.Base(stripped URL path) + "/" (RawQuery
 /// appended verbatim). The redirect sits INSIDE http.FileServer, and
 /// gorilla's route method gate runs ahead of the handler, so only GET
-/// ever reaches it: HEAD and POST on a slash-less dir answer the bare
-/// 405 gate render instead of the 301 (probe-verified vs gorilla
-/// v1.8.1 — POST /dir → 405 with CL:0, HEAD → 405 without CL). The
+/// and HEAD reach it: HEAD gets the 301 with no body (#5682), while POST
+/// on a slash-less dir answers the bare 405 gate render instead of 301
+/// (probe-verified vs gorilla v1.8.1 — POST /dir → 405 with CL:0). The
 /// slash-terminated form serves index.html directly, and a query never
 /// reaches file resolution (Go url.Parse: Path vs RawQuery).
 #[tokio::test]
@@ -822,10 +822,10 @@ async fn test_static_file_e2e_dir_redirect_and_index() {
           Connection: close\r\n\r\n",
     );
     // Non-directory target: the same bare-405 route gate — now exact Go
-    // parity (gorilla methodNotAllowedHandler on a Methods("GET") miss;
-    // probe-verified: POST on a valid file path → 405; frp-rs renders
-    // one fixed CL:0 head for every non-GET method, where Go omits the
-    // CL on HEAD only).
+    // parity (gorilla methodNotAllowedHandler on a Methods("GET", "HEAD")
+    // miss; probe-verified: POST on a valid file path → 405; frp-rs
+    // renders one fixed CL:0 head for every non-GET/HEAD method, matching
+    // Go's non-HEAD 405 response).
     assert_eq!(
         raw_get(addr, b"POST /plain.txt HTTP/1.1\r\nHost: t\r\n\r\n").await,
         b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\
@@ -1787,7 +1787,7 @@ async fn test_static_file_e2e_method_and_route_gates_before_auth() {
         format!("\r\nAuthorization: {bad}"),
     ];
     for auth_line in &auth_lines {
-        for method in ["POST", "PUT", "DELETE", "head"] {
+        for method in ["POST", "PUT", "DELETE", "get", "head"] {
             let req = format!("{method} /static/plain.txt HTTP/1.1\r\nHost: t{auth_line}\r\n\r\n");
             assert_eq!(
                 raw_get(addr, req.as_bytes()).await,
