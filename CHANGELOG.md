@@ -11,6 +11,24 @@ User-facing release notes for frp-rs.
 
 ## Unreleased
 
+## v0.73.0 (2026-12-31)
+
+Aligned with upstream Go [`fatedier/frp v0.73.0`](https://github.com/fatedier/frp/releases/tag/v0.73.0) (plus post-`v0.72.1` upstream `dev` parity fixes landed in `#707`–`#711`), adding `httpPlugins` timeout/lifecycle hardening, 512 KiB `yamux` initial stream windows, periodic streaming traffic metrics, full-duplex `http_proxy` streaming, CLI/config bounds parity, and QUIC/SSH/accept-loop hardening.
+
+### Server, Transport & Compatibility
+
+- **Pool, `tcpmux`, domains & UDP (`#707`, `#709`):** aligned work-connection pool replenishment and tainted encrypted control-writer teardown (`#5662`), moved `tcpmux` `Proxy-Authorization` validation before `200 OK` so auth failures return a single bare `407` (`#5664`), normalized single trailing dots in vhost/`tcpmux` domains while rejecting lone `.` (`#5674`), and evicted the oldest unreplied UDP forwarder session at capacity (`#5701`).
+- **QUIC, SSH & accept loops (`#707`, `#711`):** enabled single-stack `IPV6_V6ONLY` binding, IPv4-mapped normalization, zoned link-local IPv6 resolution/SNI stripping, and dial/stream deadlines on QUIC (`#5670`, `#5706`); delivered `LoginResp` before QUIC rejection close, closed replaced QUIC sessions, and cached SSH `authorized_keys` (`#5769`, `#5726`); kept accept loops alive with bounded backoff after transient accept errors (`#5790`, `#5804`).
+- **`yamux` & streaming metrics (`#709`, `#711`):** raised the `yamux` initial stream window target to 512 KiB with short-keepalive scaling and phase-locked RTT ping grid (`#5685`, `#5730`); added periodic coarse-clock traffic reporting for streaming proxies (`#5760`, `#5761`), atomic metric resets on type-changing proxy supersession, and reduced wildcard vhost allocations (`#5788`, `#5773`).
+- **`httpPlugins` lifecycle & validation (`#709`, `#711`):** added `timeoutSeconds`, a 4 MiB body cap, hook cancellation, pipelined `NewProxy`/`Ping` queuing, stale-control reaper `close_proxy` notifications (`#5696`), and rejection of `null` content on mutable server HTTP plugin hooks (`#5792`, `#5802`).
+- Binary sizes and idle RSS across tiers vs Go frp v0.73.0 are regenerated in [README § Technical Differences vs Go frp](README.md#technical-differences-vs-go-frp).
+
+### Client, CLI, Config & Plugins
+
+- **Dial budgets, `exec` auth & XTCP (`#708`):** unified `dial_server` and handshake write deadlines (`#5706`), drained inherited `exec` token-source pipes with a 2 s `WaitDelay` (`#5720`), aborted NatHole probe tasks on cancellation with TTL restoration before echo (`#5709`), and bounded XTCP QUIC accept/dial with streamless liveness checks and `open_tunnel` wakeups (`#5748`, `#5710`, `#5713`, `#5714`).
+- **CLI, config bounds & `vnet` (`#710`):** aligned `--dashboard-tls-mode` bool hoisting and TLS override semantics (`#5721`, `#5722`), enforced `int64` bandwidth range and XTCP visitor duration bounds (`#5743`, `#5767`), supported `webServer.tls` and bracketed `[::1]` loopback in `frpc` admin CLI commands (`#5791`), and dropped TUN devices on configure errors (`#5766`).
+- **Client plugins (`#710`):** enabled full-duplex `http_proxy` streaming (draining unread upload bytes on early response close) and allowed `HEAD` requests in `static_file` (`#5780`, `#5682`).
+
 ## v0.72.1 (2026-12-15)
 
 Aligned with upstream Go [`fatedier/frp v0.72.1`](https://github.com/fatedier/frp/releases/tag/v0.72.1), bringing security hardening, `vendor/russh` unvendoring, and the six-batch performance/size release train (`#696`–`#705`).
