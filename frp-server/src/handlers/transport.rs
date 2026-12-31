@@ -1613,22 +1613,22 @@ pub(crate) async fn handle_quic_stream(
     first_frame_deadline: tokio::time::Instant,
     authenticated_stream_limit: usize,
 ) {
+    let first_stream_stopped = first_stream.stopped();
     let mut ctl = frp_core::transport::IoStream::Quic(first_stream);
-
-    // Try V2 magic detection on first stream.
-    // Per-stream independence: each QUIC stream gets its own
-    // V2 detection, matching Go frp's WriteMagicIfV2() per stream.
+    // Per-stream independence: each QUIC stream gets its own V2 detection,
+    // matching Go frp's WriteMagicIfV2() per stream.
     let mut magic = [0u8; 7];
-    let is_v2 =
-        match tokio::time::timeout_at(first_frame_deadline, ctl.read_exact(&mut magic)).await {
-            Ok(Ok(_)) => is_v2_magic(&magic),
-            Ok(Err(_)) => false,
-            Err(_) => {
-                tracing::warn!("QUIC control stream timed out before protocol magic");
-                conn.close(b"control stream timeout");
-                return;
-            }
-        };
+    let Some(is_v2) = read_quic_magic(
+        &mut ctl,
+        &mut magic,
+        &conn,
+        first_frame_deadline,
+        &state.shutdown_token,
+    )
+    .await
+    else {
+        return;
+    };
 
     // Post-handshake reads (V2 handshake, first frame, V1 Login) get the
     // 30s POST_HANDSHAKE_READ_TIMEOUT like every other accept path — the
@@ -1646,12 +1646,17 @@ pub(crate) async fn handle_quic_stream(
             {
                 Some((p, crypto)) => (p, crypto),
                 None => {
-                    conn.close(b"control stream error");
+                    conn.close(if state.shutdown_token.is_cancelled() {
+                        b"server shutdown"
+                    } else {
+                        b"control stream error"
+                    });
                     return;
                 }
             };
         let addr: std::net::SocketAddr = conn.remote_address();
-        let (auth_tx, auth_rx) = tokio::sync::oneshot::channel();
+        let (auth_tx, mut auth_rx) = tokio::sync::oneshot::channel();
+        let session_close = CancellationToken::new();
         let control = crate::handlers::dispatch_v2_message_with_auth_signal(
             ctl,
             msg_payload,
@@ -1661,49 +1666,41 @@ pub(crate) async fn handle_quic_stream(
             None,
             crypto_ctx,
             auth_tx,
+            session_close.clone(),
         );
-        tokio::pin!(control);
-        tokio::select! {
-            biased;
-            _ = &mut control => {}
-            auth = auth_rx => {
-                if auth.is_err() {
-                    control.await;
-                    conn.close(b"login failed");
-                    return;
-                }
-                conn.set_max_concurrent_bi_streams(
-                    authenticated_stream_limit.min(u32::MAX as usize) as u32,
-                );
-                // Raise the pre-auth connection receive window (2 MiB,
-                // PREAUTH_CONNECTION_RECEIVE_WINDOW) to quinn's open default
-                // (VarInt::MAX) — the per-stream 6 MiB windows now apply in
-                // full. Unauthenticated conns never reach this arm.
-                conn.set_receive_window(u64::MAX);
-                let cancel = spawn_quic_drain(
-                    conn,
-                    Arc::clone(&state),
-                    "V2",
-                    authenticated_stream_limit,
-                );
-                control.await;
-                cancel.cancel();
-            }
-        }
+        drive_quic_control_session(
+            control,
+            &mut auth_rx,
+            session_close,
+            first_stream_stopped,
+            conn,
+            state,
+            "V2",
+            authenticated_stream_limit,
+        )
+        .await;
     } else {
         // --- V1 fallback ---
         let mut ctl = frp_core::transport::IoStream::BufferedRead(magic.to_vec(), 0, Box::new(ctl));
 
-        match tokio::time::timeout_at(post_deadline, frp_core::protocol::read_msg_v1(&mut ctl))
-            .await
+        match await_quic_preauth(
+            frp_core::protocol::read_msg_v1(&mut ctl),
+            post_deadline,
+            &state.shutdown_token,
+        )
+        .await
         {
-            Err(_) => {
+            Err(QuicPreauthError::TimedOut) => {
                 tracing::warn!("QUIC V1 control stream timed out before Login");
                 conn.close(b"control stream timeout");
             }
+            Err(QuicPreauthError::Cancelled) => {
+                conn.close(b"server shutdown");
+            }
             Ok(result) => match result {
                 Ok(frp_core::msg::FrpMessage::Login(login)) => {
-                    let (auth_tx, auth_rx) = tokio::sync::oneshot::channel();
+                    let (auth_tx, mut auth_rx) = tokio::sync::oneshot::channel();
+                    let session_close = CancellationToken::new();
                     let control = control::handle_control_with_auth_signal(
                         ctl,
                         *login,
@@ -1714,32 +1711,19 @@ pub(crate) async fn handle_quic_stream(
                         None,
                         false,
                         auth_tx,
+                        session_close.clone(),
                     );
-                    tokio::pin!(control);
-                    tokio::select! {
-                        biased;
-                        _ = &mut control => {}
-                        auth = auth_rx => {
-                            if auth.is_err() {
-                                control.await;
-                                conn.close(b"login failed");
-                                return;
-                            }
-                            conn.set_max_concurrent_bi_streams(
-                                authenticated_stream_limit.min(u32::MAX as usize) as u32,
-                            );
-                            // Pre-auth receive cap off, as in the V2 arm above.
-                            conn.set_receive_window(u64::MAX);
-                            let cancel = spawn_quic_drain(
-                                conn,
-                                Arc::clone(&state),
-                                "V1",
-                                authenticated_stream_limit,
-                            );
-                            control.await;
-                            cancel.cancel();
-                        }
-                    }
+                    drive_quic_control_session(
+                        control,
+                        &mut auth_rx,
+                        session_close,
+                        first_stream_stopped,
+                        conn,
+                        state,
+                        "V1",
+                        authenticated_stream_limit,
+                    )
+                    .await;
                 }
                 Ok(frp_core::msg::FrpMessage::NewWorkConn(nwc)) => {
                     crate::handlers::handle_work_conn_inner(ctl, nwc, state, false, None).await;
@@ -1752,6 +1736,113 @@ pub(crate) async fn handle_quic_stream(
                     conn.close(b"control stream error");
                 }
             },
+        }
+    }
+}
+
+#[cfg(feature = "quic")]
+async fn read_quic_magic(
+    ctl: &mut frp_core::transport::IoStream,
+    magic: &mut [u8; 7],
+    conn: &frp_core::quic::QuicConnection,
+    deadline: tokio::time::Instant,
+    cancel: &CancellationToken,
+) -> Option<bool> {
+    match await_quic_preauth(ctl.read_exact(magic), deadline, cancel).await {
+        Ok(Ok(_)) => Some(is_v2_magic(magic)),
+        Ok(Err(_)) => Some(false),
+        Err(QuicPreauthError::TimedOut) => {
+            tracing::warn!("QUIC control stream timed out before protocol magic");
+            conn.close(b"control stream timeout");
+            None
+        }
+        Err(QuicPreauthError::Cancelled) => {
+            conn.close(b"server shutdown");
+            None
+        }
+    }
+}
+
+/// Upper bound waiting for a rejected QUIC peer to ACK `LoginResp` + `FIN`
+/// before closing the connection (Go frp `#5769`). Keeps silent hostile peers
+/// from pinning server tasks indefinitely while letting normal peers receive
+/// the full error frame.
+#[cfg(feature = "quic")]
+pub(crate) const QUIC_LOGIN_REJECT_ACK_TIMEOUT: Duration = Duration::from_millis(500);
+
+#[cfg(feature = "quic")]
+#[allow(clippy::too_many_arguments)]
+async fn drive_quic_control_session<F, S>(
+    control: F,
+    auth_rx: &mut tokio::sync::oneshot::Receiver<()>,
+    session_close: CancellationToken,
+    first_stream_stopped: S,
+    conn: frp_core::quic::QuicConnection,
+    state: Arc<AppState>,
+    tag: &'static str,
+    authenticated_stream_limit: usize,
+) where
+    F: Future<Output = ()>,
+    S: Future,
+{
+    tokio::pin!(control);
+    let (authenticated, control_done) = tokio::select! {
+        biased;
+        _ = &mut control => (auth_rx.try_recv().is_ok(), true),
+        auth = &mut *auth_rx => (auth.is_ok(), false),
+    };
+    if !authenticated {
+        if !control_done {
+            control.await;
+        }
+        // Wait briefly for the peer to ACK the finished LoginResp stream
+        // before CONNECTION_CLOSE discards un-ACKed packets (Go frp #5769).
+        let _ = tokio::time::timeout(QUIC_LOGIN_REJECT_ACK_TIMEOUT, first_stream_stopped).await;
+        conn.close(if state.shutdown_token.is_cancelled() {
+            b"server shutdown"
+        } else {
+            b"login failed"
+        });
+        return;
+    }
+    if control_done {
+        conn.close(if session_close.is_cancelled() {
+            b"control replaced"
+        } else if state.shutdown_token.is_cancelled() {
+            b"server shutdown"
+        } else {
+            b"control closed"
+        });
+        return;
+    }
+    conn.set_max_concurrent_bi_streams(authenticated_stream_limit.min(u32::MAX as usize) as u32);
+    // Raise the pre-auth connection receive window (2 MiB,
+    // PREAUTH_CONNECTION_RECEIVE_WINDOW) to quinn's open default
+    // (VarInt::MAX) — the per-stream 6 MiB windows now apply in
+    // full. Unauthenticated conns never reach this arm.
+    conn.set_receive_window(u64::MAX);
+    let cancel = spawn_quic_drain(
+        conn.clone(),
+        Arc::clone(&state),
+        tag,
+        authenticated_stream_limit,
+    );
+    tokio::select! {
+        biased;
+        _ = session_close.cancelled() => {
+            cancel.cancel();
+            conn.close(b"control replaced");
+            control.await;
+        }
+        _ = &mut control => {
+            cancel.cancel();
+            conn.close(if session_close.is_cancelled() {
+                b"control replaced"
+            } else if state.shutdown_token.is_cancelled() {
+                b"server shutdown"
+            } else {
+                b"control closed"
+            });
         }
     }
 }
@@ -2019,5 +2110,385 @@ mod quic_admission_tests {
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
         assert_eq!(limiter.available_permits(), limit);
+    }
+
+    fn quic_test_state() -> Arc<AppState> {
+        let cfg = frp_core::config::ServerConfig::default();
+        Arc::new(AppState::new(
+            frp_core::auth::AuthConfig::with_token("expected-token"),
+            "127.0.0.1".into(),
+            frp_core::encryption::derive_key("expected-token"),
+            vec![frp_core::config::PortsRange {
+                start: 1,
+                end: u16::MAX,
+                single: 0,
+            }],
+            String::new(),
+            true,
+            30,
+            None,
+            7200,
+            0,
+            0,
+            90,
+            1500,
+            false,
+            None,
+            0,
+            60,
+            10,
+            false,
+            String::new(),
+            Arc::new(crate::plugin::HttpPluginManager::new(Vec::new())),
+            0,
+            0,
+            0,
+            168,
+            true,
+            0,
+            0,
+            frp_core::config::ServerConfigSnapshot::from_config(&cfg),
+        ))
+    }
+
+    fn start_quic_test_server(
+        state: Arc<AppState>,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let tls = frp_core::transport::generate_self_signed_tls_config().unwrap();
+        let listener = frp_core::quic::QuicListener::new_with_tls_config(
+            "127.0.0.1:0".parse().unwrap(),
+            tls,
+            frp_core::quic::QuicTransportParams::default(),
+        )
+        .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = state.shutdown_token.cancelled() => break,
+                    res = listener.accept() => {
+                        let Ok(conn) = res else { break };
+                        let st = Arc::clone(&state);
+                        tokio::spawn(async move {
+                            let Ok(stream) = conn.accept_bi().await else { return };
+                            let deadline = tokio::time::Instant::now() + QUIC_FIRST_FRAME_TIMEOUT;
+                            handle_quic_stream(stream, conn, st, deadline, 64).await;
+                        });
+                    }
+                }
+            }
+        });
+        (addr, handle)
+    }
+
+    fn make_login(token: &str, run_id: &str, client_id: Option<&str>) -> frp_core::msg::Login {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        frp_core::msg::Login {
+            version: Some(frp_core::VERSION.into()),
+            hostname: None,
+            os: None,
+            arch: None,
+            user: Some("alice".into()),
+            run_id: Some(run_id.into()),
+            client_id: client_id.map(Into::into),
+            pool_count: Some(0),
+            timestamp: Some(ts),
+            privilege_key: Some(frp_core::auth::generate_token(token, ts)),
+            metas: None,
+            client_spec: None,
+            multiplexer: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn quic_v1_login_reject_bad_token_delivers_login_resp() {
+        let state = quic_test_state();
+        let (addr, server_task) = start_quic_test_server(Arc::clone(&state));
+        for i in 0..10u32 {
+            let (mut stream, conn) = frp_core::quic::dial_quic_with_params(
+                &addr.to_string(),
+                "localhost",
+                None,
+                None,
+                None,
+                frp_core::quic::QuicTransportParams::default(),
+                Some(2),
+                false,
+                true,
+            )
+            .await
+            .expect("client QUIC dial");
+            let login = frp_core::msg::FrpMessage::Login(Box::new(make_login(
+                "wrong-token",
+                &format!("bad-{i}"),
+                None,
+            )));
+            frp_core::protocol::write_msg_v1(&mut stream, &login)
+                .await
+                .expect("write V1 Login");
+            let resp = tokio::time::timeout(
+                Duration::from_secs(2),
+                frp_core::protocol::read_msg_v1(&mut stream),
+            )
+            .await
+            .expect("read V1 LoginResp timeout")
+            .unwrap_or_else(|e| panic!("attempt {i}: LoginResp lost before QUIC close: {e}"));
+            match resp {
+                frp_core::msg::FrpMessage::LoginResp(lr) => {
+                    let err = lr.error.unwrap_or_default();
+                    assert!(
+                        err.contains("token in login doesn't match") || err.contains("throttled"),
+                        "attempt {i}: unexpected LoginResp error: {err:?}"
+                    );
+                }
+                other => panic!("expected LoginResp, got {other:?}"),
+            }
+            conn.close(b"done");
+        }
+        state.shutdown_token.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(1), server_task).await;
+    }
+
+    #[tokio::test]
+    async fn quic_v1_login_reject_duplicate_client_id_delivers_login_resp() {
+        let state = quic_test_state();
+        let (addr, server_task) = start_quic_test_server(Arc::clone(&state));
+
+        let (mut stream1, conn1) = frp_core::quic::dial_quic_with_params(
+            &addr.to_string(),
+            "localhost",
+            None,
+            None,
+            None,
+            frp_core::quic::QuicTransportParams::default(),
+            Some(2),
+            false,
+            true,
+        )
+        .await
+        .expect("client1 QUIC dial");
+        frp_core::protocol::write_msg_v1(
+            &mut stream1,
+            &frp_core::msg::FrpMessage::Login(Box::new(make_login(
+                "expected-token",
+                "dup-r1",
+                Some("dup-cid"),
+            ))),
+        )
+        .await
+        .unwrap();
+        let resp1 = frp_core::protocol::read_msg_v1(&mut stream1)
+            .await
+            .expect("client1 LoginResp");
+        assert!(matches!(resp1, frp_core::msg::FrpMessage::LoginResp(lr) if lr.error.is_none()));
+
+        for i in 0..5u32 {
+            let (mut stream2, conn2) = frp_core::quic::dial_quic_with_params(
+                &addr.to_string(),
+                "localhost",
+                None,
+                None,
+                None,
+                frp_core::quic::QuicTransportParams::default(),
+                Some(2),
+                false,
+                true,
+            )
+            .await
+            .expect("client2 QUIC dial");
+            frp_core::protocol::write_msg_v1(
+                &mut stream2,
+                &frp_core::msg::FrpMessage::Login(Box::new(make_login(
+                    "expected-token",
+                    &format!("dup-r2-{i}"),
+                    Some("dup-cid"),
+                ))),
+            )
+            .await
+            .unwrap();
+            let resp2 = tokio::time::timeout(
+                Duration::from_secs(2),
+                frp_core::protocol::read_msg_v1(&mut stream2),
+            )
+            .await
+            .expect("read duplicate LoginResp timeout")
+            .unwrap_or_else(|e| {
+                panic!("attempt {i}: duplicate client_id LoginResp lost before QUIC close: {e}")
+            });
+            match resp2 {
+                frp_core::msg::FrpMessage::LoginResp(lr) => {
+                    assert_eq!(lr.error.as_deref(), Some("client already online"));
+                }
+                other => panic!("expected LoginResp, got {other:?}"),
+            }
+            conn2.close(b"done");
+        }
+
+        conn1.close(b"done");
+        state.shutdown_token.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(1), server_task).await;
+    }
+
+    #[tokio::test]
+    async fn quic_v2_login_reject_bad_token_delivers_login_resp() {
+        let state = quic_test_state();
+        let (addr, server_task) = start_quic_test_server(Arc::clone(&state));
+        for i in 0..5u32 {
+            let (stream, conn) = frp_core::quic::dial_quic_with_params(
+                &addr.to_string(),
+                "localhost",
+                None,
+                None,
+                None,
+                frp_core::quic::QuicTransportParams::default(),
+                Some(2),
+                false,
+                true,
+            )
+            .await
+            .expect("client QUIC dial");
+            let mut io = IoStream::Quic(stream);
+            tokio::io::AsyncWriteExt::write_all(&mut io, &frp_core::protocol::V2_MAGIC_BYTES)
+                .await
+                .unwrap();
+            let _crypto =
+                frp_core::v2_handshake::v2_handshake_client(&mut io, "quic", true, false, true)
+                    .await
+                    .expect("V2 handshake");
+            let login = frp_core::msg::FrpMessage::Login(Box::new(make_login(
+                "wrong-token",
+                &format!("v2-bad-{i}"),
+                None,
+            )));
+            io.write_v2_frame(&login).await.expect("write V2 Login");
+            let resp = tokio::time::timeout(Duration::from_secs(2), io.read_v2_frame())
+                .await
+                .expect("read V2 LoginResp timeout")
+                .unwrap_or_else(|e| {
+                    panic!("attempt {i}: V2 LoginResp lost before QUIC close: {e}")
+                });
+            match resp {
+                frp_core::msg::FrpMessage::LoginResp(lr) => {
+                    let err = lr.error.unwrap_or_default();
+                    assert!(
+                        err.contains("token in login doesn't match") || err.contains("throttled"),
+                        "attempt {i}: unexpected V2 LoginResp error: {err:?}"
+                    );
+                }
+                other => panic!("expected V2 LoginResp, got {other:?}"),
+            }
+            conn.close(b"done");
+        }
+        state.shutdown_token.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(1), server_task).await;
+    }
+
+    #[tokio::test]
+    async fn quic_same_run_id_replacement_closes_old_connection() {
+        let state = quic_test_state();
+        let (addr, server_task) = start_quic_test_server(Arc::clone(&state));
+
+        let (mut stream1, conn1) = frp_core::quic::dial_quic_with_params(
+            &addr.to_string(),
+            "localhost",
+            None,
+            None,
+            None,
+            frp_core::quic::QuicTransportParams::default(),
+            Some(2),
+            false,
+            true,
+        )
+        .await
+        .expect("client1 QUIC dial");
+        frp_core::protocol::write_msg_v1(
+            &mut stream1,
+            &frp_core::msg::FrpMessage::Login(Box::new(make_login(
+                "expected-token",
+                "replace-r1",
+                None,
+            ))),
+        )
+        .await
+        .unwrap();
+        let resp1 = frp_core::protocol::read_msg_v1(&mut stream1)
+            .await
+            .expect("client1 LoginResp");
+        assert!(matches!(resp1, frp_core::msg::FrpMessage::LoginResp(lr) if lr.error.is_none()));
+
+        let (mut stream2, conn2) = frp_core::quic::dial_quic_with_params(
+            &addr.to_string(),
+            "localhost",
+            None,
+            None,
+            None,
+            frp_core::quic::QuicTransportParams::default(),
+            Some(2),
+            false,
+            true,
+        )
+        .await
+        .expect("client2 QUIC dial");
+        frp_core::protocol::write_msg_v1(
+            &mut stream2,
+            &frp_core::msg::FrpMessage::Login(Box::new(make_login(
+                "expected-token",
+                "replace-r1",
+                None,
+            ))),
+        )
+        .await
+        .unwrap();
+        let resp2 = frp_core::protocol::read_msg_v1(&mut stream2)
+            .await
+            .expect("client2 LoginResp");
+        assert!(matches!(resp2, frp_core::msg::FrpMessage::LoginResp(lr) if lr.error.is_none()));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !conn1.is_closed() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("superseded QUIC connection must be closed promptly");
+        let reason = conn1.close_reason().unwrap_or_default();
+        assert!(
+            reason.contains("control replaced"),
+            "expected close reason containing 'control replaced', got: {reason:?}"
+        );
+
+        assert!(
+            !conn2.is_closed(),
+            "replacement QUIC connection must stay open"
+        );
+        conn2.close(b"done");
+        state.shutdown_token.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(1), server_task).await;
+    }
+
+    #[tokio::test]
+    async fn quic_listener_close_closes_endpoint() {
+        let tls = frp_core::transport::generate_self_signed_tls_config().unwrap();
+        let listener = Arc::new(
+            frp_core::quic::QuicListener::new_with_tls_config(
+                "127.0.0.1:0".parse().unwrap(),
+                tls,
+                frp_core::quic::QuicTransportParams::default(),
+            )
+            .unwrap(),
+        );
+        let accepter = Arc::clone(&listener);
+        let accept_task = tokio::spawn(async move { accepter.accept().await });
+        tokio::task::yield_now().await;
+        listener.close(b"server shutdown");
+        let err = tokio::time::timeout(Duration::from_secs(1), accept_task)
+            .await
+            .expect("listener.close must unblock accept promptly")
+            .expect("accept task join");
+        assert!(err.is_err(), "closed listener accept must return Err");
     }
 }

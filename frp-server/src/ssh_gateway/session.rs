@@ -292,8 +292,8 @@ pub struct SshSession {
     proxy_resp_rx: Option<mpsc::Receiver<NewProxyResp>>,
     /// Server auth token for password authentication.
     server_token: String,
-    /// Allowed public keys (loaded from authorized_keys file).
-    authorized_keys: Vec<russh::keys::PublicKey>,
+    /// Live cache of allowed public keys (loaded from authorized_keys file).
+    authorized_keys: Arc<super::keys::AuthorizedKeysCache>,
     /// Shared server state (proxy manager, used_ports, etc.).
     pub(super) state: std::sync::Arc<AppState>,
     /// Set to true by auth_succeeded.
@@ -340,9 +340,9 @@ impl Drop for SshSession {
 
 impl SshSession {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    pub(super) fn new(
         server_token: String,
-        authorized_keys: Vec<russh::keys::PublicKey>,
+        authorized_keys: Arc<super::keys::AuthorizedKeysCache>,
         state: std::sync::Arc<AppState>,
         peer_addr: std::net::SocketAddr,
         auth_complete_tx: tokio::sync::watch::Sender<bool>,
@@ -393,16 +393,24 @@ impl SshSession {
     ///
     /// Returns `Auth::Reject` offering the password method for an unknown
     /// key; the caller never consumes a login-throttle slot here.
+    #[cfg(test)]
     pub(super) fn authorize_pubkey(&self, public_key: &russh::keys::PublicKey) -> Auth {
-        if self.authorized_keys.iter().any(|k| k == public_key) {
-            tracing::debug!("SSH public key auth accepted");
-            Auth::Accept
-        } else {
-            tracing::debug!("SSH public key auth rejected, fall through to password");
-            Auth::Reject {
-                proceed_with_methods: Some(MethodSet::from(&[MethodKind::Password][..])),
-                partial_success: false,
-            }
+        authorize_pubkey_in_cache(&self.authorized_keys, public_key)
+    }
+}
+
+fn authorize_pubkey_in_cache(
+    cache: &super::keys::AuthorizedKeysCache,
+    public_key: &russh::keys::PublicKey,
+) -> Auth {
+    if cache.contains(public_key) {
+        tracing::debug!("SSH public key auth accepted");
+        Auth::Accept
+    } else {
+        tracing::debug!("SSH public key auth rejected, fall through to password");
+        Auth::Reject {
+            proceed_with_methods: Some(MethodSet::from(&[MethodKind::Password][..])),
+            partial_success: false,
         }
     }
 }
@@ -499,9 +507,21 @@ impl Handler for SshSession {
     ) -> Result<Auth, Self::Error> {
         // russh 0.63+ hands the handler the *verified* key (the client already
         // proved possession of the private half) instead of the raw offer;
-        // the allow-list decision itself is unchanged and lives in
-        // `authorize_pubkey`, which the D5 unit test can call directly.
-        Ok(self.authorize_pubkey(key.public_key))
+        // offload the fstat/read cache check onto the blocking pool so a slow
+        // filesystem never stalls a Tokio worker thread.
+        let cache = self.authorized_keys.clone();
+        let pubkey = key.public_key.clone();
+        let auth =
+            tokio::task::spawn_blocking(move || authorize_pubkey_in_cache(&cache, &pubkey))
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "SSH gateway: authorized_keys check task failed (fail-closed)");
+                    Auth::Reject {
+                        proceed_with_methods: Some(MethodSet::from(&[MethodKind::Password][..])),
+                        partial_success: false,
+                    }
+                });
+        Ok(auth)
     }
 
     async fn auth_none(&mut self, _user: &str) -> Result<Auth, Self::Error> {
@@ -514,8 +534,9 @@ impl Handler for SshSession {
         //
         // Go compat note: Go frp's gateway.go:74 does NoClientAuth when
         // authorizedKeysFile is empty *and* no password auth is configured.
-        // Our equivalent: both fields empty.
-        if self.authorized_keys.is_empty() && self.server_token.is_empty() {
+        // Our equivalent: both fields empty (a configured authorized_keys_file
+        // stays fail-closed even if the file is later emptied or removed).
+        if !self.authorized_keys.is_configured() && self.server_token.is_empty() {
             Ok(Auth::Accept)
         } else {
             Ok(Auth::Reject {

@@ -188,12 +188,11 @@ async fn send_login_error(
     // Go frp compat: reject-path LoginResp writes carry the same 5-second
     // deadline as the success path (audit H4). This helper is the single
     // choke point for every reject path, so the deadline covers them all.
+    // Finish/shutdown the stream right after writing LoginResp so QUIC
+    // transmits FIN and lets handle_quic_stream wait for peer ACK before
+    // emitting CONNECTION_CLOSE (Go frp #5769).
     // The error frame is best-effort — on timeout the stream drops with it.
-    let _ = tokio::time::timeout(
-        Duration::from_secs(5),
-        write_ctl_msg(&mut writer, &resp, v2),
-    )
-    .await;
+    write_login_error_and_shutdown(&mut writer, &resp, v2).await;
 }
 
 /// Go `unicode.IsPrint` parity for run_id validation (Go name.go
@@ -251,7 +250,7 @@ fn is_printable_run_id_char(c: char) -> bool {
 /// source — see `AppState::login_throttle` docs in state.rs).
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-pub(crate) async fn authenticate(
+pub(crate) async fn authenticate_inner(
     stream: Box<dyn frp_core::cipher_stream::AsyncReadWriteUnpin>,
     login: &msg::Login,
     state: Arc<AppState>,
@@ -261,6 +260,7 @@ pub(crate) async fn authenticate(
     crypto_ctx: Option<frp_core::v2_handshake::CryptoContext>,
     internal: bool,
     mut auth_success: Option<oneshot::Sender<()>>,
+    session_close: Option<tokio_util::sync::CancellationToken>,
     throttle_keyed: bool,
 ) -> Result<
     (
@@ -636,6 +636,9 @@ pub(crate) async fn authenticate(
             if let Some(mux) = &old_ctl.mux_shutdown {
                 mux.close();
             }
+            if let Some(sc) = &old_ctl.session_close {
+                sc.cancel();
+            }
             old_ctl.ctl_cancel.cancel();
             let (tx, rx) = oneshot::channel();
             match old_ctl.tx.try_send(InternalMsg::Shutdown { done: tx }) {
@@ -740,6 +743,7 @@ pub(crate) async fn authenticate(
             superseded: superseded.clone(),
             ctl_cancel: ctl_cancel.clone(),
             mux_shutdown: incoming.as_ref().map(|streams| streams.shutdown_handle()),
+            session_close,
         },
     );
 
@@ -821,14 +825,10 @@ pub(crate) async fn authenticate(
             error: Some("client already online".into()),
             server_additional_auth_scopes: None,
         });
-        // Go frp compat: same 5-second deadline as the success-path
-        // LoginResp write (audit H4) — a wedged client must not pin this
-        // login task + fd + semaphore permit while it holds run_mu.
-        let _ = tokio::time::timeout(
-            Duration::from_secs(5),
-            write_ctl_msg(&mut stream, &resp, v2),
-        )
-        .await;
+        // Same 5-second deadline as the success-path LoginResp write (audit H4)
+        // plus graceful shutdown so QUIC delivers LoginResp before
+        // CONNECTION_CLOSE (Go frp #5769).
+        write_login_error_and_shutdown(&mut stream, &resp, v2).await;
         // Sweep-free unregister. NOTE: on THIS path a full sweep would be
         // vacuous anyway — register_with_control_id only reports conflict
         // when the existing entry's run_id DIFFERS (registry.rs), and the
@@ -1199,6 +1199,65 @@ where
     tokio::time::timeout(super::CTL_WRITE_TIMEOUT, write)
         .await
         .unwrap_or_else(|_| Err(frp_core::Error::Protocol("control write timed out".into())))
+}
+
+/// Write a reject-path `LoginResp` and gracefully shut down the write half
+/// within 5 seconds so QUIC queues `FIN` and callers can wait for peer ACK
+/// before sending `CONNECTION_CLOSE` (Go frp `#5769`).
+async fn write_login_error_and_shutdown<W>(writer: &mut W, resp: &FrpMessage, v2: bool)
+where
+    W: AsyncWrite + Unpin,
+{
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        if write_ctl_msg(writer, resp, v2).await.is_ok() {
+            let _ = writer.shutdown().await;
+        }
+    })
+    .await;
+}
+
+/// Compatibility wrapper around [`authenticate_inner`] without a transport
+/// session-close token.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn authenticate(
+    stream: Box<dyn frp_core::cipher_stream::AsyncReadWriteUnpin>,
+    login: &msg::Login,
+    state: Arc<AppState>,
+    peer: Option<SocketAddr>,
+    incoming: Option<IncomingStreams>,
+    v2: bool,
+    crypto_ctx: Option<frp_core::v2_handshake::CryptoContext>,
+    internal: bool,
+    auth_success: Option<oneshot::Sender<()>>,
+    throttle_keyed: bool,
+) -> Result<
+    (
+        ControlContext,
+        ControlState,
+        mpsc::Sender<InternalMsg>,
+        mpsc::Receiver<InternalMsg>,
+        Box<dyn AsyncRead + Unpin + Send>,
+        Box<dyn AsyncWrite + Unpin + Send>,
+        Option<IncomingStreams>,
+        Arc<AtomicU64>,
+    ),
+    (),
+> {
+    authenticate_inner(
+        stream,
+        login,
+        state,
+        peer,
+        incoming,
+        v2,
+        crypto_ctx,
+        internal,
+        auth_success,
+        None,
+        throttle_keyed,
+    )
+    .await
 }
 
 #[cfg(test)]

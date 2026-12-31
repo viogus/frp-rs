@@ -85,6 +85,7 @@ async fn insert_control(state: &Arc<AppState>, run_id: &str) -> mpsc::Receiver<I
         ControlTx {
             tx,
             mux_shutdown: None,
+            session_close: None,
             client_addr: None,
             login_time: Instant::now(),
             login_time_unix: 0,
@@ -1229,6 +1230,7 @@ async fn stale_control_reaper_cancels_ctl_cancel_for_dead_session_only() {
         ControlTx {
             tx: dead_tx,
             mux_shutdown: None,
+            session_close: None,
             client_addr: None,
             login_time: Instant::now(),
             login_time_unix: 0,
@@ -1251,6 +1253,7 @@ async fn stale_control_reaper_cancels_ctl_cancel_for_dead_session_only() {
         ControlTx {
             tx: live_tx,
             mux_shutdown: None,
+            session_close: None,
             client_addr: None,
             login_time: Instant::now(),
             login_time_unix: 0,
@@ -1344,6 +1347,7 @@ async fn stale_control_reaper_emits_close_proxy_plugin_for_removed_proxies() {
         ControlTx {
             tx: dead_tx,
             mux_shutdown: None,
+            session_close: None,
             client_addr: None,
             login_time: Instant::now(),
             login_time_unix: 0,

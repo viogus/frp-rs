@@ -1498,6 +1498,7 @@ mod vnet_route_tests {
             ControlTx {
                 tx,
                 mux_shutdown: None,
+                session_close: None,
                 client_addr: None,
                 login_time: StdInstant::now(),
                 login_time_unix: 0,
