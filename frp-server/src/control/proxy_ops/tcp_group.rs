@@ -174,14 +174,11 @@ pub(super) async fn tcp_group_listener(
                         }
                     }
                     Err(e) => {
-                        tracing::error!(
-                            port = %port,
-                            group = %group_name,
-                            error = %e,
-                            "TCP group '{}' accept error on port {}: {}",
-                            group_name, port, e,
-                        );
-                        break;
+                        let label = format!("TCP group '{}' (port {})", group_name, port);
+                        if !crate::vhost::warn_and_backoff_cancel(&label, &e, &cancel_token).await {
+                            break;
+                        }
+                        continue;
                     }
                 }
             }
@@ -235,7 +232,7 @@ pub(super) async fn handle_tcp_group_member_registration(
     // (audit-fix: residual port-mark leak on barrier-timeout supersession).
     let replaced = match state
         .proxy_manager
-        .register_or_replace(run_id.to_string(), info.clone())
+        .register_or_replace_with_metrics(run_id.to_string(), info.clone(), &state.proxy_metrics)
         .await
     {
         Ok(r) => r,

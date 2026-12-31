@@ -62,11 +62,12 @@ def handle(conn):
             port_s = str(url.port or 80)
             log(f"FORWARD {parts[0]} {host}:{port_s}{url.path}")
             upstream = socket.create_connection((host, int(port_s)), timeout=10)
-            # read any request body after the header block (loop until the
-            # full Content-Length is consumed — a single recv may return a
-            # partial body)
-            body = b""
-            for line in request.split(b"\r\n")[1:]:
+            # read any request body after the header block (seed from bytes
+            # already buffered after \r\n\r\n, then loop until the full
+            # Content-Length is consumed — a single recv may return a partial
+            # body or coalesce headers and body)
+            header_part, _, body = request.partition(b"\r\n\r\n")
+            for line in header_part.split(b"\r\n")[1:]:
                 if line.lower().startswith(b"content-length:"):
                     try:
                         want = int(line.split(b":")[1].strip())
@@ -82,7 +83,8 @@ def handle(conn):
                         body = b""
                     break
             new_line = f"{parts[0]} {url.path or '/'}{('?' + url.query) if url.query else ''} HTTP/1.1".encode()
-            forwarded = new_line + b"\r\n" + request.split(b"\r\n", 1)[1] + body
+            _, sep, raw_headers = header_part.partition(b"\r\n")
+            forwarded = new_line + (b"\r\n" + raw_headers if sep else b"") + b"\r\n\r\n" + body
             upstream.sendall(forwarded)
             pipe(upstream, conn)
         else:

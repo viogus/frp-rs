@@ -55,6 +55,7 @@ async fn insert_control_rx(
         crate::state::ControlTx {
             tx,
             mux_shutdown: None,
+            session_close: None,
             client_addr: None,
             login_time: std::time::Instant::now(),
             login_time_unix: 0,
@@ -170,7 +171,6 @@ async fn stale_failure_cannot_unregister_superseding_control() {
 /// a no-op regardless of interleaving. (This test exercises the atomic
 /// remove_if gate; the generation-exact user record itself is covered by
 /// `remove_user_is_generation_exact` in plugin/http.rs.)
-///
 /// Needs `http-proxy`: the test seeds `plugin_manager.record_login_user`
 /// and asserts `plugin_manager.user_info` is `Some`, but the
 /// `#[cfg(not(feature = "http-proxy"))]` stub at

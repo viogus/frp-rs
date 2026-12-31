@@ -298,7 +298,7 @@ impl axum::serve::Listener for NoDelayListener {
             let (stream, addr) = match self.inner.accept().await {
                 Ok(conn) => conn,
                 Err(e) => {
-                    tracing::warn!(error = %e, "dashboard listener accept error: {}", e);
+                    crate::vhost::warn_and_backoff_no_cancel("dashboard listener", &e).await;
                     continue;
                 }
             };

@@ -284,39 +284,39 @@ impl TcpMuxManager {
         };
 
         let tables = self.snapshot();
-        // Exact user bucket, then the "" (all-users) fallback — Go
+        // Exact user bucket, then "" (all-users) fallback — Go
         // getExactOrAllUsersLocked. A route registered with a
-        // route_by_http_user only matches requests carrying that exact
-        // Proxy-Authorization username.
-        let try_buckets =
-            |user_map: &HashMap<String, Arc<TcpMuxRoute>>| -> Option<Arc<TcpMuxRoute>> {
-                user_map
-                    .get(http_user)
-                    .or_else(|| user_map.get(""))
-                    .cloned()
-            };
+        // route_by_http_user only matches that username.
+        let try_buckets = |m: &HashMap<String, Arc<TcpMuxRoute>>| -> Option<Arc<TcpMuxRoute>> {
+            m.get(http_user).or_else(|| m.get("")).cloned()
+        };
         // 1. Exact match
-        if let Some(user_map) = tables.routes.get(host_key) {
-            if let Some(route) = try_buckets(user_map) {
-                return Some(route);
-            }
+        if let Some(route) = tables.routes.get(host_key).and_then(try_buckets) {
+            return Some(route);
         }
-        // 2. Replace the leftmost label with "*" progressively. Only for
-        //    hosts with >=3 labels (Go's `for len(hostSplit) >= 3` —
-        //    prevents `*.com` from matching `example.com`). Each iteration
-        //    allocates a joined host string, so skip the walk entirely when
-        //    no `*.` route is registered (the common case).
+        // 2. Replace the leftmost label with "*" progressively for hosts
+        //    with >=3 labels (Go's `for len(hostSplit) >= 3` — prevents
+        //    `*.com` from matching `example.com`). Skip the walk when no
+        //    `*.` route is registered, and reuse a single scratch buffer
+        //    (zero allocation for <3 labels) instead of `split().collect()`
+        //    and `join(".")` on every step (Go frp #5773).
         if tables.wildcard_count > 0 {
-            let mut parts: Vec<&str> = host_key.split('.').collect();
-            while parts.len() > 2 {
-                parts[0] = "*";
-                let wildcard_host = parts.join(".");
-                if let Some(user_map) = tables.routes.get(&wildcard_host) {
-                    if let Some(route) = try_buckets(user_map) {
-                        return Some(route);
-                    }
+            let mut suffix = host_key;
+            let mut scratch = String::new();
+            while let Some((_, rest)) = suffix.split_once('.') {
+                if !rest.contains('.') {
+                    break;
                 }
-                parts.remove(0);
+                if scratch.is_empty() {
+                    scratch.reserve(rest.len() + 2);
+                }
+                scratch.clear();
+                scratch.push_str("*.");
+                scratch.push_str(rest);
+                if let Some(r) = tables.routes.get(&scratch).and_then(try_buckets) {
+                    return Some(r);
+                }
+                suffix = rest;
             }
         }
         // 3. Catch-all "*"
@@ -340,8 +340,8 @@ pub async fn run_tcpmux_listener(
 
     loop {
         tokio::select! {
-            result = listener.accept() => {
-                let (mut stream, peer) = result?;
+            res = crate::vhost::accept_tcp(&listener, "TCPMux HTTP CONNECT", &shutdown_token) => {
+                let Some((mut stream, peer)) = res else { break; };
         let permit = state
             .conn_semaphore
             .as_ref()
@@ -1807,6 +1807,77 @@ mod tests {
         assert!(mgr.lookup("example.com", "").await.is_none());
         // Unrelated suffixes stay misses.
         assert!(mgr.lookup("a.example.net", "").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_tcpmux_lookup_wildcard_multilevel_and_malformed_dots() {
+        let mgr = TcpMuxManager::new();
+        for (name, domain) in [
+            ("w1", "*.b.c.example.com"),
+            ("w2", "*.c.example.com"),
+            ("w3", "*.example.com"),
+            ("wt", "*.com"),
+        ] {
+            mgr.register(name, &[domain.into()], "run-1", "", "", "", &[], "")
+                .await
+                .expect("wildcard registration must succeed");
+        }
+
+        assert_eq!(
+            mgr.lookup("a.b.c.example.com", "")
+                .await
+                .map(|r| r.proxy_name.clone()),
+            Some("w1".to_string())
+        );
+        assert_eq!(
+            mgr.lookup("a.b.c.example.com.", "")
+                .await
+                .map(|r| r.proxy_name.clone()),
+            Some("w1".to_string())
+        );
+        mgr.unregister("w1").await;
+        assert_eq!(
+            mgr.lookup("a.b.c.example.com", "")
+                .await
+                .map(|r| r.proxy_name.clone()),
+            Some("w2".to_string())
+        );
+        mgr.unregister("w2").await;
+        assert_eq!(
+            mgr.lookup("a.b.c.example.com", "")
+                .await
+                .map(|r| r.proxy_name.clone()),
+            Some("w3".to_string())
+        );
+        // Leading dot produces 3 split labels ["", "example", "com"] -> matches "*.example.com".
+        assert_eq!(
+            mgr.lookup(".example.com", "")
+                .await
+                .map(|r| r.proxy_name.clone()),
+            Some("w3".to_string())
+        );
+        mgr.unregister("w3").await;
+        assert!(mgr.lookup("a.b.c.example.com", "").await.is_none());
+        assert!(mgr.lookup("example.com", "").await.is_none());
+        assert!(mgr.lookup("localhost", "").await.is_none());
+
+        // Malformed trailing dots: normalize strips exactly one trailing dot.
+        // "*.b.." normalizes to "*.b." and "*..." normalizes to "*..".
+        mgr.register("w_trail", &["*.b..".into()], "run-1", "", "", "", &[], "")
+            .await
+            .expect("register *.b..");
+        mgr.register("w_dots", &["*...".into()], "run-1", "", "", "", &[], "")
+            .await
+            .expect("register *...");
+        assert!(mgr.lookup("a.b.", "").await.is_none());
+        assert_eq!(
+            mgr.lookup("a.b..", "").await.map(|r| r.proxy_name.clone()),
+            Some("w_trail".to_string())
+        );
+        assert_eq!(
+            mgr.lookup("...", "").await.map(|r| r.proxy_name.clone()),
+            Some("w_dots".to_string())
+        );
     }
 
     /// Go frp v0.71.0 compat (RouteConfig.RouteByHTTPUser +

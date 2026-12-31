@@ -22,7 +22,9 @@ mod keys;
 use frame::exec_request_log_summary;
 use frame::{build_v1_frame_from_args, log_exec_request};
 mod stream;
-use keys::{load_or_generate_host_key, parse_authorized_keys};
+#[cfg(test)]
+use keys::parse_authorized_keys;
+use keys::{load_or_generate_host_key, AuthorizedKeysCache};
 mod virtual_control;
 use args::{parse_ssh_args, ssh_gateway_usage, ParsedProxyArgs};
 #[cfg(test)]
@@ -127,7 +129,7 @@ pub struct SshListener {
     server_token: String,
     state: std::sync::Arc<AppState>,
     host_key: russh::keys::PrivateKey,
-    authorized_keys: Vec<russh::keys::PublicKey>,
+    authorized_keys: Arc<AuthorizedKeysCache>,
     auth_deadline: std::time::Duration,
     /// Authenticated-session idle timeout in seconds. 0 = disabled (default,
     /// Go frp parity — Go has no SSH idle timeout). Wired from
@@ -152,18 +154,8 @@ impl SshListener {
         )
         .await?;
 
-        let authorized_keys = if !ssh_cfg.authorized_keys_file.is_empty() {
-            let path = std::path::Path::new(&ssh_cfg.authorized_keys_file);
-            if path.exists() {
-                std::fs::read_to_string(path)
-                    .map(|s| parse_authorized_keys(&s))
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        };
+        let authorized_keys = Arc::new(AuthorizedKeysCache::new(&ssh_cfg.authorized_keys_file));
+        let initial_keys = authorized_keys.load();
 
         // SECURITY: when neither authorized_keys nor server_token is
         // configured, auth_none accepts every connection (Go frp NoClientAuth
@@ -171,16 +163,22 @@ impl SshListener {
         // operator explicitly opts in with `allowNoneAuth = true`. A gateway
         // that silently accepts every SSH client and lets it register proxies
         // (ports/domains) must never come up by accident.
-        if authorized_keys.is_empty() && server_token.is_empty() {
+        if initial_keys.is_empty() && server_token.is_empty() {
             if !ssh_cfg.allow_none_auth {
                 return Err(
                     "SSH gateway: no authorized_keys and no server_token configured — refusing to start with unauthenticated access. Configure ssh_tunnel_gateway.authorized_keys_file / server token, or set ssh_tunnel_gateway.allowNoneAuth = true to explicitly allow unauthenticated connections on a trusted network."
                         .into(),
                 );
             }
-            tracing::warn!(
-                "SSH gateway: no authorized_keys and no server_token configured — ANY SSH client can connect without authentication and register proxies (allowNoneAuth = true)"
-            );
+            if authorized_keys.is_configured() {
+                tracing::warn!(
+                    "SSH gateway: authorized_keys_file is configured with 0 loaded keys and no server_token — none auth remains disabled (fail-closed) until valid keys are loaded (allowNoneAuth = true)"
+                );
+            } else {
+                tracing::warn!(
+                    "SSH gateway: no authorized_keys and no server_token configured — ANY SSH client can connect without authentication and register proxies (allowNoneAuth = true)"
+                );
+            }
         }
 
         Ok(Some(Self {
@@ -238,11 +236,18 @@ impl SshListener {
                 accepted = listener.accept() => match accepted {
                     Ok(conn) => conn,
                     Err(e) => {
-                        // Accept error classification unchanged: log and retry;
-                        // only cancellation (above) ends the loop. `biased;`
-                        // does not change this: the token arm is terminal, this
-                        // arm still `continue`s on any accept error.
-                        tracing::error!(error = %e, "SSH accept error: {}", e);
+                        // Log transient accept errors and back off 50ms
+                        // (interruptible by shutdown); only cancellation ends
+                        // the loop.
+                        if !crate::vhost::warn_and_backoff_cancel(
+                            "SSH",
+                            &e,
+                            &self.state.shutdown_token,
+                        )
+                        .await
+                        {
+                            return Ok(());
+                        }
                         continue;
                     }
                 },

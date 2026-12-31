@@ -532,10 +532,11 @@ pub async fn handle_control_with_auth_signal<S>(
     crypto_ctx: Option<frp_core::v2_handshake::CryptoContext>,
     internal: bool,
     auth_success: tokio::sync::oneshot::Sender<()>,
+    session_close: tokio_util::sync::CancellationToken,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    handle_control_inner(
+    handle_control_inner_with_session_close(
         stream,
         login,
         state,
@@ -545,6 +546,7 @@ pub async fn handle_control_with_auth_signal<S>(
         crypto_ctx,
         internal,
         Some(auth_success),
+        Some(session_close),
         true,
     )
     .await;
@@ -569,13 +571,45 @@ pub(crate) async fn handle_control_inner<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    handle_control_inner_with_session_close(
+        stream,
+        login,
+        state,
+        peer,
+        incoming,
+        v2,
+        crypto_ctx,
+        internal,
+        auth_success,
+        None,
+        throttle_keyed,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_control_inner_with_session_close<S>(
+    stream: S,
+    login: msg::Login,
+    state: Arc<AppState>,
+    peer: Option<SocketAddr>,
+    incoming: Option<IncomingStreams>,
+    v2: bool,
+    crypto_ctx: Option<frp_core::v2_handshake::CryptoContext>,
+    internal: bool,
+    auth_success: Option<tokio::sync::oneshot::Sender<()>>,
+    session_close: Option<tokio_util::sync::CancellationToken>,
+    throttle_keyed: bool,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     info!(peer = ?peer, "New control connection from {:?}", peer);
     // Box stream to erase type — authenticate is type-erased to avoid
     // monomorphization (saves ~30KB per copy in release binary).
     let stream: Box<dyn frp_core::cipher_stream::AsyncReadWriteUnpin> = Box::new(stream);
     // 1. Authenticate and set up per-client state (login.rs)
     let (mut ctx, mut ctl, _internal_tx, mut internal_rx, reader, writer, mut incoming, raw) =
-        match login::authenticate(
+        match login::authenticate_inner(
             stream,
             &login,
             state,
@@ -585,6 +619,7 @@ pub(crate) async fn handle_control_inner<S>(
             crypto_ctx,
             internal,
             auth_success,
+            session_close,
             throttle_keyed,
         )
         .await

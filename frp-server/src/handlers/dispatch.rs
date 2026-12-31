@@ -1029,8 +1029,9 @@ pub(crate) async fn dispatch_v2_message_with_auth_signal(
     visitor_addr: Option<String>,
     crypto_ctx: Option<frp_core::v2_handshake::CryptoContext>,
     auth_success: tokio::sync::oneshot::Sender<()>,
+    session_close: tokio_util::sync::CancellationToken,
 ) {
-    dispatch_v2_message_inner(
+    dispatch_v2_message_inner_with_session_close(
         io,
         payload,
         state,
@@ -1039,6 +1040,7 @@ pub(crate) async fn dispatch_v2_message_with_auth_signal(
         visitor_addr,
         crypto_ctx,
         Some(auth_success),
+        Some(session_close),
         true,
     )
     .await;
@@ -1060,6 +1062,34 @@ pub(crate) async fn dispatch_v2_message_inner(
     auth_success: Option<tokio::sync::oneshot::Sender<()>>,
     throttle_keyed: bool,
 ) {
+    dispatch_v2_message_inner_with_session_close(
+        io,
+        payload,
+        state,
+        addr,
+        incoming,
+        visitor_addr,
+        crypto_ctx,
+        auth_success,
+        None,
+        throttle_keyed,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_v2_message_inner_with_session_close(
+    io: IoStream,
+    payload: Vec<u8>,
+    state: std::sync::Arc<AppState>,
+    addr: std::net::SocketAddr,
+    incoming: Option<frp_core::mux::IncomingStreams>,
+    visitor_addr: Option<String>,
+    crypto_ctx: Option<frp_core::v2_handshake::CryptoContext>,
+    auth_success: Option<tokio::sync::oneshot::Sender<()>>,
+    session_close: Option<tokio_util::sync::CancellationToken>,
+    throttle_keyed: bool,
+) {
     if payload.len() < 2 {
         warn!(addr = %addr, "V2 message payload too short from {}", addr);
         return;
@@ -1078,7 +1108,7 @@ pub(crate) async fn dispatch_v2_message_inner(
             // WS/QUIC) pass true; KCP-sourced logins call *_inner directly
             // with false (spoofable UDP source — see
             // `AppState::login_throttle` docs in state.rs).
-            control::handle_control_inner(
+            control::handle_control_inner_with_session_close(
                 io,
                 *login,
                 state,
@@ -1088,6 +1118,7 @@ pub(crate) async fn dispatch_v2_message_inner(
                 crypto_ctx,
                 false,
                 auth_success,
+                session_close,
                 throttle_keyed,
             )
             .await;
@@ -1487,6 +1518,7 @@ mod nat_hole_visitor_bounded_send_tests {
             crate::state::ControlTx {
                 tx: ctl_tx.clone(),
                 mux_shutdown: None,
+                session_close: None,
                 client_addr: None,
                 login_time: std::time::Instant::now(),
                 login_time_unix: 0,

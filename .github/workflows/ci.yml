@@ -1096,9 +1096,9 @@ jobs:
           log=/tmp/frp-docs-go-column.$$.log
           status=0
           guard_file=scripts/tests/docs-go-column.sh
-          guard_pin=76c880fb7bb88b4f7080981ba3f746d710bdab9bc8195b8d37f1a01687b4fae1
-          guard_exact=277
-          guard_floor=277
+          guard_pin=372e157bad7d75278ecfea84c8934440f139e1072913d382470d42bb535b9fcb
+          guard_exact=278
+          guard_floor=278
           guard_canary='M1 (websocket_port reworded'
           guard_hasher=''
           guard_abc=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
@@ -1171,11 +1171,11 @@ jobs:
             printf '%s' "$guard_fail_text"
           fi
           if [ "$status" != "0" ]; then
-            echo "::error::the docs-go-column fixture did not report 277 checks with no failure line"
-            echo "::error::scripts/tests/docs-go-column.sh must print 277 '  ok' lines, include the M1 witness, and end with 'RESULT: 277 fixture check(s) hold' (floor=$guard_floor, exact=$guard_exact), and must not print a 'FAIL' line; a smaller total, a missing witness, a failure line or no output at all (an \`exec\`) means checks were skipped or swallowed — restore them rather than lowering this literal"
+            echo "::error::the docs-go-column fixture did not report 278 checks with no failure line"
+            echo "::error::scripts/tests/docs-go-column.sh must print 278 '  ok' lines, include the M1 witness, and end with 'RESULT: 278 fixture check(s) hold' (floor=$guard_floor, exact=$guard_exact), and must not print a 'FAIL' line; a smaller total, a missing witness, a failure line or no output at all (an \`exec\`) means checks were skipped or swallowed — restore them rather than lowering this literal"
             exit 1
           fi
-          echo "docs-go-column fixture checks ok: 275 checks hold (floor $guard_floor), M1 witness present, no failure line"
+          echo "docs-go-column fixture checks ok: 278 checks hold (floor $guard_floor), M1 witness present, no failure line"
       - name: Remote-frps reap — fixture checks
         # TODO.md "`scripts/tests/remote-frps-reap.sh` runs in no CI job"
         # (`:9959` when it was filed): the suite drives
@@ -1772,7 +1772,7 @@ jobs:
           guard_subject=scripts/tests/pathline-cite-guard.sh
           guard_subject_pin=fab581a500a64cf2dfe4f65272da18ecbacd0eee76b778528b47f1eb44fdad45
           guard_data_file=scripts/tests/pathline-cite-expectations.txt
-          guard_data_pin=221049eb61f2b2ea743323b006cfebfc6c0ae05f00b3a313c4ab825be6f0e4d0
+          guard_data_pin=da01817e63be4ce77832d0cdca55550c8a716d09838cb776081393129169cd65
           guard_exact=118
           guard_floor=118
           guard_canary='witness M1: one-line insert reddened notes.md:1'
@@ -1907,7 +1907,7 @@ jobs:
           matrix_file=scripts/protocol-matrix.sh
           matrix_pin=2992d118eddf43e4f49dbe27ba08030316e4848e9ac2f974c48ca772bf3c3649
           compat_file=.github/workflows/compat.yml
-          compat_pin=20416abc87f6d4eb507ebefa74daa624a886886ae16800809da709e2dfdfbd30
+          compat_pin=7a93da2dc71f925d5237cfa176874ddd4d4e0c5915c5f3343e19ca8a05bf4aed
           floors_exact=25
           floors_floor=25
           log=/tmp/frp-protocol-matrix-floors.$$.log
@@ -2629,7 +2629,7 @@ jobs:
           sed -e 's/\x1b\[[0-9;]*m//g' "$log" > "$log.plain"
           cargo test -p frp-server --no-default-features --features dashboard --lib --color never -- --list 2>&1 | sed -e 's/\x1b\[[0-9;]*m//g' > "$list"
           n=$(grep -E -c '^[^ ].*: test$' "$list" || true)
-          n_expected=423
+          n_expected=434
           status=0
           [ "$run_status" = "0" ] || status=1
           grep -q "test result: ok. $n_expected passed; 0 failed" "$log.plain" || status=1
@@ -4870,7 +4870,7 @@ jobs:
           guard_file=scripts/tests/remote-frps-cache.sh
           guard_pin=cb7de441bd1e252872c031dd8651405a161edd3727ddb285679ab00d23945163
           helper_file=scripts/remote-frps.sh
-          helper_pin=fe5f70777c2ecacb11a8eac60b316162e412384a8705af43980fcef878d3c3f9
+          helper_pin=5cac33c63c23f223c6f817d1701e010f94c50f6a87481db90fb028b23187d09f
           guard_exact=16
           guard_floor=16
           log=/tmp/frp-remote-frps-cache.$$.log
@@ -4933,7 +4933,7 @@ jobs:
           set -o pipefail
           status=0
           guard_file=scripts/tests/health-step-log-privacy.sh
-          guard_pin=998bc19bb80d171c7ddcf527e87fcd22a0537e33e351fb4491ae6502b9d188b3
+          guard_pin=7ac0dc15d6892649b6f79dca7ea823924c1b652d01f49d60d720abdaac7ba485
           guard_exact=114
           guard_floor=114
           log=/tmp/frp-health-step-log-privacy.$$.log

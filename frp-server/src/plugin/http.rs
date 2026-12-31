@@ -82,9 +82,9 @@ struct PluginResponse {
     /// When false, the plugin replaced `content` (mutation).
     #[serde(default)]
     unchange: bool,
-    /// Mutated content (Go: `content`).
-    #[serde(default)]
-    content: serde_json::Value,
+    /// Mutated content: None=omitted, Some(None)=null, Some(Some(v))=value.
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_value")]
+    content: Option<Option<serde_json::Value>>,
 }
 
 /// Manages a collection of HTTP plugin servers.
@@ -146,6 +146,15 @@ struct PluginDef {
     /// Build failures are retained and cause every matching `notify` call to
     /// fail closed instead of bypassing plugin enforcement.
     client: Result<frp_core::http_client::HttpClient, String>,
+}
+
+fn deserialize_optional_nullable_value<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<serde_json::Value>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<serde_json::Value>::deserialize(deserializer).map(Some)
 }
 
 impl HttpPluginManager {
@@ -480,26 +489,38 @@ impl HttpPluginManager {
                 return Err(NotifyError::Rejected(reason));
             }
             if !pr.unchange {
-                // Go http.go:78 pre-sets `res.Content = reflect.New(T)`, so
-                // an ABSENT `content` key leaves the zero-value *T — the
-                // mutation zeroes the typed struct ("" / nil / 0), which
-                // frp-rs mirrors with an empty-object mutation below. An
-                // EXPLICIT `"content": null` differs in Go: json.Unmarshal
-                // nil-fills that interface, and handleMutableContent's
-                // `content = retContent.(*T)` (manager.go:99-102) then
-                // PANICS on the nil — panicking by design ("Buggy Plugin
-                // implementations still panic here, by design"). frp-rs maps
-                // explicit-null to the same empty-object zero-fill as absent:
-                // strictly more graceful than Go's panic and still
-                // fail-closed — Login's all-Option fields → auth fails on
-                // the missing privilege_key/timestamp, and NewProxy fails
-                // closed on the missing proxy_name. Deliberate deviation,
-                // not parity.
-                cur = if pr.content.is_null() {
-                    serde_json::Value::Object(serde_json::Map::new())
-                } else {
-                    pr.content
+                // Go #5792/#5802: `content` is 3-state:
+                // - `None` (key omitted): mirror Go's `reflect.New(T)`
+                //   zero-fill as an empty object `{}`.
+                // - `Some(None)` (explicit `"content": null`): fail closed on
+                //   all mutable ops (`go_op != "CloseProxy"`), and treat as
+                //   unchanged on `CloseProxy`, which has no mutable content.
+                // - `Some(Some(val))`: pass `val` forward as mutated content.
+                let next_content = match pr.content {
+                    Some(None) if go_op != "CloseProxy" => {
+                        if go_op == "NewUserConn" {
+                            tracing::info!(
+                                plugin_name = %plugin.cfg.name,
+                                op = %op,
+                                "unchange is false but content is null"
+                            );
+                        } else {
+                            tracing::warn!(
+                                plugin_name = %plugin.cfg.name,
+                                op = %op,
+                                "unchange is false but content is null"
+                            );
+                        }
+                        return Err(NotifyError::Rejected(format!(
+                            "send {op} request to plugin [{}] error",
+                            plugin.cfg.name
+                        )));
+                    }
+                    Some(None) => continue,
+                    None => serde_json::Value::Object(serde_json::Map::new()),
+                    Some(Some(val)) => val,
                 };
+                cur = next_content;
                 mutated = Some(cur.clone());
             }
         }
@@ -725,6 +746,179 @@ mod tests {
         assert!(
             started.elapsed() < std::time::Duration::from_secs(3),
             "timeoutSeconds = 1 must take precedence over legacy timeout = 30"
+        );
+    }
+
+    async fn spawn_static_json_plugin(
+        response_body: &'static str,
+    ) -> (u16, super::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let hits = super::Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let hits_conn = hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(1024);
+                    let mut tmp = [0u8; 1024];
+                    let header_end = loop {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    };
+                    let headers = String::from_utf8_lossy(&buf[..header_end]);
+                    let content_len = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, val) = line.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| val.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    hits_conn.fetch_add(1, Ordering::SeqCst);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        response_body.len(),
+                        response_body
+                    );
+                    if sock.write_all(resp.as_bytes()).await.is_ok() {
+                        let _ = sock.flush().await;
+                    }
+                });
+            }
+        });
+        (port, hits)
+    }
+
+    fn test_plugin_cfg(name: &str, port: u16) -> frp_core::config::HttpPluginConfig {
+        frp_core::config::HttpPluginConfig {
+            name: name.into(),
+            addr: format!("http://127.0.0.1:{port}"),
+            path: "/handler".into(),
+            ops: vec![],
+            timeout_seconds: Some(2),
+            timeout: 2,
+            enable_control: true,
+            tls_verify: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_null_content_fails_closed_on_mutable_ops_and_aborts_chain() {
+        use std::sync::atomic::Ordering;
+
+        let (p1_port, p1_hits) =
+            spawn_static_json_plugin(r#"{"reject":false,"unchange":false,"content":null}"#).await;
+        let (p2_port, p2_hits) =
+            spawn_static_json_plugin(r#"{"reject":false,"unchange":true}"#).await;
+
+        let manager = HttpPluginManager::new(vec![
+            test_plugin_cfg("null-plugin", p1_port),
+            test_plugin_cfg("second-plugin", p2_port),
+        ]);
+
+        // Test both snake_case call-site spellings and CamelCase Go spellings.
+        for op in [
+            "login",
+            "new_proxy",
+            "ping",
+            "new_work_conn",
+            "new_user_conn",
+            "Login",
+            "NewUserConn",
+        ] {
+            let err = manager
+                .notify(op, serde_json::json!({"proxy_name": "p1"}))
+                .await
+                .expect_err(&format!(
+                    "explicit null content must fail closed for op={op}"
+                ));
+            assert_eq!(
+                err,
+                format!("send {op} request to plugin [null-plugin] error"),
+                "unexpected error string for op={op}"
+            );
+        }
+        assert_eq!(p1_hits.load(Ordering::SeqCst), 7);
+        assert_eq!(
+            p2_hits.load(Ordering::SeqCst),
+            0,
+            "explicit null content must abort the plugin chain before plugin #2"
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_null_content_is_allowed_on_close_proxy() {
+        use std::sync::atomic::Ordering;
+
+        let (p1_port, p1_hits) =
+            spawn_static_json_plugin(r#"{"reject":false,"unchange":false,"content":null}"#).await;
+        let (p2_port, p2_hits) =
+            spawn_static_json_plugin(r#"{"reject":false,"unchange":true}"#).await;
+
+        let manager = HttpPluginManager::new(vec![
+            test_plugin_cfg("null-plugin", p1_port),
+            test_plugin_cfg("second-plugin", p2_port),
+        ]);
+
+        for op in ["close_proxy", "CloseProxy"] {
+            let res = manager
+                .notify(op, serde_json::json!({"proxy_name": "p1"}))
+                .await;
+            assert_eq!(
+                res,
+                Ok(None),
+                "explicit null content on {op} must be treated as unchanged"
+            );
+        }
+        assert_eq!(p1_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            p2_hits.load(Ordering::SeqCst),
+            2,
+            "CloseProxy must continue calling plugin #2 after plugin #1 returns null content"
+        );
+    }
+
+    #[tokio::test]
+    async fn omitted_content_zero_fills_and_unchange_true_with_null_is_noop() {
+        let (omitted_port, _) =
+            spawn_static_json_plugin(r#"{"reject":false,"unchange":false}"#).await;
+        let omitted_mgr = HttpPluginManager::new(vec![test_plugin_cfg("omitted", omitted_port)]);
+        let omitted_res = omitted_mgr
+            .notify("login", serde_json::json!({"user": "alice"}))
+            .await;
+        assert_eq!(
+            omitted_res,
+            Ok(Some(serde_json::json!({}))),
+            "omitted content with unchange:false must still zero-fill to empty object"
+        );
+
+        let (unchange_port, _) =
+            spawn_static_json_plugin(r#"{"reject":false,"unchange":true,"content":null}"#).await;
+        let unchange_mgr = HttpPluginManager::new(vec![test_plugin_cfg("unchange", unchange_port)]);
+        let unchange_res = unchange_mgr
+            .notify("login", serde_json::json!({"user": "alice"}))
+            .await;
+        assert_eq!(
+            unchange_res,
+            Ok(None),
+            "unchange:true with explicit null content must return Ok(None)"
         );
     }
 }

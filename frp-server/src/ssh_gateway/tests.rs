@@ -62,7 +62,7 @@ fn pre_auth_session() -> (
     let run_id = Arc::new(std::sync::Mutex::new(None));
     let session = SshSession::new(
         "test-token".into(),
-        Vec::new(),
+        Arc::new(AuthorizedKeysCache::empty()),
         test_state(1),
         "127.0.0.1:2200".parse().unwrap(),
         auth_tx,
@@ -93,7 +93,7 @@ async fn start_test_ssh_listener(
         server_token: "test-token".into(),
         state: state.clone(),
         host_key,
-        authorized_keys: Vec::new(),
+        authorized_keys: Arc::new(AuthorizedKeysCache::empty()),
         auth_deadline,
         ssh_session_idle_timeout: 0,
     };
@@ -171,7 +171,7 @@ async fn test_password_failures_throttle_per_ip() {
     let run_id2 = Arc::new(std::sync::Mutex::new(None));
     let mut fresh = SshSession::new(
         "test-token".into(),
-        Vec::new(),
+        Arc::new(AuthorizedKeysCache::empty()),
         state.clone(),
         addr,
         auth_tx2,
@@ -192,7 +192,7 @@ async fn test_password_failures_throttle_per_ip() {
     let run_id3 = Arc::new(std::sync::Mutex::new(None));
     let mut fresh_correct = SshSession::new(
         "test-token".into(),
-        Vec::new(),
+        Arc::new(AuthorizedKeysCache::empty()),
         state.clone(),
         addr,
         auth_tx3,
@@ -270,7 +270,7 @@ async fn test_pubkey_and_none_rejections_do_not_consume_throttle_slots() {
     let (auth_tx, _auth_rx) = tokio::sync::watch::channel(false);
     let keyed = SshSession::new(
         "test-token".into(),
-        vec![pubkey.clone()],
+        Arc::new(AuthorizedKeysCache::from_static(vec![pubkey.clone()])),
         test_state(1),
         "127.0.0.1:2200".parse().unwrap(),
         auth_tx,
@@ -317,8 +317,8 @@ async fn test_auth_none_accepted_when_no_auth_configured() {
     let (auth_tx, _auth_rx) = tokio::sync::watch::channel(false);
     let run_id_arc = Arc::new(std::sync::Mutex::new(None));
     let mut session = SshSession::new(
-        String::new(), // empty token
-        Vec::new(),    // empty authorized_keys
+        String::new(),                          // empty token
+        Arc::new(AuthorizedKeysCache::empty()), // empty authorized_keys
         test_state(1),
         "127.0.0.1:2200".parse().unwrap(),
         auth_tx,
@@ -341,7 +341,7 @@ async fn test_auth_none_rejected_when_only_keys_configured() {
     let pubkey = key.public_key().clone();
     let mut session = SshSession::new(
         String::new(),
-        vec![pubkey],
+        Arc::new(AuthorizedKeysCache::from_static(vec![pubkey])),
         test_state(1),
         "127.0.0.1:2200".parse().unwrap(),
         auth_tx,
@@ -2191,5 +2191,186 @@ fn reverse_channel_concurrent_end_and_register_never_lose_the_end() {
             0,
             "round {round}: the table must be empty once the end is consumed"
         );
+    }
+}
+
+#[tokio::test]
+async fn authorized_keys_cache_reloads_on_edit_atomic_rename_and_fails_closed_on_delete() {
+    use russh::keys::PublicKeyBase64;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let keys_path = dir.path().join("authorized_keys");
+    let staging_path = dir.path().join("authorized_keys.tmp");
+
+    let key_a =
+        russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+    let key_b =
+        russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+    let key_c =
+        russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+
+    let fmt_key = |k: &russh::keys::PrivateKey, comment: &str| {
+        format!(
+            "ssh-ed25519 {} {comment}\n",
+            k.public_key().public_key_base64()
+        )
+    };
+
+    std::fs::write(&keys_path, fmt_key(&key_a, "key-a")).unwrap();
+
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let mut cfg = frp_core::config::ServerConfig::default();
+    cfg.ssh_tunnel_gateway.bind_addr = addr.ip().to_string();
+    cfg.ssh_tunnel_gateway.bind_port = addr.port();
+    cfg.ssh_tunnel_gateway.authorized_keys_file = keys_path.to_str().unwrap().into();
+    cfg.ssh_tunnel_gateway.auto_gen_private_key_path =
+        dir.path().join("host_key").to_str().unwrap().into();
+
+    let state = test_state(4);
+    let listener = SshListener::new(&cfg, state.clone(), "test-token".into())
+        .await
+        .expect("SshListener::new")
+        .expect("listener enabled");
+    let listener_task = tokio::spawn(async move {
+        listener.run().await.unwrap();
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+    let try_pubkey = |key: russh::keys::PrivateKey| async move {
+        let mut client = russh::client::connect(
+            Arc::new(russh::client::Config::default()),
+            addr,
+            TestSshClient,
+        )
+        .await
+        .expect("ssh connect");
+        let res = client
+            .authenticate_publickey(
+                "v0",
+                russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key), None),
+            )
+            .await
+            .expect("publickey attempt");
+        let _ = client
+            .disconnect(russh::Disconnect::ByApplication, "done", "")
+            .await;
+        res.success()
+    };
+
+    // 1. Initial key A accepted, key B rejected.
+    assert!(
+        try_pubkey(key_a.clone()).await,
+        "key A must be accepted initially"
+    );
+    assert!(
+        !try_pubkey(key_b.clone()).await,
+        "key B must be rejected initially"
+    );
+
+    // 2. In-place overwrite with key B: key B accepted, key A rejected immediately without restart.
+    std::fs::write(&keys_path, fmt_key(&key_b, "key-b")).unwrap();
+    assert!(
+        try_pubkey(key_b.clone()).await,
+        "key B must be accepted after in-place edit"
+    );
+    assert!(
+        !try_pubkey(key_a.clone()).await,
+        "key A must be rejected after in-place edit"
+    );
+
+    // 3. Atomic rename replacement with key C: key C accepted, key B rejected immediately.
+    std::fs::write(&staging_path, fmt_key(&key_c, "key-c")).unwrap();
+    std::fs::rename(&staging_path, &keys_path).unwrap();
+    assert!(
+        try_pubkey(key_c.clone()).await,
+        "key C must be accepted after atomic rename"
+    );
+    assert!(
+        !try_pubkey(key_b.clone()).await,
+        "key B must be rejected after atomic rename"
+    );
+
+    // 4. Deleting the file clears cache and fails closed immediately.
+    std::fs::remove_file(&keys_path).unwrap();
+    assert!(
+        !try_pubkey(key_c.clone()).await,
+        "key C must be rejected fail-closed after file deletion"
+    );
+
+    state.shutdown_token.cancel();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), listener_task).await;
+}
+
+#[test]
+fn authorized_keys_cache_stability_window_and_unreadable_clear() {
+    use russh::keys::PublicKeyBase64;
+    use std::time::{Duration, SystemTime};
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let keys_path = dir.path().join("authorized_keys");
+    let key_a =
+        russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+    let key_b =
+        russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+    let line_a = format!(
+        "ssh-ed25519 {} key-a\n",
+        key_a.public_key().public_key_base64()
+    );
+    let line_b = format!(
+        "ssh-ed25519 {} key-b\n",
+        key_b.public_key().public_key_base64()
+    );
+    assert_eq!(line_a.len(), line_b.len());
+    std::fs::write(&keys_path, &line_a).unwrap();
+    let mtime = std::fs::metadata(&keys_path).unwrap().modified().unwrap();
+    let cache = AuthorizedKeysCache::new(&keys_path);
+
+    // Within 2s of mtime: reads key A, does NOT cache file_id as stable.
+    assert!(cache.contains_at(key_a.public_key(), mtime + Duration::from_millis(100)));
+    assert_eq!(cache.read_count(), 1);
+
+    // Overwrite in-place with same-length key B while preserving the exact mtime
+    // (simulating a coarse-granularity filesystem same-second rewrite).
+    let raw_file = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&keys_path)
+        .unwrap();
+    {
+        use std::io::Write;
+        (&raw_file).write_all(line_b.as_bytes()).unwrap();
+    }
+    raw_file.set_modified(mtime).unwrap();
+    drop(raw_file);
+
+    // Even after 2s+ has elapsed, the earlier racy read did not mark itself
+    // stable, so key B is observed immediately and NOW cached as stable.
+    assert!(!cache.contains_at(key_a.public_key(), mtime + Duration::from_secs(5)));
+    assert_eq!(cache.read_count(), 2);
+    assert!(cache.contains_at(key_b.public_key(), mtime + Duration::from_secs(6)));
+    assert_eq!(
+        cache.read_count(),
+        2,
+        "stable unchanged file must hit cache"
+    );
+
+    // Empty path stays unconfigured and never touches the filesystem.
+    let empty_cache = AuthorizedKeysCache::new("");
+    assert!(!empty_cache.is_configured());
+    assert!(!empty_cache.contains_at(key_a.public_key(), SystemTime::now()));
+    assert_eq!(empty_cache.read_count(), 0);
+
+    // Unreadable file (chmod 000 on non-root Unix) clears the cache and fails closed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&keys_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&keys_path).is_err() {
+            assert!(!cache.contains_at(key_b.public_key(), mtime + Duration::from_secs(10)));
+        }
+        std::fs::set_permissions(&keys_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 }

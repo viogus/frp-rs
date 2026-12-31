@@ -338,7 +338,7 @@ pub(super) struct VhostTables {
     /// Number of registered wildcard domains (domain starting with `*`, e.g.
     /// `*.example.com` or bare `*`). Maintained by register/unregister. Lets
     /// the lookup fast-exit to the exact-match path when no wildcard route
-    /// exists — the per-request `parts.join(".")` expansion then never runs.
+    /// exists — the per-request wildcard expansion then never runs.
     /// A re-registered proxy that leaves an orphan wildcard route behind
     /// still has that route matchable, so this counter can only over-count,
     /// never under-count; the `== 0` gate is therefore always safe.
@@ -619,7 +619,7 @@ impl VhostManager {
         let tables = self.snapshot();
 
         // Fast exit: no wildcard routes registered — the exact match IS the
-        // whole answer, and the per-request `parts.join(".")` expansion for
+        // whole answer, and the per-request wildcard expansion for
         // >=3-label domains never runs.
         if tables.wildcard_count == 0 {
             return get_locked(&tables.routes, domain, path, http_user, scheme);
@@ -629,17 +629,25 @@ impl VhostManager {
         if let Some(route) = get_locked(&tables.routes, domain, path, http_user, scheme) {
             return Some(route);
         }
-        // 2. Replace leftmost label with "*" progressively.
-        //    Only for domains with >=3 labels (matching Go's `for len(hostSplit) >= 3`).
-        let mut parts: Vec<&str> = domain.split('.').collect();
-        while parts.len() > 2 {
-            parts[0] = "*";
-            let wildcard_host = parts.join(".");
-            if let Some(route) = get_locked(&tables.routes, &wildcard_host, path, http_user, scheme)
-            {
+        // 2. Replace leftmost label with "*" progressively for domains with
+        //    >=3 labels (matching Go's `for len(hostSplit) >= 3`), reusing a
+        //    single scratch buffer (zero alloc for <3 labels; Go frp #5773).
+        let mut suffix = domain;
+        let mut scratch = String::new();
+        while let Some((_, rest)) = suffix.split_once('.') {
+            if !rest.contains('.') {
+                break;
+            }
+            if scratch.is_empty() {
+                scratch.reserve(rest.len() + 2);
+            }
+            scratch.clear();
+            scratch.push_str("*.");
+            scratch.push_str(rest);
+            if let Some(route) = get_locked(&tables.routes, &scratch, path, http_user, scheme) {
                 return Some(route);
             }
-            parts.remove(0);
+            suffix = rest;
         }
         // 3. Catch-all "*"
         get_locked(&tables.routes, "*", path, http_user, scheme)
@@ -671,5 +679,104 @@ impl VhostManager {
         // lookup_wildcard internally calls get_locked which finds the first
         // route whose location prefix-matches the path.
         self.lookup_wildcard(domain, path, http_user, scheme).await
+    }
+}
+
+#[cfg(test)]
+mod router_wildcard_tests {
+    use super::VhostManager;
+
+    async fn reg(mgr: &VhostManager, name: &str, domain: &str) {
+        mgr.register(
+            name,
+            &[domain.to_string()],
+            "http",
+            &[],
+            "run-1",
+            "",
+            "",
+            "",
+            "",
+            &[],
+            "",
+        )
+        .await
+        .expect("wildcard registration must succeed");
+    }
+
+    #[tokio::test]
+    async fn test_lookup_wildcard_multilevel_and_malformed_dots() {
+        let mgr = VhostManager::new();
+        reg(&mgr, "w1", "*.b.c.example.com").await;
+        reg(&mgr, "w2", "*.c.example.com").await;
+        reg(&mgr, "w3", "*.example.com").await;
+        reg(&mgr, "wt", "*.com").await;
+
+        assert_eq!(
+            mgr.lookup_wildcard("a.b.c.example.com", "/", "", "http")
+                .await
+                .map(|r| r.proxy_name.to_string()),
+            Some("w1".to_string())
+        );
+        // Trailing single dot strips once before the walk.
+        assert_eq!(
+            mgr.lookup_wildcard("a.b.c.example.com.", "/", "", "http")
+                .await
+                .map(|r| r.proxy_name.to_string()),
+            Some("w1".to_string())
+        );
+        mgr.unregister("w1").await;
+        assert_eq!(
+            mgr.lookup_wildcard("a.b.c.example.com", "/", "", "http")
+                .await
+                .map(|r| r.proxy_name.to_string()),
+            Some("w2".to_string())
+        );
+        mgr.unregister("w2").await;
+        assert_eq!(
+            mgr.lookup_wildcard("a.b.c.example.com", "/", "", "http")
+                .await
+                .map(|r| r.proxy_name.to_string()),
+            Some("w3".to_string())
+        );
+        // Leading dot produces 3 split labels ["", "example", "com"] -> matches "*.example.com".
+        assert_eq!(
+            mgr.lookup_wildcard(".example.com", "/", "", "http")
+                .await
+                .map(|r| r.proxy_name.to_string()),
+            Some("w3".to_string())
+        );
+        mgr.unregister("w3").await;
+        // Never falls through to "*.com" or matches bare "example.com" / "localhost".
+        assert!(mgr
+            .lookup_wildcard("a.b.c.example.com", "/", "", "http")
+            .await
+            .is_none());
+        assert!(mgr
+            .lookup_wildcard("example.com", "/", "", "http")
+            .await
+            .is_none());
+        assert!(mgr
+            .lookup_wildcard("localhost", "/", "", "http")
+            .await
+            .is_none());
+
+        // Malformed trailing dots: normalize strips exactly one trailing dot.
+        // "*.b.." normalizes to "*.b." and "*..." normalizes to "*..".
+        reg(&mgr, "w_trail", "*.b..").await;
+        reg(&mgr, "w_dots", "*...").await;
+        assert!(mgr.lookup_wildcard("a.b.", "/", "", "http").await.is_none());
+        assert_eq!(
+            mgr.lookup_wildcard("a.b..", "/", "", "http")
+                .await
+                .map(|r| r.proxy_name.to_string()),
+            Some("w_trail".to_string())
+        );
+        assert_eq!(
+            mgr.lookup_wildcard("...", "/", "", "http")
+                .await
+                .map(|r| r.proxy_name.to_string()),
+            Some("w_dots".to_string())
+        );
     }
 }

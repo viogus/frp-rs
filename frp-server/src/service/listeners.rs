@@ -857,9 +857,8 @@ impl Service {
                     }
                 };
 
-                // Build a TLS server config that honors `trustedCaFile`
-                // (mTLS) exactly like the TCP/TLS path, then hand it to the
-                // QUIC listener. Go frp reuses NewServerTLSConfig for QUIC.
+                // Build a TLS server config honoring `trustedCaFile` (mTLS)
+                // like TCP/TLS; Go frp reuses NewServerTLSConfig for QUIC.
                 let tls_config = if !cert_path.is_empty() && !key_path.is_empty() {
                     frp_core::transport::build_tls_server_config(
                         &cert_path,
@@ -976,6 +975,7 @@ impl Service {
                         }
                         _ = quic_state.shutdown_token.cancelled() => {
                             tracing::debug!("QUIC accept loop: shutdown requested");
+                            listener.close(b"server shutdown");
                             break 'quic_accept;
                         }
                     }

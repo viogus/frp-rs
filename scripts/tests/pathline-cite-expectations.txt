@@ -20,7 +20,7 @@
 #   checked — an out-of-tree token names a file this tree does not
 #   contain, so pinning it would forbid citing Go frp by
 #   `file:line`, which this repo's own convention requires.
-#   pins: checked=611 weak=112 ambiguous=1 excluded=101 foreign_reported=1106 spaced_reported=0 skipped_large=0 skipped_binary=0 weak_set=4235e4b78efcb7eb ambiguous_set=1a668834c8d8f144 excluded_set=f27a4478973baf34
+#   pins: checked=611 weak=112 ambiguous=1 excluded=101 foreign_reported=1102 spaced_reported=0 skipped_large=0 skipped_binary=0 weak_set=4235e4b78efcb7eb ambiguous_set=1a668834c8d8f144 excluded_set=f27a4478973baf34
 .github/workflows/ab-matrix.yml	15	17	d3ca8d7588c88a54	c35eb273098ddf0f	absolute	scripts/ab-matrix.sh	.github/workflows/ab-matrix.yml:15-17	32
 .github/workflows/ab-matrix.yml	15	17	d3ca8d7588c88a54	c35eb273098ddf0f	absolute	scripts/ab-measurable-delta.sh	.github/workflows/ab-matrix.yml:15-17	20
 .github/workflows/ci.yml	2485	-	e9765b5fb64124d3	-	absolute	frp-server/src/service.rs	.github/workflows/ci.yml:2485	1542
@@ -41,27 +41,27 @@
 .github/workflows/release.yml	185	-	58c6793b30c81abd	-	continuation	frp-core/src/config/loader.rs	185	622
 .github/workflows/release.yml	237	-	18327bfc38cdb18c	-	continuation	frp-core/src/config/loader.rs	237	622
 .github/workflows/release.yml	242	-	d4616fcc349e6ee6	-	continuation	frp-core/src/config/loader.rs	242	622
-docs/config.md	14	-	c0a6027d52a52c4f	-	absolute	scripts/tests/docs-go-column.sh	docs/config.md:14	1100
-docs/config.md	14	-	c0a6027d52a52c4f	-	absolute	scripts/tests/docs-go-column.sh	docs/config.md:14	1101
-docs/config.md	15	-	bd7b47a2b734b52a	-	absolute	scripts/tests/docs-go-column.sh	docs/config.md:15	1121
-docs/config.md	15	-	bd7b47a2b734b52a	-	absolute	scripts/tests/docs-go-column.sh	docs/config.md:15	1122
-docs/config.md	15	-	bd7b47a2b734b52a	-	absolute	scripts/tests/docs-go-column.sh	docs/config.md:15	1129
-docs/config.md	15	-	bd7b47a2b734b52a	-	absolute	scripts/tests/docs-go-column.sh	docs/config.md:15	1130
-docs/config.md	22	-	d1b5d1eebbbbc2f7	-	absolute	scripts/tests/docs-go-column.sh	docs/config.md:22	1084
-docs/config.md	22	-	d1b5d1eebbbbc2f7	-	absolute	scripts/tests/docs-go-column.sh	docs/config.md:22	1085
-docs/config.md	22	-	d1b5d1eebbbbc2f7	-	absolute	scripts/tests/docs-go-column.sh	docs/config.md:22	1114
+docs/config.md	14	-	c0a6027d52a52c4f	-	absolute	scripts/tests/docs-go-column.sh	docs/config.md:14	1102
+docs/config.md	14	-	c0a6027d52a52c4f	-	absolute	scripts/tests/docs-go-column.sh	docs/config.md:14	1103
+docs/config.md	15	-	bd7b47a2b734b52a	-	absolute	scripts/tests/docs-go-column.sh	docs/config.md:15	1123
+docs/config.md	15	-	bd7b47a2b734b52a	-	absolute	scripts/tests/docs-go-column.sh	docs/config.md:15	1124
+docs/config.md	15	-	bd7b47a2b734b52a	-	absolute	scripts/tests/docs-go-column.sh	docs/config.md:15	1131
+docs/config.md	15	-	bd7b47a2b734b52a	-	absolute	scripts/tests/docs-go-column.sh	docs/config.md:15	1132
+docs/config.md	22	-	d1b5d1eebbbbc2f7	-	absolute	scripts/tests/docs-go-column.sh	docs/config.md:22	1086
+docs/config.md	22	-	d1b5d1eebbbbc2f7	-	absolute	scripts/tests/docs-go-column.sh	docs/config.md:22	1087
+docs/config.md	22	-	d1b5d1eebbbbc2f7	-	absolute	scripts/tests/docs-go-column.sh	docs/config.md:22	1116
 docs/config.md	22	-	d1b5d1eebbbbc2f7	-	absolute	scripts/tests/docs-go-column.sh	docs/config.md:22	64
-docs/config.md	25	-	4b0b3551a5d1e2d1	-	absolute	scripts/tests/docs-go-column.sh	docs/config.md:25	1092
-docs/config.md	25	-	4b0b3551a5d1e2d1	-	absolute	scripts/tests/docs-go-column.sh	docs/config.md:25	1093
+docs/config.md	25	-	4b0b3551a5d1e2d1	-	absolute	scripts/tests/docs-go-column.sh	docs/config.md:25	1094
+docs/config.md	25	-	4b0b3551a5d1e2d1	-	absolute	scripts/tests/docs-go-column.sh	docs/config.md:25	1095
 docs/config.md	25	-	4b0b3551a5d1e2d1	-	absolute	scripts/tests/docs-go-column.sh	docs/config.md:25	64
-docs/config.md	675	-	6ab008a0707cd783	-	absolute	docs/developing.md	docs/config.md:675	4121
+docs/config.md	676	-	6ab008a0707cd783	-	absolute	docs/developing.md	docs/config.md:676	4121
 docs/deployment.md	902	-	4459a65e565615ca	-	absolute	frp-core/src/config/tests.rs	docs/deployment.md:902	13539
 docs/developing.md	3929	-	f5cdbd4e6493ff81	-	absolute	scripts/repo-health.sh	docs/developing.md:3929	2473
 frp-client/src/admin.rs	1327	-	11314c6e379da4e8	-	absolute	.github/workflows/ci.yml	frp-client/src/admin.rs:1327	4380
-frp-client/src/admin.rs	1327	-	11314c6e379da4e8	-	absolute	docs/config.md	frp-client/src/admin.rs:1327	195
+frp-client/src/admin.rs	1327	-	11314c6e379da4e8	-	absolute	docs/config.md	frp-client/src/admin.rs:1327	196
 frp-client/src/admin.rs	1342	-	4c89606352d037fc	-	absolute	.github/workflows/ci.yml	frp-client/src/admin.rs:1342	4381
-frp-client/src/admin.rs	1342	-	4c89606352d037fc	-	absolute	docs/config.md	frp-client/src/admin.rs:1342	195
-frp-client/src/admin.rs	1342	-	4c89606352d037fc	-	absolute	docs/config.md	frp-client/src/admin.rs:1342	195
+frp-client/src/admin.rs	1342	-	4c89606352d037fc	-	absolute	docs/config.md	frp-client/src/admin.rs:1342	196
+frp-client/src/admin.rs	1342	-	4c89606352d037fc	-	absolute	docs/config.md	frp-client/src/admin.rs:1342	196
 frp-client/src/admin.rs	2224	-	ebfe8e660b31114e	-	absolute	frpc/tests/admin_config_get_warning.rs	frp-client/src/admin.rs:2224	53
 frp-client/src/admin.rs	392	-	a891a6a9bba37da4	-	absolute	docs/developing.md	frp-client/src/admin.rs:392	237
 frp-client/src/admin.rs	768	-	17779174fa7e31b6	-	absolute	frpc/tests/admin_config_get_warning.rs	frp-client/src/admin.rs:768	525
@@ -174,7 +174,7 @@ frp-core/src/config/client.rs	1146	-	5ce7d473031aedf4	-	absolute	frp-core/src/cl
 frp-core/src/config/client.rs	256	-	044d5563c14d5e76	-	absolute	frp-core/src/config/file.rs	frp-core/src/config/client.rs:256	483
 frp-core/src/config/client.rs	256	-	044d5563c14d5e76	-	absolute	frp-core/src/config/tests.rs	frp-core/src/config/client.rs:256	15470
 frp-core/src/config/client.rs	264	270	635a40897cff968e	613ab80ad4f1eed1	absolute	frp-core/src/config/tests.rs	frp-core/src/config/client.rs:264-270	3251
-frp-core/src/config/client.rs	282	288	d9f2fd21b4ba5832	bf0982916becc838	absolute	docs/config.md	frp-core/src/config/client.rs:282-288	381
+frp-core/src/config/client.rs	282	288	d9f2fd21b4ba5832	bf0982916becc838	absolute	docs/config.md	frp-core/src/config/client.rs:282-288	382
 frp-core/src/config/client.rs	331	332	0f386c3f37583985	a32737f58a962599	absolute	docs/developing.md	frp-core/src/config/client.rs:331-332	781
 frp-core/src/config/client.rs	786	-	02aed6eab8f39a70	-	absolute	docs/developing.md	frp-core/src/config/client.rs:786	480
 frp-core/src/config/file.rs	127	-	d9486680c5126dae	-	absolute	docs/deployment.md	frp-core/src/config/file.rs:127	827
@@ -184,8 +184,8 @@ frp-core/src/config/file.rs	265	-	6f1e942655034a2b	-	absolute	frp-core/src/confi
 frp-core/src/config/file.rs	30	-	6b2b161875671c93	-	continuation	scripts/repo-health.sh	30	1728
 frp-core/src/config/file.rs	312	313	db2ce705ab50c0b4	533703a120ffa5ef	absolute	frp-core/src/config/tests.rs	frp-core/src/config/file.rs:312-313	9523
 frp-core/src/config/file.rs	312	313	db2ce705ab50c0b4	533703a120ffa5ef	absolute	frp-core/src/config/tests.rs	frp-core/src/config/file.rs:312-313	9598
-frp-core/src/config/file.rs	353	360	3c9dac10945e8aa5	985045f1c0578a8d	absolute	docs/config.md	frp-core/src/config/file.rs:353-360	935
-frp-core/src/config/file.rs	382	-	9b09f8b28d98cb45	-	absolute	docs/config.md	frp-core/src/config/file.rs:382	936
+frp-core/src/config/file.rs	353	360	3c9dac10945e8aa5	985045f1c0578a8d	absolute	docs/config.md	frp-core/src/config/file.rs:353-360	936
+frp-core/src/config/file.rs	382	-	9b09f8b28d98cb45	-	absolute	docs/config.md	frp-core/src/config/file.rs:382	937
 frp-core/src/config/file.rs	424	-	28f8502ca00806f6	-	absolute	frpc/tests/legacy_ini_fixture.rs	frp-core/src/config/file.rs:424	138
 frp-core/src/config/file.rs	424	430	28f8502ca00806f6	d10b36aa74a59bcf	absolute	frp-core/src/config/file.rs	frp-core/src/config/file.rs:424-430	854
 frp-core/src/config/file.rs	426	-	2db887450868eb3e	-	absolute	frp-core/src/config/tests.rs	frp-core/src/config/file.rs:426	14840
@@ -237,7 +237,7 @@ frp-core/src/config/loader.rs	529	546	37985c74289b1d4c	648bffd597b50d2b	absolute
 frp-core/src/config/loader.rs	963	-	161afdc304b9b409	-	absolute	frpc/tests/admin_config_get_warning.rs	frp-core/src/config/loader.rs:963	731
 frp-core/src/config/normalize.rs	1203	-	d110735fd184a92b	-	absolute	docs/developing.md	frp-core/src/config/normalize.rs:1203	787
 frp-core/src/config/normalize.rs	1214	-	eb19bc2efe5c6559	-	absolute	frp-core/src/config/tests.rs	frp-core/src/config/normalize.rs:1214	16188
-frp-core/src/config/normalize.rs	1216	1220	6fbe4437b3db2989	d10b36aa74a59bcf	absolute	docs/config.md	frp-core/src/config/normalize.rs:1216-1220	971
+frp-core/src/config/normalize.rs	1216	1220	6fbe4437b3db2989	d10b36aa74a59bcf	absolute	docs/config.md	frp-core/src/config/normalize.rs:1216-1220	972
 frp-core/src/config/normalize.rs	1216	1220	6fbe4437b3db2989	d10b36aa74a59bcf	absolute	frp-core/src/config/file.rs	frp-core/src/config/normalize.rs:1216-1220	290
 frp-core/src/config/normalize.rs	1216	1220	6fbe4437b3db2989	d10b36aa74a59bcf	absolute	frp-core/src/config/tests.rs	frp-core/src/config/normalize.rs:1216-1220	14465
 frp-core/src/config/normalize.rs	1216	1220	6fbe4437b3db2989	d10b36aa74a59bcf	absolute	frp-core/src/config/tests.rs	frp-core/src/config/normalize.rs:1216-1220	14602
@@ -245,9 +245,9 @@ frp-core/src/config/normalize.rs	1216	1220	6fbe4437b3db2989	d10b36aa74a59bcf	abs
 frp-core/src/config/normalize.rs	1218	-	aa698d57ead7284d	-	absolute	frp-core/src/config/file.rs	frp-core/src/config/normalize.rs:1218	321
 frp-core/src/config/normalize.rs	1218	-	aa698d57ead7284d	-	absolute	frp-core/src/config/tests.rs	frp-core/src/config/normalize.rs:1218	15598
 frp-core/src/config/normalize.rs	1501	-	98b16c86e3ef679f	-	absolute	docs/developing.md	frp-core/src/config/normalize.rs:1501	789
-frp-core/src/config/normalize.rs	1540	1554	6f3efb9c6cfea3ab	d10b36aa74a59bcf	absolute	docs/config.md	frp-core/src/config/normalize.rs:1540-1554	381
+frp-core/src/config/normalize.rs	1540	1554	6f3efb9c6cfea3ab	d10b36aa74a59bcf	absolute	docs/config.md	frp-core/src/config/normalize.rs:1540-1554	382
 frp-core/src/config/normalize.rs	1540	1554	6f3efb9c6cfea3ab	d10b36aa74a59bcf	absolute	frp-core/src/config/tests.rs	frp-core/src/config/normalize.rs:1540-1554	3254
-frp-core/src/config/normalize.rs	1542	1553	537d57d38973036b	d10b36aa74a59bcf	absolute	docs/config.md	frp-core/src/config/normalize.rs:1542-1553	381
+frp-core/src/config/normalize.rs	1542	1553	537d57d38973036b	d10b36aa74a59bcf	absolute	docs/config.md	frp-core/src/config/normalize.rs:1542-1553	382
 frp-core/src/config/normalize.rs	1542	1553	537d57d38973036b	d10b36aa74a59bcf	absolute	frp-core/src/config/loader.rs	frp-core/src/config/normalize.rs:1542-1553	1046
 frp-core/src/config/normalize.rs	1542	1553	537d57d38973036b	d10b36aa74a59bcf	absolute	frp-core/tests/server_tls_enable_warning.rs	frp-core/src/config/normalize.rs:1542-1553	52
 frp-core/src/config/normalize.rs	2027	-	ff11b87c55e16e20	-	absolute	frp-core/src/config/tests.rs	frp-core/src/config/normalize.rs:2027	9524
@@ -259,9 +259,9 @@ frp-core/src/config/normalize.rs	2190	-	01ca0d3c00610f1a	-	absolute	frp-core/src
 frp-core/src/config/normalize.rs	2221	-	df3982fd61017359	-	absolute	frp-core/src/config/tests.rs	frp-core/src/config/normalize.rs:2221	14462
 frp-core/src/config/normalize.rs	2223	-	68c595f626cee80d	-	absolute	frp-core/src/config/tests.rs	frp-core/src/config/normalize.rs:2223	16110
 frp-core/src/config/normalize.rs	2367	-	dda94196119d1443	-	absolute	frp-core/src/config/tests.rs	frp-core/src/config/normalize.rs:2367	16292
-frp-core/src/config/normalize.rs	2381	-	2268a52ab25947ba	-	absolute	docs/config.md	frp-core/src/config/normalize.rs:2381	901
-frp-core/src/config/normalize.rs	2403	2407	fad2a06023aa4bef	e6db17c685b381b3	absolute	docs/config.md	frp-core/src/config/normalize.rs:2403-2407	902
-frp-core/src/config/normalize.rs	2427	2437	69ea0979a42fa0a4	4a5826aab0a4581c	absolute	docs/config.md	frp-core/src/config/normalize.rs:2427-2437	899
+frp-core/src/config/normalize.rs	2381	-	2268a52ab25947ba	-	absolute	docs/config.md	frp-core/src/config/normalize.rs:2381	902
+frp-core/src/config/normalize.rs	2403	2407	fad2a06023aa4bef	e6db17c685b381b3	absolute	docs/config.md	frp-core/src/config/normalize.rs:2403-2407	903
+frp-core/src/config/normalize.rs	2427	2437	69ea0979a42fa0a4	4a5826aab0a4581c	absolute	docs/config.md	frp-core/src/config/normalize.rs:2427-2437	900
 frp-core/src/config/normalize.rs	2520	-	4bb9eb13c231d9c4	-	absolute	frp-core/src/config/tests.rs	frp-core/src/config/normalize.rs:2520	14466
 frp-core/src/config/normalize.rs	2520	-	4bb9eb13c231d9c4	-	absolute	frp-core/src/config/tests.rs	frp-core/src/config/normalize.rs:2520	16003
 frp-core/src/config/normalize.rs	2520	-	4bb9eb13c231d9c4	-	absolute	frp-core/src/config/tests.rs	frp-core/src/config/normalize.rs:2520	16139
@@ -284,7 +284,7 @@ frp-core/src/config/normalize.rs	701	704	4e387d630865aa5f	aa698d57ead7284d	absol
 frp-core/src/config/normalize.rs	929	955	0f936cfe8ff8f668	348184c33b872582	absolute	docs/config.md	frp-core/src/config/normalize.rs:929-955	25
 frp-core/src/config/normalize.rs	930	957	b35999772446f493	eb7cb68dce13aae0	absolute	frp-core/src/config/tests.rs	frp-core/src/config/normalize.rs:930-957	3178
 frp-core/src/config/normalize.rs	931	955	339fd404468021b0	348184c33b872582	absolute	frp-core/tests/server_tls_enable_warning.rs	frp-core/src/config/normalize.rs:931-955	706
-frp-core/src/config/normalize.rs	940	947	021b53f6ea328236	7390df51cbaffb1a	absolute	docs/config.md	frp-core/src/config/normalize.rs:940-947	179
+frp-core/src/config/normalize.rs	940	947	021b53f6ea328236	7390df51cbaffb1a	absolute	docs/config.md	frp-core/src/config/normalize.rs:940-947	180
 frp-core/src/config/normalize.rs	948	957	5cf1902f7f5baa1c	eb7cb68dce13aae0	absolute	frp-core/src/config/loader.rs	frp-core/src/config/normalize.rs:948-957	1005
 frp-core/src/config/normalize.rs	948	957	5cf1902f7f5baa1c	eb7cb68dce13aae0	absolute	frp-core/tests/server_tls_enable_warning.rs	frp-core/src/config/normalize.rs:948-957	46
 frp-core/src/config/normalize.rs	949	956	8e671e550d95ad22	df3982fd61017359	absolute	frp-core/src/config/loader.rs	frp-core/src/config/normalize.rs:949-956	1018
@@ -298,14 +298,14 @@ frp-core/src/config/server.rs	259	261	40543641219f3caa	d10b36aa74a59bcf	absolute
 frp-core/src/config/server.rs	39	41	7f4dc7c9a19c10f0	e8ce8b12b33170f3	absolute	docs/config.md	frp-core/src/config/server.rs:39-41	22
 frp-core/src/config/server.rs	42	43	6c60b85e59ef9571	10cd5aec687621e8	absolute	frp-core/tests/server_tls_enable_warning.rs	frp-core/src/config/server.rs:42-43	22
 frp-core/src/config/server.rs	42	56	6c60b85e59ef9571	f2c9c1112b74d0d9	absolute	frp-core/src/config/tests.rs	frp-core/src/config/server.rs:42-56	3175
-frp-core/src/config/server.rs	48	51	4059c7cc6a64e278	7a8a19c93dc35fd5	absolute	docs/config.md	frp-core/src/config/server.rs:48-51	179
+frp-core/src/config/server.rs	48	51	4059c7cc6a64e278	7a8a19c93dc35fd5	absolute	docs/config.md	frp-core/src/config/server.rs:48-51	180
 frp-core/src/config/server.rs	502	504	dae399deaf9cd4f1	fa7c1f09e7380c32	absolute	frps/tests/cli_exit_codes.rs	frp-core/src/config/server.rs:502-504	543
 frp-core/src/config/server.rs	502	504	dae399deaf9cd4f1	fa7c1f09e7380c32	absolute	frps/tests/cli_exit_codes.rs	frp-core/src/config/server.rs:502-504	707
 frp-core/src/config/server.rs	539	540	1313ee3c592e7c09	a2c2339691fc48fb	absolute	frp-core/src/config/tests.rs	frp-core/src/config/server.rs:539-540	3192
 frp-core/src/config/server.rs	979	-	10e4a58bc6840284	-	absolute	frp-core/src/cli/frps.rs	frp-core/src/config/server.rs:979	768
 frp-core/src/config/strict.rs	287	-	4ba34283495667da	-	absolute	docs/developing.md	frp-core/src/config/strict.rs:287	2438
 frp-core/src/config/strict.rs	31	-	42daa6fe1deb76a8	-	absolute	docs/config.md	frp-core/src/config/strict.rs:31	22
-frp-core/src/config/strict.rs	560	-	85c345d89f06ebb1	-	absolute	docs/config.md	frp-core/src/config/strict.rs:560	972
+frp-core/src/config/strict.rs	560	-	85c345d89f06ebb1	-	absolute	docs/config.md	frp-core/src/config/strict.rs:560	973
 frp-core/src/config/strict.rs	560	-	85c345d89f06ebb1	-	absolute	docs/developing.md	frp-core/src/config/strict.rs:560	2443
 frp-core/src/config/tests.rs	11719	-	c9d3a0a444b533e2	-	absolute	frp-core/src/config/tests.rs	frp-core/src/config/tests.rs:11719	16295
 frp-core/src/config/tests.rs	11744	-	f4eced1d7c766887	-	absolute	frp-core/src/config/tests.rs	frp-core/src/config/tests.rs:11744	16295
@@ -359,9 +359,9 @@ frp-server/Cargo.toml	66	-	7beb050a2fe3096c	-	absolute	docs/developing.md	frp-se
 frp-server/src/control/bridge.rs	365	-	574cd08384c40fbb	-	absolute	docs/developing.md	frp-server/src/control/bridge.rs:365	470
 frp-server/src/control/bridge/assign.rs	147	-	81789487472f29e5	-	absolute	docs/developing.md	frp-server/src/control/bridge/assign.rs:147	469
 frp-server/src/control/login.rs	1023	-	8aa5c0bc253b0a26	-	absolute	frp-server/src/service.rs	frp-server/src/control/login.rs:1023	1318
-frp-server/src/control/login.rs	302	-	ad991b5380f15db1	-	absolute	frp-server/tests/http_plugin.rs	frp-server/src/control/login.rs:302	298
-frp-server/src/control/login.rs	388	-	6d538247ab18642c	-	shorthand	frp-server/tests/http_plugin.rs	:388	301
-frp-server/src/control/login.rs	448	-	c2d161844e415cc6	-	shorthand	frp-server/tests/http_plugin.rs	:448	300
+frp-server/src/control/login.rs	302	-	ad991b5380f15db1	-	absolute	frp-server/tests/http_plugin.rs	frp-server/src/control/login.rs:302	297
+frp-server/src/control/login.rs	388	-	6d538247ab18642c	-	shorthand	frp-server/tests/http_plugin.rs	:388	300
+frp-server/src/control/login.rs	448	-	c2d161844e415cc6	-	shorthand	frp-server/tests/http_plugin.rs	:448	299
 frp-server/src/control/login.rs	976	992	73668ab261053792	d711da9357ff65c6	absolute	frp-core/tests/v2_handshake_round14.rs	frp-server/src/control/login.rs:976-992	74
 frp-server/src/control/login/auth.rs	121	126	afac263eee718a25	e9a525627fb6ff55	absolute	frp-server/src/control/login/login_order_tests.rs	frp-server/src/control/login/auth.rs:121-126	143
 frp-server/src/control/login/auth.rs	332	372	0cd8898007aed5a2	f9e25484e39b9021	absolute	frp-server/src/service.rs	frp-server/src/control/login/auth.rs:332-372	1256
@@ -369,7 +369,7 @@ frp-server/src/control/login/auth.rs	414	-	22e93c8f1f75df32	-	absolute	frp-serve
 frp-server/src/control/login/auth.rs	415	428	31c95f9f6f5d5651	533289851aa2b052	absolute	frp-server/src/control/login/login_order_tests.rs	frp-server/src/control/login/auth.rs:415-428	278
 frp-server/src/control/login/throttle.rs	58	-	2ebe67a34c35c783	-	absolute	frp-server/src/control/login/login_order_tests.rs	frp-server/src/control/login/throttle.rs:58	200
 frp-server/src/control/login/throttle.rs	58	-	2ebe67a34c35c783	-	absolute	frp-server/src/control/login/login_order_tests.rs	frp-server/src/control/login/throttle.rs:58	208
-frp-server/src/control/login/throttle.rs	91	-	ee5acfa7bf9f2b89	-	absolute	frp-server/src/ssh_gateway/session.rs	frp-server/src/control/login/throttle.rs:91	432
+frp-server/src/control/login/throttle.rs	91	-	ee5acfa7bf9f2b89	-	absolute	frp-server/src/ssh_gateway/session.rs	frp-server/src/control/login/throttle.rs:91	440
 frp-server/src/control/login/throttle.rs	91	-	ee5acfa7bf9f2b89	-	absolute	frp-server/src/ssh_gateway/tests.rs	frp-server/src/control/login/throttle.rs:91	162
 frp-server/src/control/nathole.rs	379	-	2160c39f8cd87698	-	absolute	frp-server/src/service.rs	frp-server/src/control/nathole.rs:379	1258
 frp-server/src/control/nathole.rs	454	-	5b2f2283b730192f	-	absolute	frp-server/tests/visitor_allow_users_e2e.rs	frp-server/src/control/nathole.rs:454	8

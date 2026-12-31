@@ -1,6 +1,6 @@
 # Configuration Reference
 
-Complete field reference for frp-rs `frps.toml` and `frpc.toml`. Each row's **Go frp Equivalent** cell names the Go frp v0.72.0 `json` key
+Complete field reference for frp-rs `frps.toml` and `frpc.toml`. Each row's **Go frp Equivalent** cell names the Go frp v0.73.0 `json` key
 that field corresponds to, or a `—` marker recording that frp-rs extends or diverges from Go, or one of the documented non-token shapes `**Required.**`, `` `sk` / `secretKey` `` and `` `transport.wireProtocol = "v2"` ``. `scripts/tests/docs-go-column.sh` checks the column row by row against a key set re-derived from `pkg/config/v1` (`scripts/tests/docs-go-column-go-keys.txt`).
 
 ---
@@ -157,6 +157,7 @@ Server-side HTTP plugins. Each entry is an external HTTP service called on lifec
 | `url` | `string` | **required** | — (frp-rs extension: not a Go v0.71.0 config key — `url` is absent from the recorded `pkg/config/v1` key set, `scripts/tests/docs-go-column-go-keys.txt`) | URL of the plugin server (e.g. `"http://127.0.0.1:4000/handler"`). |
 | `ops` | `string[]` | `[]` | `ops` | Operations this plugin handles: `"login"`, `"new_proxy"`, `"close_proxy"`. Empty = all operations. |
 | `timeout` | `u64` | `5` | — (frp-rs extension: not a Go v0.71.0 config key — `timeout` is absent from the recorded `pkg/config/v1` key set, `scripts/tests/docs-go-column-go-keys.txt`) | Timeout in seconds for HTTP calls to the plugin. |
+| `timeout_seconds` | `i64` | `30` | `timeoutSeconds` | Timeout in seconds for HTTP calls to the plugin (`httpPlugins.timeoutSeconds`, Go #5696). Unset or `0` completes to `30` (or legacy `timeout` when `> 0`); negative values are rejected at validation. |
 | `enable_control` | `bool` | `false` | — (frp-rs extension: not a Go v0.71.0 config key — `enableControl` is absent from the recorded `pkg/config/v1` key set, `scripts/tests/docs-go-column-go-keys.txt`) | When true, the plugin response determines approve/reject. When false, the plugin is notify-only. |
 
 ### `[feature]` Section

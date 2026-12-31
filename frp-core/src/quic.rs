@@ -219,6 +219,18 @@ impl QuicStream {
     pub fn into_split(self) -> (quinn::RecvStream, quinn::SendStream) {
         (self.recv, self.send)
     }
+
+    /// Return a `'static` future that completes when the peer acknowledges all
+    /// sent stream data (including `FIN`), sends `STOP_SENDING`, or the
+    /// connection closes.
+    pub fn stopped(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Option<quinn::VarInt>, quinn::StoppedError>>
+           + Send
+           + Sync
+           + 'static {
+        self.send.stopped()
+    }
 }
 
 /// Handle to an established QUIC connection. Allows opening and accepting
@@ -281,6 +293,11 @@ impl QuicConnection {
     /// `CONNECTION_CLOSE`, or via idle/reset timeout; Go frp `#5713`).
     pub fn is_closed(&self) -> bool {
         self.conn.close_reason().is_some()
+    }
+
+    /// Return the connection close reason, if the connection has closed.
+    pub fn close_reason(&self) -> Option<String> {
+        self.conn.close_reason().map(|e| e.to_string())
     }
 
     /// Increase or reduce the peer-initiated bidirectional stream credit.
@@ -492,6 +509,11 @@ impl QuicListener {
             .await
             .map_err(|e| io::Error::other(format!("quinn accept conn: {e}")))?;
         Ok(QuicConnection { conn })
+    }
+
+    /// Close the underlying QUIC endpoint immediately with an application reason.
+    pub fn close(&self, reason: &[u8]) {
+        self.endpoint.close(0u32.into(), reason);
     }
 }
 

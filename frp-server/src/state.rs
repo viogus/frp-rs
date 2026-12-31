@@ -453,6 +453,10 @@ pub struct ControlTx {
     /// same `run_id` supersedes it (Go frp v0.72.0 `#5596`). `None` when the
     /// control did not arrive over tcp_mux, or in a build without it.
     pub mux_shutdown: Option<frp_core::mux::MuxShutdown>,
+    /// Cancels this control's transport session (e.g. QUIC connection)
+    /// immediately when a later login with the same `run_id` supersedes it
+    /// (Go frp `#5769`).
+    pub session_close: Option<CancellationToken>,
     pub client_addr: Option<SocketAddr>,
     pub login_time: Instant,
     /// Absolute Unix epoch timestamp of login, for dashboard v2 API.
