@@ -1,15 +1,15 @@
-# Go frp v0.72.1 → frp-rs Compatibility Audit
+# Go frp v0.73.0 → frp-rs Compatibility Audit
 
-> Source-level comparison. Updated 2026-12-14; local compat re-verified against Go
-> frp v0.72.1 2026-12-14 (gates: 86/86 compat on v0.72.1; 17/17 XTCP pairwise VPS
+> Source-level comparison. Updated 2026-12-31; local compat re-verified against Go
+> frp v0.73.0 2026-12-31 (gates: 86/86 compat on v0.73.0; 17/17 XTCP pairwise VPS
 > and protocol-matrix last verified on v0.72.0 2026-11-29:
 > 11/11).
 
 ## Summary
 
-frp-rs targets Go frp v0.72.1 wire compatibility. Core tunneling (TCP/UDP/HTTP/STCP/XTCP/SUDP/TCPMux), authentication, encryption, compression, all 5 transports, all 10 client plugin types (with `virtual_net` behind opt-in `vnet`), config coverage, SSH tunnel gateway, V2 AEAD protocol, and XTCP Go↔Rust cross-compat align with Go frp behavior (see notes below on feature gating and plugin subtleties).
+frp-rs targets Go frp v0.73.0 wire compatibility. Core tunneling (TCP/UDP/HTTP/STCP/XTCP/SUDP/TCPMux), authentication, encryption, compression, all 5 transports, all 10 client plugin types (with `virtual_net` behind opt-in `vnet`), config coverage, SSH tunnel gateway, V2 AEAD protocol, and XTCP Go↔Rust cross-compat align with Go frp behavior (see notes below on feature gating and plugin subtleties).
 
-**86 non-XTCP compatibility tests run against Go frp v0.72.1 (V2 included); the 17-test XTCP pairwise matrix targets Go frp v0.72.1 in CI (`xtcp-compat.yml`).**
+**86 non-XTCP compatibility tests run against Go frp v0.73.0 (V2 included); the 17-test XTCP pairwise matrix targets Go frp v0.73.0 in CI (`xtcp-compat.yml`).**
 
 ---
 
@@ -34,7 +34,7 @@ frp-rs targets Go frp v0.72.1 wire compatibility. Core tunneling (TCP/UDP/HTTP/S
 |-----------|------|--------|-------------|-------|
 | TCP | ✅ | ✅ | ✅ | Full interop verified by compat tests |
 | WebSocket | ✅ | ✅ | ✅ | Both client and server use Raw mode WsByteStream — treats all WS data frames as opaque bytes, tolerating Go frp TEXT frames with non-UTF-8 payload. Client masks outgoing frames per RFC 6455 §5.3. |
-| KCP | ✅ | ✅ | ✅ Full interop | Window 1024, MTU 1400. Go↔Rust KCP passes both directions, including KCP+TLS and KCP+tcpMux — Go frp v0.72.1 applies TLS and yamux over its KCP session layer exactly like TCP (frps `server/service.go` HandleListener runs CheckAndEnableTLSServerConn + fmux.Server over kcpListener; frpc `client/connector.go` realConnect applies TLS hooks with WithProtocol("kcp") and Open wraps in fmux.Client). Rust side uses the in-tree KCP implementation (kcp-go v5.6.13 aligned). |
+| KCP | ✅ | ✅ | ✅ Full interop | Window 1024, MTU 1400. Go↔Rust KCP passes both directions, including KCP+TLS and KCP+tcpMux — Go frp v0.73.0 applies TLS and yamux over its KCP session layer exactly like TCP (frps `server/service.go` HandleListener runs CheckAndEnableTLSServerConn + fmux.Server over kcpListener; frpc `client/connector.go` realConnect applies TLS hooks with WithProtocol("kcp") and Open wraps in fmux.Client). Rust side uses the in-tree KCP implementation (kcp-go v5.6.13 aligned). |
 | QUIC | ✅ | ✅ | ✅ Full interop | ALPN `"frp"`. Multi-stream QuicConnection wrapper accepts Go frp quic-go additional streams. Full Go↔Rust cross-compat verified. |
 | TLS | ✅ | ✅ | ✅ | `disableCustomTLSFirstByte` controls 0x17 prefix. Full interop with Go frp TLS. |
 
@@ -130,7 +130,7 @@ All key config fields implemented: `proxy_protocol_version` (v1/v2), `response_h
 
 ## Resolved (2026-06-28)
 
-1. **V2 AEAD encryption + capability negotiation** — ✅ Full implementation: Login plaintext, AEAD after LoginResp, crypto negotiation in handshake. V2 compat tests run against the Go frp v0.72.1 pre-built binary (V2 is included since v0.70.1).
+1. **V2 AEAD encryption + capability negotiation** — ✅ Full implementation: Login plaintext, AEAD after LoginResp, crypto negotiation in handshake. V2 compat tests run against the Go frp v0.73.0 pre-built binary (V2 is included since v0.70.1).
 
 2. **XTCP Go frp cross-compat** — ✅ Full implementation: server coordinates NAT analysis with address exchange. Compat tests guarded behind `RUN_XTCP=1` (requires public internet for STUN/NAT probes; `xtcp-compat.yml` runs 17/17 pairwise Go↔Rust cases cleanly against live RFC 5780 STUN).
 
@@ -139,7 +139,13 @@ All key config fields implemented: `proxy_protocol_version` (v1/v2), `response_h
 ## Out of Scope
 
 - **Pprof profiling endpoint** — out of scope (Go-specific; Rust equivalent is tokio-console)
-- **gRPC management API** — Go frp v0.72.1 has no gRPC; REST API covers all management
+- **gRPC management API** — Go frp v0.73.0 has no gRPC; REST API covers all management
+
+### Go frp v0.73.0 Parity (2026-12-31)
+
+- ✅ Server & transport hardening (`#707`, `#709`, `#711`): pool replenishment & tainted encrypted control writer teardown (`#5662`), `tcpmux` bare `407` before `200 OK` (`#5664`), single-stack IPv6/IPv4-mapped/zoned QUIC dial & deadlines (`#5670`, `#5706`), single trailing-dot domain normalization (`#5674`), capacity eviction of unreplied UDP forwarder sessions (`#5701`), periodic coarse-clock streaming traffic metrics (`#5760`, `#5761`), `httpPlugins` `timeoutSeconds`/4 MiB cap/cancellation/reaper `close_proxy` (`#5696`), `yamux` 512 KiB initial stream window & phase-locked keepalive (`#5685`, `#5730`), null-content rejection on mutable HTTP plugin hooks (`#5792`, `#5802`), bounded-backoff accept loops (`#5790`, `#5804`), QUIC reject `LoginResp` delivery & replaced-session close, SSH `authorized_keys` caching (`#5769`, `#5726`), and atomic metric reset on type-changing supersession (`#5788`, `#5773`).
+- ✅ Client, CLI, config & plugin parity (`#708`, `#710`): unified `dial_server`/handshake deadlines (`#5706`), 2 s `WaitDelay` on inherited `exec` pipes (`#5720`), NatHole probe cancellation & TTL restore (`#5709`), XTCP QUIC accept/dial bounds & streamless liveness (`#5748`, `#5710`, `#5713`, `#5714`), `--dashboard-tls-mode` bool hoist & TLS override (`#5721`, `#5722`), `int64` bandwidth & XTCP visitor duration bounds (`#5743`, `#5767`), full-duplex `http_proxy` streaming & `static_file` `HEAD` (`#5780`, `#5682`), `frpc` admin CLI `webServer.tls` + bracketed `[::1]` loopback support (`#5791`), and TUN drop on configure error (`#5766`).
+- ✅ Go compat & config-table baseline upgraded to `v0.73.0` (`277` json keys derived from tag `v0.73.0`).
 
 ### Go frp v0.72.1 Parity (2026-12-14)
 
@@ -150,7 +156,7 @@ All key config fields implemented: `proxy_protocol_version` (v1/v2), `response_h
 - ✅ Additional hardening verified during audit: visitor-type allowlist (`stcp`/`xtcp`/`sudp` for `NewVisitorConn`, `xtcp` for `NatHoleVisitor`), OIDC cross-subject `run_id` supersession guard, and already-covered upstream fixes `#5655` (yamux send-window `checked_add`), `#5608` (reserved port reuse check), `#5651` (per-connection spawned TLS peek), and post-`v0.72.1` `#5662` (pool miss does not send duplicate `ReqWorkConn`).
 
 ### Recently Fixed (2026-06-27)
-- ✅ Client reconnect: two-phase fast backoff (escalating phase, 20s cap) — matches Go frp v0.72.1's `fastBackoffImpl`
+- ✅ Client reconnect: two-phase fast backoff (escalating phase, 20s cap) — matches Go frp v0.73.0's `fastBackoffImpl`
 - ✅ Group load balancing: true round-robin with per-group atomic counter
 - ✅ Admin `/api/status`: reports actual `plugin`, `remote_addr`, `err`; status reflects registration state
 - ✅ Config reload: detects changed proxies via config_snapshot hash, supports CloseProxy+NewProxy cycle for add/remove/modify without restart
@@ -158,7 +164,7 @@ All key config fields implemented: `proxy_protocol_version` (v1/v2), `response_h
 - ✅ KCP parameters: window 128→1024, MTU 1400→1350 (matches Go frp) — *superseded 2026-11-11: the MTU is back to 1400, which is kcp-go's own default; see `docs/archive/notes/2026-11-11-kcp-mtu-1400.md`*
 - ✅ QUIC: verified both sides use one bidirectional stream per logical channel
 - ✅ Client `/api/metrics`: Prometheus-format metrics endpoint (traffic_in/out, connection_counts, current_conns) — matches server `/metrics`
-- ✅ KCP cross-compat: Rust↔Rust KCP + Go↔Rust KCP (plain, TLS, tcpMux) all pass in both directions — in-tree Rust KCP is aligned with Go kcp-go session layer (kcp-go v5.6.13), verified against Go frp v0.72.1
+- ✅ KCP cross-compat: Rust↔Rust KCP + Go↔Rust KCP (plain, TLS, tcpMux) all pass in both directions — in-tree Rust KCP is aligned with Go kcp-go session layer (kcp-go v5.6.13), verified against Go frp v0.73.0
 - ✅ QUIC cross-compat: Rust↔Rust QUIC transport test added (r2r); Go↔Rust guarded — stream model mismatch (Go quic-go multi-stream-per-connection vs Rust one-stream-per-connection) — *superseded: full Go↔Rust QUIC cross-compat enabled via multi-stream QuicConnection wrapper (`test_g2r_quic`, `test_r2g_quic`, multi-proxy, encrypted, and XTCP QUIC)*
 - ✅ Multi-port STUN, IPv6 parsing, session limit, stable key generation
 - ✅ Rust→Go HTTPS compat test: fixed TLS termination architecture (Go frps vhostHTTPSPort forwards raw TLS; local echo server upgraded to HTTPS with proper SSL error resilience)
@@ -188,9 +194,9 @@ All key config fields implemented: `proxy_protocol_version` (v1/v2), `response_h
 
 ## Go frp Compatibility Notes
 
-frp-rs targets protocol compatibility with Go frp v0.72.1. The full Go frp
-v0.72.1 cross-compatibility suite runs in CI (including the XTCP pairwise
-matrix on VPS and V2 over the v0.72.1 pre-built binaries). Coverage is broad
+frp-rs targets protocol compatibility with Go frp v0.73.0. The full Go frp
+v0.73.0 cross-compatibility suite runs in CI (including the XTCP pairwise
+matrix on VPS and V2 over the v0.73.0 pre-built binaries). Coverage is broad
 but not literally 100% — see [Known Limitations](#known-limitations) below.
 
 The per-surface parity details are in the tables above: V1/V2 wire protocol
@@ -203,7 +209,7 @@ specifics that are not already tabulated:
   probes). Both P2P data planes are supported — KCP+yamux and QUIC
   (`protocol="quic"`, the default; an empty `protocol` normalizes to `"quic"`,
   and the `quic` feature is default ON). Go visitors using the default
-  `protocol="quic"` interoperate with Rust providers: Go frp v0.72.1 sends the
+  `protocol="quic"` interoperate with Rust providers: Go frp v0.73.0 sends the
   peer `"ip:port"` as the QUIC TLS SNI, which upstream rustls 0.23 rejects as
   an invalid server name — frp-rs vendors rustls with a one-line server-side
   patch treating an invalid SNI as "no SNI" (equivalent to the upstream
@@ -299,7 +305,7 @@ labels its buckets as UTC on purpose, documented here and next to
 
 ## Known Limitations
 
-Current limitations as of frp-rs 0.72.1:
+Current limitations as of frp-rs 0.73.0:
 
 - **HTTP vhost reverse-proxy semantics**: frps forwards HTTP vhost traffic at
   the byte level (X-Forwarded-For and requestHeaders are injected, Host
@@ -319,7 +325,7 @@ Current limitations as of frp-rs 0.72.1:
   whereas standalone `metricsServer` (`dashboard` on `frps` / `admin` on `frpc`)
   protects `/metrics` and `/debug/pprof*` behind Basic Auth while leaving
   `/healthz` outside auth (matching Go's `metricsServer`).
-- **UDP bandwidth limiting**: frp-rs extension — Go frp v0.72.1's UDP
+- **UDP bandwidth limiting**: frp-rs extension — Go frp v0.73.0's UDP
   forwarder has no limiter. `bandwidthLimit` / `bandwidthLimitMode` throttle both
   TCP and UDP via a shared per-proxy `SharedBandwidthLimiter` with
   side-ownership semantics (`""` / `"client"` builds one shared two-way bucket
