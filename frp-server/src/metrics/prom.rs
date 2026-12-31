@@ -737,4 +737,133 @@ mod tests {
         dead.order.clear();
         dead.set.clear();
     }
+
+    /// #5788: superseding a proxy with a different type must atomically detach
+    /// old `ProxyMetrics` and clear the old `LAST_TRAFFIC` watermark so the new
+    /// type's Prometheus counter starts from 0 and advances only on new traffic,
+    /// without marking `(name, new_type)` as a dead series.
+    #[tokio::test]
+    async fn test_type_changing_supersession_isolates_prom_counters() {
+        let _guard = PROM_TEST_LOCK.lock().await;
+        register_all();
+        {
+            let mut dead = DEAD_TRAFFIC_SERIES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            dead.order.clear();
+            dead.set.clear();
+        }
+
+        let pname = "t-type-chg-p1";
+        let state = state_with_proxy(pname, 1024, 512).await;
+        let old_m = state.proxy_metrics.get(pname).expect("old metrics");
+        let old_guard = frp_core::metrics::ConnGuard::new(old_m.clone());
+        sync_from_state(&state).await;
+        let text = render_metrics_text();
+        assert!(
+            text.contains(&format!(
+                "frp_server_traffic_in{{name=\"{pname}\",type=\"tcp\"}} 1024"
+            )),
+            "initial tcp traffic_in missing:\n{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "frp_server_connection_counts{{name=\"{pname}\",type=\"tcp\"}} 1"
+            )),
+            "initial tcp connection_counts missing:\n{text}"
+        );
+
+        // Supersede "tcp" -> "udp" atomically via register_or_replace_with_metrics.
+        state
+            .proxy_manager
+            .register_or_replace_with_metrics(
+                "run-1".into(),
+                proxy_info(pname, "udp", "run-1", None, 2),
+                &state.proxy_metrics,
+            )
+            .await
+            .expect("type-changing supersession must succeed");
+        assert!(state.proxy_metrics.get(pname).is_none());
+        {
+            let dead = DEAD_TRAFFIC_SERIES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(
+                dead.set.contains(&(pname.to_string(), "tcp".to_string())),
+                "old (name, tcp) series must be retired to DEAD_TRAFFIC_SERIES"
+            );
+            assert!(
+                !dead.set.contains(&(pname.to_string(), "udp".to_string())),
+                "new (name, udp) series must NOT be marked dead"
+            );
+        }
+
+        // Immediate 0-byte scrape must not leak old bytes or active conn onto udp.
+        sync_from_state(&state).await;
+        let text = render_metrics_text();
+        assert!(
+            text.contains(&format!(
+                "frp_server_connection_counts{{name=\"{pname}\",type=\"udp\"}} 0"
+            )),
+            "new udp connection_counts must start at 0:\n{text}"
+        );
+        assert!(
+            !text.contains(&format!(
+                "frp_server_traffic_in{{name=\"{pname}\",type=\"udp\"}}"
+            )),
+            "old tcp bytes must never leak onto udp traffic_in at 0 bytes:\n{text}"
+        );
+        assert!(
+            !text.contains(&format!(
+                "frp_server_traffic_out{{name=\"{pname}\",type=\"udp\"}}"
+            )),
+            "old tcp bytes must never leak onto udp traffic_out at 0 bytes:\n{text}"
+        );
+
+        // Dropping the old guard and writing to the old Arc must not affect udp;
+        // recording 100/40 on the new udp proxy must advance udp counters to 100/40 only.
+        drop(old_guard);
+        old_m.record_traffic(500, 200);
+        state
+            .proxy_metrics
+            .get_or_create(pname)
+            .record_traffic(100, 40);
+        sync_from_state(&state).await;
+        let text = render_metrics_text();
+        assert!(
+            text.contains(&format!(
+                "frp_server_traffic_in{{name=\"{pname}\",type=\"udp\"}} 100"
+            )),
+            "udp traffic_in must advance only to 100:\n{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "frp_server_traffic_out{{name=\"{pname}\",type=\"udp\"}} 40"
+            )),
+            "udp traffic_out must advance only to 40:\n{text}"
+        );
+        {
+            let dead = DEAD_TRAFFIC_SERIES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(
+                !dead.set.contains(&(pname.to_string(), "udp".to_string())),
+                "live (name, udp) series must NOT be in DEAD_TRAFFIC_SERIES"
+            );
+        }
+
+        // Cleanup shared globals.
+        state.proxy_manager.remove(pname).await;
+        state.proxy_metrics.remove(pname);
+        proxy_removed(pname).await;
+        let _ = TRAFFIC_IN.remove_label_values(&[pname, "tcp"]);
+        let _ = TRAFFIC_OUT.remove_label_values(&[pname, "tcp"]);
+        let _ = TRAFFIC_IN.remove_label_values(&[pname, "udp"]);
+        let _ = TRAFFIC_OUT.remove_label_values(&[pname, "udp"]);
+        let mut dead = DEAD_TRAFFIC_SERIES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        dead.order.clear();
+        dead.set.clear();
+    }
 }

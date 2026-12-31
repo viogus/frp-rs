@@ -293,26 +293,26 @@ impl ProxyManager {
     }
 
     pub async fn register(&self, run_id: String, info: ProxyInfo) -> Result<(), String> {
-        self.register_inner(run_id, info, false).await.map(|_| ())
+        self.register_inner(run_id, info, false, None)
+            .await
+            .map(|_| ())
     }
 
     /// Register a proxy, replacing an older control generation's entry for
     /// the same name and returning the entry that was replaced.
     ///
-    /// The plain `register` rejects a name conflict. This variant allows
-    /// ONE exception: the superseding control of the same run_id (strictly
-    /// newer, non-zero control_id) re-registering a name its older
-    /// generation still holds after a handoff-barrier timeout. The
-    /// replaced entry is handed back so the caller can free the old
-    /// control's port mark exactly once (audit-fix: residual port-mark
-    /// leak on barrier-timeout supersession). control_id 0 (legacy
-    /// callers) is never replaced, and a different run_id never replaces.
+    /// Unlike plain `register`, allows a superseding control of the same
+    /// `run_id` (strictly newer, non-zero `control_id`) to re-register a name
+    /// its older generation still holds after a handoff-barrier timeout. The
+    /// replaced entry is returned so the caller frees the old port mark once
+    /// (audit-fix: residual port-mark leak on barrier-timeout supersession).
+    /// `control_id` 0 and different `run_id`s are never replaced.
     pub async fn register_or_replace(
         &self,
         run_id: String,
         info: ProxyInfo,
     ) -> Result<Option<Arc<ProxyInfo>>, String> {
-        self.register_inner(run_id, info, true).await
+        self.register_inner(run_id, info, true, None).await
     }
 
     async fn register_inner(
@@ -320,15 +320,18 @@ impl ProxyManager {
         run_id: String,
         info: ProxyInfo,
         replace: bool,
+        proxy_metrics: Option<&frp_core::metrics::ProxyMetricsRegistry>,
     ) -> Result<Option<Arc<ProxyInfo>>, String> {
         let name = info.name.clone();
         let group = info.group.clone();
         let info = Arc::new(info);
-        // Check-and-insert atomically on the DashMap entry (fixes TOCTOU).
-        // Must check BEFORE updating group index — if registration fails
-        // due to name conflict, the group index must not be polluted with
-        // a proxy name that belongs to a different (already-registered) proxy.
-        // The entry guard is not Send and is dropped before the .await below.
+        // Check, detach stale metrics/baseline on type change (Go frp #5788),
+        // and insert atomically under the DashMap shard write lock so readers
+        // (list/get) never pair the new type with old metrics or baselines.
+        // Lock order: proxies shard write -> proxy_metrics / LAST_TRAFFIC /
+        // DEAD_TRAFFIC_SERIES (pure sync; SCRAPE_LOCK is never awaited here).
+        // Must run before group-index updates so a conflict leaves groups clean.
+        // The entry guard is dropped before any .await below.
         let replaced: Option<Arc<ProxyInfo>> = match self.proxies.entry(name.clone()) {
             dashmap::mapref::entry::Entry::Occupied(mut entry) => {
                 let old = entry.get().clone();
@@ -341,10 +344,13 @@ impl ProxyManager {
                 if !replace || !qualified {
                     return Err(format!("proxy '{}' already registered", name));
                 }
+                let old_pt = old.proxy_type.as_str();
+                on_entry_registered(&name, &info.proxy_type, Some(old_pt), proxy_metrics);
                 entry.insert(info.clone());
                 Some(old)
             }
             dashmap::mapref::entry::Entry::Vacant(v) => {
+                on_entry_registered(&name, &info.proxy_type, None, proxy_metrics);
                 v.insert(info.clone());
                 None
             }
@@ -354,12 +360,6 @@ impl ProxyManager {
                 self.unindex_udp_port_if_not_live(&name, old_port);
             }
         }
-        #[cfg(feature = "dashboard")]
-        crate::metrics::prom::proxy_registered(
-            &name,
-            &info.proxy_type,
-            replaced.as_ref().map(|o| o.proxy_type.as_str()),
-        );
         if let Some(new_port) = udp_port_of(&info) {
             self.index_udp_port(&name, new_port);
             if self.proxies.get(&name).and_then(|r| udp_port_of(&r)) != Some(new_port) {
@@ -1015,6 +1015,39 @@ fn is_port_bindable_at(bind_addr: &str, port: u16, addr: &str) -> bool {
             false
         }
     }
+}
+
+impl ProxyManager {
+    /// Like [`Self::register_or_replace`], and atomically removes `name` from
+    /// `proxy_metrics` under the `proxies` shard write lock when supersession
+    /// changes `proxy_type` (Go frp #5788).
+    pub async fn register_or_replace_with_metrics(
+        &self,
+        run_id: String,
+        info: ProxyInfo,
+        proxy_metrics: &frp_core::metrics::ProxyMetricsRegistry,
+    ) -> Result<Option<Arc<ProxyInfo>>, String> {
+        self.register_inner(run_id, info, true, Some(proxy_metrics))
+            .await
+    }
+}
+
+/// Pure-sync hook executed while the `proxies` shard write lock is held.
+/// Preserves lock ordering: `proxies` -> `proxy_metrics` / `LAST_TRAFFIC` /
+/// `DEAD_TRAFFIC_SERIES` (never awaits `SCRAPE_LOCK`).
+fn on_entry_registered(
+    name: &str,
+    new_type: &str,
+    old_type: Option<&str>,
+    proxy_metrics: Option<&frp_core::metrics::ProxyMetricsRegistry>,
+) {
+    if let (Some(metrics), Some(old_pt)) = (proxy_metrics, old_type) {
+        if old_pt != new_type {
+            metrics.remove(name);
+        }
+    }
+    #[cfg(feature = "dashboard")]
+    crate::metrics::prom::proxy_registered(name, new_type, old_type);
 }
 
 #[cfg(test)]

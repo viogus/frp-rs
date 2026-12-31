@@ -232,7 +232,7 @@ pub(super) async fn handle_tcp_group_member_registration(
     // (audit-fix: residual port-mark leak on barrier-timeout supersession).
     let replaced = match state
         .proxy_manager
-        .register_or_replace(run_id.to_string(), info.clone())
+        .register_or_replace_with_metrics(run_id.to_string(), info.clone(), &state.proxy_metrics)
         .await
     {
         Ok(r) => r,
@@ -253,13 +253,6 @@ pub(super) async fn handle_tcp_group_member_registration(
         }
     };
     if let Some(old) = replaced {
-        super::registry::reset_metrics_if_type_changed(
-            state,
-            &old.proxy_type,
-            &np.proxy_type,
-            &np.proxy_name,
-        )
-        .await;
         if old.remote_port.is_some_and(|p| p > 0) {
             let mut port_counts = state.client_ports_used.write().await;
             if let Some(count) = port_counts.get_mut(run_id) {

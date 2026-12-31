@@ -308,7 +308,7 @@ pub(super) async fn register_proxy_entry(
     // so that STCP/XTCP visitors that arrive during the registration
     // window can find the proxy via sk_index fallback.
     let needs_sk_index = register_sk_index(state, np);
-
+    let pm = &state.proxy_metrics;
     // Supersession takeover: when the 10s handoff-barrier timeout
     // fires, the superseding control may re-register a name the old
     // control still holds. Port-consuming types (tcp/udp/sudp/
@@ -327,7 +327,7 @@ pub(super) async fn register_proxy_entry(
         let register_result = if replaceable {
             state
                 .proxy_manager
-                .register_or_replace(run_id.to_string(), info.clone())
+                .register_or_replace_with_metrics(run_id.to_string(), info.clone(), pm)
                 .await
         } else {
             state
@@ -354,15 +354,15 @@ pub(super) async fn register_proxy_entry(
         if (old.proxy_type == "tcp" || old.proxy_type == "udp" || old.proxy_type == "sudp")
             && old.remote_port.is_some_and(|p| p > 0)
         {
-            decrement_client_port_count(state, run_id).await;
+            let mut port_counts = state.client_ports_used.write().await;
+            if let Some(count) = port_counts.get_mut(run_id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    port_counts.remove(run_id);
+                }
+            }
         }
         free_replaced_port(state, &old, port).await;
-        // Detach old ProxyMetrics and scrub Prometheus baseline when
-        // supersession changes proxy_type (Go frp #5788) so old active
-        // connections and cumulative bytes never leak onto the new type.
-        // Same-type supersession preserves metrics continuity.
-        let (name, old_ty, new_ty) = (&np.proxy_name, &old.proxy_type, &np.proxy_type);
-        reset_metrics_if_type_changed(state, old_ty, new_ty, name).await;
     }
 
     // Track port usage per client (matching Go frp's portsUsedNum).
@@ -380,32 +380,6 @@ pub(super) async fn register_proxy_entry(
             .or_insert(1);
     }
     Ok(())
-}
-
-/// Detach `ProxyMetrics` (and scrub Prometheus's delta baseline when built with
-/// `dashboard`) if a superseding registration changed the proxy's type
-/// (Go frp #5788). Same-type supersession keeps existing metrics continuity.
-pub(super) async fn reset_metrics_if_type_changed(
-    state: &Arc<AppState>,
-    old_type: &str,
-    new_type: &str,
-    proxy_name: &str,
-) {
-    if old_type != new_type {
-        state.proxy_metrics.remove(proxy_name);
-        #[cfg(feature = "dashboard")]
-        crate::metrics::prom::proxy_removed(proxy_name).await;
-    }
-}
-
-async fn decrement_client_port_count(state: &Arc<AppState>, run_id: &str) {
-    let mut port_counts = state.client_ports_used.write().await;
-    if let Some(count) = port_counts.get_mut(run_id) {
-        *count = count.saturating_sub(1);
-        if *count == 0 {
-            port_counts.remove(run_id);
-        }
-    }
 }
 
 #[cfg(test)]
