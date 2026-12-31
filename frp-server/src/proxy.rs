@@ -1018,6 +1018,45 @@ fn is_port_bindable_at(bind_addr: &str, port: u16, addr: &str) -> bool {
 }
 
 impl ProxyManager {
+    /// Synchronously return `name`'s metrics entry only if its live registry
+    /// entry still has `expected_type`.
+    ///
+    /// Preserves lock ordering: `proxies` (read) -> `proxy_metrics` (read),
+    /// matching `on_entry_registered` so a stale caller holding an old
+    /// `ProxyInfo` can never observe a superseding proxy type's metrics.
+    pub fn snapshot_metrics(
+        &self,
+        name: &str,
+        expected_type: &str,
+        registry: &frp_core::metrics::ProxyMetricsRegistry,
+    ) -> Option<Arc<frp_core::metrics::ProxyMetrics>> {
+        let entry = self.proxies.get(name)?;
+        if entry.proxy_type != expected_type {
+            return None;
+        }
+        registry.get(name)
+    }
+
+    /// Visit every live proxy paired with its matching `ProxyMetrics` handle
+    /// while holding that proxy's `proxies` shard read lock.
+    ///
+    /// Preserves lock ordering: `proxies` (read) -> `proxy_metrics` (read,
+    /// released before `f` runs) -> caller sync locks (e.g. `LAST_TRAFFIC`),
+    /// matching `on_entry_registered` so neither a type-changing supersession
+    /// nor a removal can interleave between reading `(proxy_type, metrics)`
+    /// and updating delta baselines. Never perform `.await` inside `f`.
+    pub fn for_each_with_metrics(
+        &self,
+        registry: &frp_core::metrics::ProxyMetricsRegistry,
+        mut f: impl FnMut(&ProxyInfo, Option<Arc<frp_core::metrics::ProxyMetrics>>),
+    ) {
+        for entry in self.proxies.iter() {
+            let info = entry.value();
+            let metrics = registry.get(&info.name);
+            f(info, metrics);
+        }
+    }
+
     /// Like [`Self::register_or_replace`], and atomically removes `name` from
     /// `proxy_metrics` under the `proxies` shard write lock when supersession
     /// changes `proxy_type` (Go frp #5788).

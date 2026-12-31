@@ -231,14 +231,6 @@ impl QuicStream {
            + 'static {
         self.send.stopped()
     }
-
-    /// Gracefully finish the send half and wait up to `timeout` for the peer to
-    /// acknowledge receipt (or stop the stream) before tearing down the
-    /// connection.
-    pub async fn finish_and_wait_ack(&mut self, timeout: std::time::Duration) {
-        let _ = self.send.finish();
-        let _ = tokio::time::timeout(timeout, self.send.stopped()).await;
-    }
 }
 
 /// Handle to an established QUIC connection. Allows opening and accepting

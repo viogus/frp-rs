@@ -15,7 +15,8 @@ use std::os::unix::fs::PermissionsExt;
 /// Minimum age (`now - mtime`) before a parsed `authorized_keys` snapshot is
 /// eligible to be cached as stable. Prevents the classic racy-clean bug where
 /// an in-place overwrite inside the filesystem's timestamp granularity shares
-/// the same `(dev, ino, mode, len, mtime)` as the previous read (Go frp `#5726`).
+/// the same `(dev, ino, mode, ctime, ctime_nsec, len, mtime)` as the previous
+/// read (Go frp `#5726`).
 const AUTHORIZED_KEYS_STABLE_AGE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +27,10 @@ struct AuthorizedKeysFileId {
     ino: u64,
     #[cfg(unix)]
     mode: u32,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
     #[cfg(not(unix))]
     readonly: bool,
     len: u64,
@@ -42,6 +47,8 @@ impl AuthorizedKeysFileId {
                 dev: meta.dev(),
                 ino: meta.ino(),
                 mode: meta.mode(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
                 len: meta.len(),
                 modified,
             })
@@ -203,6 +210,14 @@ fn refresh_authorized_keys(cached: &mut CachedAuthorizedKeys, path: &Path, now: 
             return;
         }
     };
+    if !meta.is_file() {
+        clear_authorized_keys_cache(cached);
+        tracing::warn!(
+            path = %path.display(),
+            "SSH gateway: authorized_keys path is not a regular file; clearing cache (fail-closed)"
+        );
+        return;
+    }
     let file_id = AuthorizedKeysFileId::from_metadata(&meta);
     if let (Some(current), Some(previous)) = (&file_id, &cached.file_id) {
         if current == previous && current.is_stable(now) {

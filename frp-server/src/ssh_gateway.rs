@@ -170,9 +170,15 @@ impl SshListener {
                         .into(),
                 );
             }
-            tracing::warn!(
-                "SSH gateway: no authorized_keys and no server_token configured — ANY SSH client can connect without authentication and register proxies (allowNoneAuth = true)"
-            );
+            if authorized_keys.is_configured() {
+                tracing::warn!(
+                    "SSH gateway: authorized_keys_file is configured with 0 loaded keys and no server_token — none auth remains disabled (fail-closed) until valid keys are loaded (allowNoneAuth = true)"
+                );
+            } else {
+                tracing::warn!(
+                    "SSH gateway: no authorized_keys and no server_token configured — ANY SSH client can connect without authentication and register proxies (allowNoneAuth = true)"
+                );
+            }
         }
 
         Ok(Some(Self {

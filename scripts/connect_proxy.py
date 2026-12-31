@@ -83,7 +83,8 @@ def handle(conn):
                         body = b""
                     break
             new_line = f"{parts[0]} {url.path or '/'}{('?' + url.query) if url.query else ''} HTTP/1.1".encode()
-            forwarded = new_line + b"\r\n" + header_part.split(b"\r\n", 1)[1] + b"\r\n\r\n" + body
+            _, sep, raw_headers = header_part.partition(b"\r\n")
+            forwarded = new_line + (b"\r\n" + raw_headers if sep else b"") + b"\r\n\r\n" + body
             upstream.sendall(forwarded)
             pipe(upstream, conn)
         else:

@@ -75,9 +75,11 @@ type TrafficPair = (u64, u64);
 /// Used to compute per-scrape deltas so Prometheus counters accumulate
 /// monotonically (`rate()` in PromQL requires counters to never decrease).
 ///
-/// Uses `std::sync::Mutex` and is locked ONCE per `sync_from_state` pass
-/// (strictly after all `.await`s so no `MutexGuard` ever crosses a suspend
-/// point), eliminating O(N) tokio mutex acquisitions and per-proxy String clones.
+/// Uses `std::sync::Mutex` (never held across an `.await`, so the future
+/// stays `Send`) and is acquired per proxy inside `for_each_with_metrics`
+/// strictly under `proxies` (read) -> `LAST_TRAFFIC`, matching
+/// `on_entry_registered`'s lock order so supersession cannot race baseline
+/// updates.
 static LAST_TRAFFIC: LazyLock<std::sync::Mutex<HashMap<String, (String, TrafficPair)>>> =
     LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
@@ -180,36 +182,26 @@ pub async fn sync_from_state(state: &AppState) {
     PROXY_COUNTS_DETAILED.reset();
     CONNECTION_COUNTS.reset();
 
-    let proxies = state.proxy_manager.list().await;
-    let mut type_counts: HashMap<&str, i64> = HashMap::new();
-
+    let mut type_counts: HashMap<String, i64> = HashMap::new();
     let mut type_changed_dead: Vec<(String, String)> = Vec::new();
-    // Hold the baseline mutex once across the pure-sync proxy loop (no `.await`
-    // inside this block so the future stays `Send`).
-    {
-        let mut last_traffic = LAST_TRAFFIC.lock().unwrap_or_else(|e| e.into_inner());
-        for p in &proxies {
-            *type_counts.entry(p.proxy_type.as_str()).or_default() += 1;
+    let mut updates: Vec<(String, String, i64, u64, u64)> = Vec::new();
 
-            let snap = state
-                .proxy_metrics
-                .get(&p.name)
-                .map(|m| m.snapshot())
-                .unwrap_or_else(|| frp_core::metrics::MetricsSnapshot {
-                    bytes_in: 0,
-                    bytes_out: 0,
-                    current_conns: 0,
-                    total_conns: 0,
-                });
-
+    // Pair each live ProxyInfo with its ProxyMetrics and update LAST_TRAFFIC
+    // while holding the entry's `proxies` shard read lock (lock order:
+    // proxies [R] -> proxy_metrics [R, released] -> LAST_TRAFFIC [W, released]),
+    // matching `on_entry_registered`. This closes the forward race (new type
+    // paired with old metrics), the reverse race (stale type reading new type's
+    // metrics), and the post-snapshot race (stale type restoring a removed
+    // LAST_TRAFFIC baseline after supersession).
+    state
+        .proxy_manager
+        .for_each_with_metrics(&state.proxy_metrics, |p, metrics| {
+            let snap = metrics.map(|m| m.snapshot()).unwrap_or_default();
             let pt = &p.proxy_type;
             let pn = &p.name;
+            *type_counts.entry(pt.clone()).or_default() += 1;
 
-            PROXY_COUNTS_DETAILED.with_label_values(&[pt, pn]).set(1);
-            CONNECTION_COUNTS
-                .with_label_values(&[pn, pt])
-                .set(snap.current_conns);
-
+            let mut last_traffic = LAST_TRAFFIC.lock().unwrap_or_else(|e| e.into_inner());
             // Delta-tracking: compute bytes since last scrape and inc_by(delta).
             // Updated in place when the proxy type matches (zero String clones).
             let (delta_in, delta_out) = match last_traffic.get_mut(pn.as_str()) {
@@ -241,12 +233,27 @@ pub async fn sync_from_state(state: &AppState) {
                     (snap.bytes_in, snap.bytes_out)
                 }
             };
-            if delta_in > 0 {
-                TRAFFIC_IN.with_label_values(&[pn, pt]).inc_by(delta_in);
-            }
-            if delta_out > 0 {
-                TRAFFIC_OUT.with_label_values(&[pn, pt]).inc_by(delta_out);
-            }
+            drop(last_traffic);
+
+            updates.push((
+                pn.clone(),
+                pt.clone(),
+                snap.current_conns,
+                delta_in,
+                delta_out,
+            ));
+        });
+
+    for (pn, pt, current_conns, delta_in, delta_out) in &updates {
+        PROXY_COUNTS_DETAILED.with_label_values(&[pt, pn]).set(1);
+        CONNECTION_COUNTS
+            .with_label_values(&[pn, pt])
+            .set(*current_conns);
+        if *delta_in > 0 {
+            TRAFFIC_IN.with_label_values(&[pn, pt]).inc_by(*delta_in);
+        }
+        if *delta_out > 0 {
+            TRAFFIC_OUT.with_label_values(&[pn, pt]).inc_by(*delta_out);
         }
     }
     for (old_name, old_pt) in type_changed_dead {
@@ -259,7 +266,7 @@ pub async fn sync_from_state(state: &AppState) {
     // deltas from zero instead of stalling against the pre-removal total.
 
     for (pt, count) in &type_counts {
-        PROXY_COUNTS.with_label_values(&[*pt]).set(*count);
+        PROXY_COUNTS.with_label_values(&[pt.as_str()]).set(*count);
     }
 
     // Pool metrics — aggregate from AppState counters + per-client PoolStats
@@ -860,6 +867,103 @@ mod tests {
         let _ = TRAFFIC_OUT.remove_label_values(&[pname, "tcp"]);
         let _ = TRAFFIC_IN.remove_label_values(&[pname, "udp"]);
         let _ = TRAFFIC_OUT.remove_label_values(&[pname, "udp"]);
+        let mut dead = DEAD_TRAFFIC_SERIES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        dead.order.clear();
+        dead.set.clear();
+    }
+
+    #[tokio::test]
+    async fn test_reverse_toctou_stale_type_cannot_read_new_type_metrics() {
+        let _guard = PROM_TEST_LOCK.lock().await;
+        register_all();
+        {
+            let mut dead = DEAD_TRAFFIC_SERIES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            dead.order.clear();
+            dead.set.clear();
+        }
+
+        let pname = "t-rev-toctou-p1";
+        let state = state_with_proxy(pname, 50, 0).await;
+        let stale_tcp_info = state.proxy_manager.get(pname).await.expect("tcp proxy");
+        assert_eq!(stale_tcp_info.proxy_type, "tcp");
+
+        // Baseline scrape records 50 bytes on tcp.
+        sync_from_state(&state).await;
+        let before = render_metrics_text();
+        assert!(
+            before.contains(&format!(
+                "frp_server_traffic_in{{name=\"{pname}\",type=\"tcp\"}} 50"
+            )),
+            "baseline tcp traffic_in missing:\n{before}"
+        );
+
+        // Supersede tcp -> http after stale_tcp_info was snapshotted, then record 200 bytes on http.
+        state
+            .proxy_manager
+            .register_or_replace_with_metrics(
+                "run-1".into(),
+                proxy_info(pname, "http", "run-1", None, 2),
+                &state.proxy_metrics,
+            )
+            .await
+            .expect("tcp -> http supersession must succeed");
+        state
+            .proxy_metrics
+            .get_or_create(pname)
+            .record_traffic(200, 0);
+
+        // Stale tcp ProxyInfo must not read http's ProxyMetrics.
+        assert!(
+            state
+                .proxy_manager
+                .snapshot_metrics(pname, &stale_tcp_info.proxy_type, &state.proxy_metrics)
+                .is_none(),
+            "stale tcp ProxyInfo must not read http's ProxyMetrics"
+        );
+        assert!(
+            state
+                .proxy_manager
+                .snapshot_metrics(pname, "http", &state.proxy_metrics)
+                .is_some(),
+            "live http ProxyInfo must read http's ProxyMetrics"
+        );
+
+        // Scrape credits the 200 bytes only to http, with 0 additional bytes on tcp.
+        sync_from_state(&state).await;
+        let after = render_metrics_text();
+        assert!(
+            after.contains(&format!(
+                "frp_server_traffic_in{{name=\"{pname}\",type=\"tcp\"}} 50"
+            )),
+            "tcp traffic_in must stay at 50 (0 additional bytes):\n{after}"
+        );
+        assert!(
+            after.contains(&format!(
+                "frp_server_traffic_in{{name=\"{pname}\",type=\"http\"}} 200"
+            )),
+            "http traffic_in must receive exactly 200 bytes:\n{after}"
+        );
+        {
+            let last = LAST_TRAFFIC.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                last.get(pname),
+                Some(&("http".to_string(), (200, 0))),
+                "LAST_TRAFFIC must record http baseline, never stale tcp"
+            );
+        }
+
+        // Cleanup shared globals.
+        state.proxy_manager.remove(pname).await;
+        state.proxy_metrics.remove(pname);
+        proxy_removed(pname).await;
+        let _ = TRAFFIC_IN.remove_label_values(&[pname, "tcp"]);
+        let _ = TRAFFIC_OUT.remove_label_values(&[pname, "tcp"]);
+        let _ = TRAFFIC_IN.remove_label_values(&[pname, "http"]);
+        let _ = TRAFFIC_OUT.remove_label_values(&[pname, "http"]);
         let mut dead = DEAD_TRAFFIC_SERIES
             .lock()
             .unwrap_or_else(|e| e.into_inner());
