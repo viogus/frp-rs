@@ -174,14 +174,11 @@ pub(super) async fn tcp_group_listener(
                         }
                     }
                     Err(e) => {
-                        tracing::error!(
-                            port = %port,
-                            group = %group_name,
-                            error = %e,
-                            "TCP group '{}' accept error on port {}: {}",
-                            group_name, port, e,
-                        );
-                        break;
+                        let label = format!("TCP group '{}' (port {})", group_name, port);
+                        if !crate::vhost::warn_and_backoff_cancel(&label, &e, &cancel_token).await {
+                            break;
+                        }
+                        continue;
                     }
                 }
             }

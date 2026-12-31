@@ -121,7 +121,7 @@ pub(crate) async fn run_visitor_listener(config: VisitorListenerConfig) {
     info!(name = %name, bind_addr = %bind_addr, "Visitor '{}' listening on {}", name, bind_addr);
 
     // Parent cancellation token: every accepted connection gets a child token,
-    // cancelled when the listener exits (shutdown, accept error, or the
+    // cancelled when the listener exits (shutdown or the
     // listener task being aborted). In-flight connection tasks otherwise run
     // to completion after shutdown — an XTCP visitor with keep_tunnel_open
     // retries for up to an hour per connection. Go frpc cancels a per-visitor
@@ -240,397 +240,384 @@ pub(crate) async fn run_visitor_listener(config: VisitorListenerConfig) {
     });
 
     loop {
-        // Check graceful shutdown signal before each accept (Go frp compat:
-        // visitor listeners exit cleanly instead of being aborted).
-        if shutdown.load(Ordering::Relaxed) {
-            info!(name = %conn_cfg.name, "Visitor '{}' shutting down gracefully", conn_cfg.name);
-            listener_cancel.cancel();
+        let Some((user_conn, peer)) = accept_visitor_with_backoff(
+            || listener.accept(),
+            &conn_cfg.name,
+            &shutdown,
+            &listener_cancel,
+        )
+        .await
+        else {
             return;
-        }
+        };
+        frp_core::transport::set_nodelay(&user_conn);
+        frp_core::transport::set_send_recv_buffer(
+            &user_conn,
+            conn_cfg.transport.tcp_send_buffer_size,
+            conn_cfg.transport.tcp_recv_buffer_size,
+        );
+        debug!(name = %conn_cfg.name, peer = %peer, "Visitor '{}': user connection from {}", conn_cfg.name, peer);
 
-        match listener.accept().await {
-            Ok((user_conn, peer)) => {
-                frp_core::transport::set_nodelay(&user_conn);
-                frp_core::transport::set_send_recv_buffer(
-                    &user_conn,
-                    conn_cfg.transport.tcp_send_buffer_size,
-                    conn_cfg.transport.tcp_recv_buffer_size,
-                );
-                debug!(name = %conn_cfg.name, peer = %peer, "Visitor '{}': user connection from {}", conn_cfg.name, peer);
+        // Round-17 audit C: one Arc clone per connection instead of the
+        // ~16 String + transport-struct clones. The spawned task
+        // borrows from the Arc it owns (binds below).
+        let conn_cfg = conn_cfg.clone();
 
-                // Round-17 audit C: one Arc clone per connection instead of the
-                // ~16 String + transport-struct clones. The spawned task
-                // borrows from the Arc it owns (binds below).
-                let conn_cfg = conn_cfg.clone();
+        // Per-connection shutdown token: a child of the listener
+        // token, cancelled on listener exit so this task aborts its
+        // open-tunnel wait / pending bridge instead of running out its
+        // budget after shutdown has been requested. The child dies
+        // with the task — no pruning needed.
+        let conn_cancel = listener_cancel.child_token();
 
-                // Per-connection shutdown token: a child of the listener
-                // token, cancelled on listener exit so this task aborts its
-                // open-tunnel wait / pending bridge instead of running out its
-                // budget after shutdown has been requested. The child dies
-                // with the task — no pruning needed.
-                let conn_cancel = listener_cancel.child_token();
+        // XTCP: the listener's session slot + re-punch signal, shared
+        // with the background tasks above (Go v0.71 persistent tunnel).
+        // `start_armed` is `true` at startup, while parked, and during
+        // post-punch cooldown (Go `#5714`), dropping to `false` only
+        // while a hole punch is actively in flight.
+        let tunnel_slot = tunnel_slot.clone();
+        let start_tx = start_tx.clone();
+        let start_armed = start_armed.clone();
 
-                // XTCP: the listener's session slot + re-punch signal, shared
-                // with the background tasks above (Go v0.71 persistent tunnel).
-                // `start_armed` is `true` at startup, while parked, and during
-                // post-punch cooldown (Go `#5714`), dropping to `false` only
-                // while a hole punch is actively in flight.
-                let tunnel_slot = tunnel_slot.clone();
-                let start_tx = start_tx.clone();
-                let start_armed = start_armed.clone();
+        tokio::spawn(async move {
+            // Borrow the listener-invariant payload from the Arc this
+            // task owns (round-17 audit C) — no per-connection clones.
+            let sa: &str = &conn_cfg.server_addr;
+            let sp = conn_cfg.server_port;
+            let pt: &TransportProtocol = &conn_cfg.protocol;
+            let tls_enable = conn_cfg.tls_enable;
+            let tls_sn: &str = &conn_cfg.tls_server_name;
+            let tls_ca: &Option<String> = &conn_cfg.tls_ca_file;
+            let sn: &str = &conn_cfg.server_name;
+            let su: &str = &conn_cfg.server_user;
+            let sk: &str = &conn_cfg.secret_key;
+            let visitor_name: &str = &conn_cfg.name;
+            let vt: &str = &conn_cfg.visitor_type;
+            let fb_to: &str = &conn_cfg.fallback_to;
+            let u: &str = &conn_cfg.user;
+            let rid: &str = &conn_cfg.run_id;
+            let transport: &VisitorTransportConfig = &conn_cfg.transport;
+            let use_encryption = conn_cfg.use_encryption;
+            let use_compression = conn_cfg.use_compression;
+            let derived_key = conn_cfg.derived_key;
+            let fallback_timeout_ms = conn_cfg.fallback_timeout_ms;
 
-                tokio::spawn(async move {
-                    // Borrow the listener-invariant payload from the Arc this
-                    // task owns (round-17 audit C) — no per-connection clones.
-                    let sa: &str = &conn_cfg.server_addr;
-                    let sp = conn_cfg.server_port;
-                    let pt: &TransportProtocol = &conn_cfg.protocol;
-                    let tls_enable = conn_cfg.tls_enable;
-                    let tls_sn: &str = &conn_cfg.tls_server_name;
-                    let tls_ca: &Option<String> = &conn_cfg.tls_ca_file;
-                    let sn: &str = &conn_cfg.server_name;
-                    let su: &str = &conn_cfg.server_user;
-                    let sk: &str = &conn_cfg.secret_key;
-                    let visitor_name: &str = &conn_cfg.name;
-                    let vt: &str = &conn_cfg.visitor_type;
-                    let fb_to: &str = &conn_cfg.fallback_to;
-                    let u: &str = &conn_cfg.user;
-                    let rid: &str = &conn_cfg.run_id;
-                    let transport: &VisitorTransportConfig = &conn_cfg.transport;
-                    let use_encryption = conn_cfg.use_encryption;
-                    let use_compression = conn_cfg.use_compression;
-                    let derived_key = conn_cfg.derived_key;
-                    let fallback_timeout_ms = conn_cfg.fallback_timeout_ms;
+            // Dial options for STCP fallback (fresh connections only).
+            let plan = plan_visitor_dial(sa, sp, pt, tls_enable, tls_sn, tls_ca, transport);
+            let opts = plan.opts;
+            let yamux_keepalive = plan.yamux_keepalive_secs;
+            let yamux_idle_dead_timeout = plan.yamux_idle_dead_timeout_secs;
 
-                    // Dial options for STCP fallback (fresh connections only).
-                    let plan = plan_visitor_dial(sa, sp, pt, tls_enable, tls_sn, tls_ca, transport);
-                    let opts = plan.opts;
-                    let yamux_keepalive = plan.yamux_keepalive_secs;
-                    let yamux_idle_dead_timeout = plan.yamux_idle_dead_timeout_secs;
+            if vt == "xtcp" {
+                // --- XTCP persistent tunnel session (Go frp v0.71) ---
+                // The listener owns ONE hole-punched data-plane session,
+                // reused across user connections (Go getTunnelConn /
+                // openTunnel). A dead session is closed + re-punched in
+                // the background by process_tunnel_start_events; there is
+                // NO per-connection punch+retry loop anymore.
+                // Wrap in Option — P2P success arm moves it out via take().
+                let mut user_conn = Some(user_conn);
 
-                    if vt == "xtcp" {
-                        // --- XTCP persistent tunnel session (Go frp v0.71) ---
-                        // The listener owns ONE hole-punched data-plane session,
-                        // reused across user connections (Go getTunnelConn /
-                        // openTunnel). A dead session is closed + re-punched in
-                        // the background by process_tunnel_start_events; there is
-                        // NO per-connection punch+retry loop anymore.
-                        // Wrap in Option — P2P success arm moves it out via take().
-                        let mut user_conn = Some(user_conn);
-
-                        // Go openTunnel budget: openTunnel ALWAYS wraps the
-                        // ctx in a 20s timeout (xtcp.go:202-206), so with
-                        // fallback_to set the effective budget is
-                        // min(20s, fallback_timeout_ms) — never the raw
-                        // fallback timeout. A failing open signals the
-                        // background re-punch (startTunnelCh) inside the
-                        // budget.
-                        let budget = if fb_to.is_empty() {
-                            Duration::from_secs(20)
-                        } else {
-                            Duration::from_millis(fallback_timeout_ms.clamp(1, 20_000))
-                        };
-                        match open_tunnel(
-                            visitor_name,
-                            &tunnel_slot,
-                            &start_tx,
-                            &start_armed,
-                            &conn_cancel,
-                            budget,
-                        )
-                        .await
-                        {
-                            Ok(mut p2p_stream) => {
-                                // Shutdown boundary: don't start the P2P bridge —
-                                // drop the user connection and return.
-                                if conn_cancel.is_cancelled() {
-                                    info!(visitor_name = %visitor_name, "Visitor '{}': shutting down, abandoning XTCP P2P connection", visitor_name);
-                                    return; // drops the user connection unbridged
-                                }
-                                info!(visitor_name = %visitor_name, "Visitor '{}': XTCP P2P connected", visitor_name);
-                                let (user_r, user_w) = user_conn
-                                    .take()
-                                    .expect("user_conn set Some above, not yet consumed")
-                                    .into_split();
-                                let (p2p_r, p2p_w) = tokio::io::split(&mut p2p_stream);
-                                if let Some(key) = derived_key {
-                                    if !bridge_until_cancelled(
-                                        visitor_name,
-                                        "XTCP encrypted P2P",
-                                        "shutting down, aborting XTCP encrypted P2P bridge",
-                                        &conn_cancel,
-                                        frp_core::bridge::bridge_encrypted(
-                                            user_r,
-                                            user_w,
-                                            p2p_r,
-                                            p2p_w,
-                                            &key,
-                                            use_compression,
-                                            vec![],
-                                            None,
-                                            None,
-                                            false,
-                                        ),
-                                    )
-                                    .await
-                                    {
-                                        return; // drops both bridge halves
-                                    }
-                                } else if !bridge_until_cancelled(
-                                    visitor_name,
-                                    "XTCP",
-                                    "shutting down, aborting XTCP P2P bridge",
-                                    &conn_cancel,
-                                    frp_core::bridge::bridge_plain(
-                                        user_r,
-                                        user_w,
-                                        p2p_r,
-                                        p2p_w,
-                                        use_compression,
-                                        vec![],
-                                        None,
-                                    ),
-                                )
-                                .await
-                                {
-                                    return; // drops both bridge halves
-                                }
-                                return; // XTCP P2P succeeded (bridge ended)
-                            }
-                            Err(e) => {
-                                debug!(visitor_name = %visitor_name, error = %e, "Visitor '{}': open tunnel failed, trying STCP fallback: {}", visitor_name, e);
-                            }
-                        }
-
-                        // Unwrap user_conn for STCP fallback (tunnel open failed, so not moved).
-                        let Some(user_conn) = user_conn else {
-                            warn!(visitor_name = %visitor_name, "Visitor '{}': user_conn missing in XTCP fallback path", visitor_name);
-                            return;
-                        };
-
-                        // --- STCP fallback (hole punch failed) ---
-                        // STCP relay via NewVisitorConn on a fresh connection works against
-                        // Rust frps (which looks up the proxy in proxy_manager regardless of type).
-                        // Against Go frps v0.69.1, XTCP proxies do NOT create a custom listener
-                        // (only NatHoleController listener), so NewVisitorConn fails with
-                        // "custom listener for [X] doesn't exist". This is expected — Go frp's
-                        // XTCP fallback uses a separate STCP proxy+visitor, not the same proxy.
-                        // Open a NEW connection for STCP relay
-                        let raw_stream = match dial_server(&opts).await {
-                            Ok(io) => io,
-                            Err(e) => {
-                                debug!(visitor_name = %visitor_name, error = %e, "Visitor '{}': STCP fallback dial failed: {}", visitor_name, e);
-                                return;
-                            }
-                        };
-                        // Wrap in yamux when tcp_mux is enabled (Go frp compat).
-                        let mut _yamux_sess_fb: Option<YamuxSession> = None;
-                        let mut server_conn = if let (Some(ka), Some(ka_timeout)) =
-                            (yamux_keepalive, yamux_idle_dead_timeout)
-                        {
-                            match crate::control::wrap_client_mux(raw_stream, ka, ka_timeout).await
-                            {
-                                Ok((io, session)) => {
-                                    _yamux_sess_fb = session;
-                                    io
-                                }
-                                Err(e) => {
-                                    warn!(visitor_name = %visitor_name, error = %e, "Visitor '{}': yamux wrap failed: {}", visitor_name, e);
-                                    return;
-                                }
-                            }
-                        } else {
-                            raw_stream
-                        };
-
-                        let stcp_proxy_name = if fb_to.is_empty() { sn } else { fb_to };
-                        // Apply the visitor's own encryption/compression config to the
-                        // STCP fallback bridge. Go frp semantics: `fallbackTo` routes to
-                        // a SEPARATE STCP visitor with its own encryption config, but we
-                        // don't have access to that separate config here. Using the XTCP
-                        // visitor's encryption/compression is a pragmatic approximation
-                        // that is strictly better than the previous always-plain behavior.
-                        let nvc = crate::proxy::create_visitor_conn_msg(
-                            stcp_proxy_name,
-                            sk,
-                            use_encryption,
-                            use_compression,
-                            Some(su).filter(|s| !s.is_empty()),
-                            Some(u).filter(|s| !s.is_empty()),
-                            Some(rid).filter(|s| !s.is_empty()),
-                        );
-                        debug!(visitor_name = %visitor_name, "NewVisitorConn message prepared");
-                        if let Err(e) = write_visitor_conn_handshake(
-                            &mut server_conn,
-                            false,
-                            &nvc,
-                            transport.dial_timeout_secs,
-                        )
-                        .await
-                        {
-                            warn!(visitor_name = %visitor_name, error = %e, "Visitor '{}': STCP fallback send NewVisitorConn failed: {}", visitor_name, e);
-                            return;
-                        }
-                        info!(visitor_name = %visitor_name, stcp_proxy_name = %stcp_proxy_name, "Visitor '{}': fell back to STCP relay for '{}'", visitor_name, stcp_proxy_name);
-
-                        // Read NewVisitorConnResp before bridging. Bound the
-                        // wait (`#5706` preserves a 10s read timeout when
-                        // `dial_timeout_secs == 0`): a server that accepts the
-                        // dial but never answers must not pin this task (and
-                        // its user connection) for the lifetime of the tunnel.
-                        let resp_timeout =
-                            visitor_response_read_timeout(transport.dial_timeout_secs);
-                        match tokio::time::timeout(resp_timeout, server_conn.read_v1_frame()).await
-                        {
-                            Ok(Ok(FrpMessage::NewVisitorConnResp(resp))) => {
-                                if let Some(err) = resp.error {
-                                    warn!(visitor_name = %visitor_name, error = %err, "Visitor '{}': STCP server error: {}", visitor_name, err);
-                                    return;
-                                }
-                                debug!(visitor_name = %visitor_name, proxy_name = %resp.proxy_name, "Visitor '{}': STCP relay ready for '{}'", visitor_name, resp.proxy_name);
-                            }
-                            Ok(Ok(other)) => {
-                                warn!(visitor_name = %visitor_name, type_byte = %other.v1_type_byte(), "Visitor received unexpected response type");
-                                return;
-                            }
-                            Ok(Err(e)) => {
-                                warn!(visitor_name = %visitor_name, error = %e, "Visitor '{}': read NewVisitorConnResp failed: {}", visitor_name, e);
-                                return;
-                            }
-                            Err(_elapsed) => {
-                                warn!(visitor_name = %visitor_name, timeout = ?resp_timeout, "Visitor '{}': timed out waiting for NewVisitorConnResp", visitor_name);
-                                return;
-                            }
-                        }
-
-                        // Shutdown boundary: don't start the fallback relay —
+                // Go openTunnel budget: openTunnel ALWAYS wraps the
+                // ctx in a 20s timeout (xtcp.go:202-206), so with
+                // fallback_to set the effective budget is
+                // min(20s, fallback_timeout_ms) — never the raw
+                // fallback timeout. A failing open signals the
+                // background re-punch (startTunnelCh) inside the
+                // budget.
+                let budget = if fb_to.is_empty() {
+                    Duration::from_secs(20)
+                } else {
+                    Duration::from_millis(fallback_timeout_ms.clamp(1, 20_000))
+                };
+                match open_tunnel(
+                    visitor_name,
+                    &tunnel_slot,
+                    &start_tx,
+                    &start_armed,
+                    &conn_cancel,
+                    budget,
+                )
+                .await
+                {
+                    Ok(mut p2p_stream) => {
+                        // Shutdown boundary: don't start the P2P bridge —
                         // drop the user connection and return.
                         if conn_cancel.is_cancelled() {
-                            info!(visitor_name = %visitor_name, "Visitor '{}': shutting down, abandoning STCP fallback connection", visitor_name);
+                            info!(visitor_name = %visitor_name, "Visitor '{}': shutting down, abandoning XTCP P2P connection", visitor_name);
                             return; // drops the user connection unbridged
                         }
-
-                        relay_stcp_user_server(
-                            visitor_name,
-                            &conn_cancel,
-                            user_conn,
-                            server_conn,
-                            derived_key,
-                            use_compression,
-                            "STCP fallback",
-                        )
-                        .await;
-                    } else {
-                        // --- STCP relay path (TCP-based visitors) ---
-                        // Handles: stcp. SUDP is routed to the dedicated UDP
-                        // visitor (run_sudp_visitor_listener) before the accept
-                        // loop, so it never reaches this TCP path.
-                        let raw_stream = match dial_server(&opts).await {
-                            Ok(io) => io,
-                            Err(e) => {
-                                warn!(visitor_name = %visitor_name, error = %e, "Visitor '{}': dial server failed: {}", visitor_name, e);
-                                return;
-                            }
-                        };
-                        // Wrap in yamux when tcp_mux is enabled (Go frp compat).
-                        let mut _yamux_sess_stcp: Option<YamuxSession> = None;
-                        let mut server_conn = if let (Some(ka), Some(ka_timeout)) =
-                            (yamux_keepalive, yamux_idle_dead_timeout)
-                        {
-                            match crate::control::wrap_client_mux(raw_stream, ka, ka_timeout).await
+                        info!(visitor_name = %visitor_name, "Visitor '{}': XTCP P2P connected", visitor_name);
+                        let (user_r, user_w) = user_conn
+                            .take()
+                            .expect("user_conn set Some above, not yet consumed")
+                            .into_split();
+                        let (p2p_r, p2p_w) = tokio::io::split(&mut p2p_stream);
+                        if let Some(key) = derived_key {
+                            if !bridge_until_cancelled(
+                                visitor_name,
+                                "XTCP encrypted P2P",
+                                "shutting down, aborting XTCP encrypted P2P bridge",
+                                &conn_cancel,
+                                frp_core::bridge::bridge_encrypted(
+                                    user_r,
+                                    user_w,
+                                    p2p_r,
+                                    p2p_w,
+                                    &key,
+                                    use_compression,
+                                    vec![],
+                                    None,
+                                    None,
+                                    false,
+                                ),
+                            )
+                            .await
                             {
-                                Ok((io, session)) => {
-                                    _yamux_sess_stcp = session;
-                                    io
-                                }
-                                Err(e) => {
-                                    warn!(visitor_name = %visitor_name, error = %e, "Visitor '{}': yamux wrap failed: {}", visitor_name, e);
-                                    return;
-                                }
+                                return; // drops both bridge halves
                             }
-                        } else {
-                            raw_stream
-                        };
-
-                        let nvc = crate::proxy::create_visitor_conn_msg(
-                            sn,
-                            sk,
-                            use_encryption,
-                            use_compression,
-                            Some(su).filter(|s| !s.is_empty()),
-                            Some(u).filter(|s| !s.is_empty()),
-                            Some(rid).filter(|s| !s.is_empty()),
-                        );
-                        debug!(visitor_name = %visitor_name, "NewVisitorConn message prepared");
-                        if let Err(e) = write_visitor_conn_handshake(
-                            &mut server_conn,
-                            false,
-                            &nvc,
-                            transport.dial_timeout_secs,
+                        } else if !bridge_until_cancelled(
+                            visitor_name,
+                            "XTCP",
+                            "shutting down, aborting XTCP P2P bridge",
+                            &conn_cancel,
+                            frp_core::bridge::bridge_plain(
+                                user_r,
+                                user_w,
+                                p2p_r,
+                                p2p_w,
+                                use_compression,
+                                vec![],
+                                None,
+                            ),
                         )
                         .await
                         {
-                            warn!(visitor_name = %visitor_name, error = %e, "Visitor '{}': send NewVisitorConn failed: {}", visitor_name, e);
-                            return;
+                            return; // drops both bridge halves
                         }
-                        debug!(visitor_name = %visitor_name, sn = %sn, "Visitor '{}': sent NewVisitorConn for '{}'", visitor_name, sn);
-
-                        // Read NewVisitorConnResp before bridging. Bound the
-                        // wait (`#5706` preserves a 10s read timeout when
-                        // `dial_timeout_secs == 0`): a server that accepts the
-                        // dial but never answers must not pin this task (and
-                        // its user connection) for the lifetime of the tunnel.
-                        let resp_timeout =
-                            visitor_response_read_timeout(transport.dial_timeout_secs);
-                        match tokio::time::timeout(resp_timeout, server_conn.read_v1_frame()).await
-                        {
-                            Ok(Ok(FrpMessage::NewVisitorConnResp(resp))) => {
-                                if let Some(err) = resp.error {
-                                    warn!(visitor_name = %visitor_name, error = %err, "Visitor '{}': STCP server error: {}", visitor_name, err);
-                                    return;
-                                }
-                                debug!(visitor_name = %visitor_name, proxy_name = %resp.proxy_name, "Visitor '{}': STCP relay ready for '{}'", visitor_name, resp.proxy_name);
-                            }
-                            Ok(Ok(other)) => {
-                                warn!(visitor_name = %visitor_name, type_byte = %other.v1_type_byte(), "Visitor received unexpected response type");
-                                return;
-                            }
-                            Ok(Err(e)) => {
-                                warn!(visitor_name = %visitor_name, error = %e, "Visitor '{}': read NewVisitorConnResp failed: {}", visitor_name, e);
-                                return;
-                            }
-                            Err(_elapsed) => {
-                                warn!(visitor_name = %visitor_name, timeout = ?resp_timeout, "Visitor '{}': timed out waiting for NewVisitorConnResp", visitor_name);
-                                return;
-                            }
-                        }
-
-                        // Shutdown boundary: don't start the relay bridge —
-                        // drop the user connection and return.
-                        if conn_cancel.is_cancelled() {
-                            info!(visitor_name = %visitor_name, "Visitor '{}': shutting down, abandoning STCP connection", visitor_name);
-                            return; // drops the user connection unbridged
-                        }
-
-                        relay_stcp_user_server(
-                            visitor_name,
-                            &conn_cancel,
-                            user_conn,
-                            server_conn,
-                            derived_key,
-                            use_compression,
-                            "STCP",
-                        )
-                        .await;
+                        return; // XTCP P2P succeeded (bridge ended)
                     }
-                });
+                    Err(e) => {
+                        debug!(visitor_name = %visitor_name, error = %e, "Visitor '{}': open tunnel failed, trying STCP fallback: {}", visitor_name, e);
+                    }
+                }
+
+                // Unwrap user_conn for STCP fallback (tunnel open failed, so not moved).
+                let Some(user_conn) = user_conn else {
+                    warn!(visitor_name = %visitor_name, "Visitor '{}': user_conn missing in XTCP fallback path", visitor_name);
+                    return;
+                };
+
+                // --- STCP fallback (hole punch failed) ---
+                // STCP relay via NewVisitorConn on a fresh connection works against
+                // Rust frps (which looks up the proxy in proxy_manager regardless of type).
+                // Against Go frps v0.69.1, XTCP proxies do NOT create a custom listener
+                // (only NatHoleController listener), so NewVisitorConn fails with
+                // "custom listener for [X] doesn't exist". This is expected — Go frp's
+                // XTCP fallback uses a separate STCP proxy+visitor, not the same proxy.
+                // Open a NEW connection for STCP relay
+                let raw_stream = match dial_server(&opts).await {
+                    Ok(io) => io,
+                    Err(e) => {
+                        debug!(visitor_name = %visitor_name, error = %e, "Visitor '{}': STCP fallback dial failed: {}", visitor_name, e);
+                        return;
+                    }
+                };
+                // Wrap in yamux when tcp_mux is enabled (Go frp compat).
+                let mut _yamux_sess_fb: Option<YamuxSession> = None;
+                let mut server_conn = if let (Some(ka), Some(ka_timeout)) =
+                    (yamux_keepalive, yamux_idle_dead_timeout)
+                {
+                    match crate::control::wrap_client_mux(raw_stream, ka, ka_timeout).await {
+                        Ok((io, session)) => {
+                            _yamux_sess_fb = session;
+                            io
+                        }
+                        Err(e) => {
+                            warn!(visitor_name = %visitor_name, error = %e, "Visitor '{}': yamux wrap failed: {}", visitor_name, e);
+                            return;
+                        }
+                    }
+                } else {
+                    raw_stream
+                };
+
+                let stcp_proxy_name = if fb_to.is_empty() { sn } else { fb_to };
+                // Apply the visitor's own encryption/compression config to the
+                // STCP fallback bridge. Go frp semantics: `fallbackTo` routes to
+                // a SEPARATE STCP visitor with its own encryption config, but we
+                // don't have access to that separate config here. Using the XTCP
+                // visitor's encryption/compression is a pragmatic approximation
+                // that is strictly better than the previous always-plain behavior.
+                let nvc = crate::proxy::create_visitor_conn_msg(
+                    stcp_proxy_name,
+                    sk,
+                    use_encryption,
+                    use_compression,
+                    Some(su).filter(|s| !s.is_empty()),
+                    Some(u).filter(|s| !s.is_empty()),
+                    Some(rid).filter(|s| !s.is_empty()),
+                );
+                debug!(visitor_name = %visitor_name, "NewVisitorConn message prepared");
+                if let Err(e) = write_visitor_conn_handshake(
+                    &mut server_conn,
+                    false,
+                    &nvc,
+                    transport.dial_timeout_secs,
+                )
+                .await
+                {
+                    warn!(visitor_name = %visitor_name, error = %e, "Visitor '{}': STCP fallback send NewVisitorConn failed: {}", visitor_name, e);
+                    return;
+                }
+                info!(visitor_name = %visitor_name, stcp_proxy_name = %stcp_proxy_name, "Visitor '{}': fell back to STCP relay for '{}'", visitor_name, stcp_proxy_name);
+
+                // Read NewVisitorConnResp before bridging. Bound the
+                // wait (`#5706` preserves a 10s read timeout when
+                // `dial_timeout_secs == 0`): a server that accepts the
+                // dial but never answers must not pin this task (and
+                // its user connection) for the lifetime of the tunnel.
+                let resp_timeout = visitor_response_read_timeout(transport.dial_timeout_secs);
+                match tokio::time::timeout(resp_timeout, server_conn.read_v1_frame()).await {
+                    Ok(Ok(FrpMessage::NewVisitorConnResp(resp))) => {
+                        if let Some(err) = resp.error {
+                            warn!(visitor_name = %visitor_name, error = %err, "Visitor '{}': STCP server error: {}", visitor_name, err);
+                            return;
+                        }
+                        debug!(visitor_name = %visitor_name, proxy_name = %resp.proxy_name, "Visitor '{}': STCP relay ready for '{}'", visitor_name, resp.proxy_name);
+                    }
+                    Ok(Ok(other)) => {
+                        warn!(visitor_name = %visitor_name, type_byte = %other.v1_type_byte(), "Visitor received unexpected response type");
+                        return;
+                    }
+                    Ok(Err(e)) => {
+                        warn!(visitor_name = %visitor_name, error = %e, "Visitor '{}': read NewVisitorConnResp failed: {}", visitor_name, e);
+                        return;
+                    }
+                    Err(_elapsed) => {
+                        warn!(visitor_name = %visitor_name, timeout = ?resp_timeout, "Visitor '{}': timed out waiting for NewVisitorConnResp", visitor_name);
+                        return;
+                    }
+                }
+
+                // Shutdown boundary: don't start the fallback relay —
+                // drop the user connection and return.
+                if conn_cancel.is_cancelled() {
+                    info!(visitor_name = %visitor_name, "Visitor '{}': shutting down, abandoning STCP fallback connection", visitor_name);
+                    return; // drops the user connection unbridged
+                }
+
+                relay_stcp_user_server(
+                    visitor_name,
+                    &conn_cancel,
+                    user_conn,
+                    server_conn,
+                    derived_key,
+                    use_compression,
+                    "STCP fallback",
+                )
+                .await;
+            } else {
+                // --- STCP relay path (TCP-based visitors) ---
+                // Handles: stcp. SUDP is routed to the dedicated UDP
+                // visitor (run_sudp_visitor_listener) before the accept
+                // loop, so it never reaches this TCP path.
+                let raw_stream = match dial_server(&opts).await {
+                    Ok(io) => io,
+                    Err(e) => {
+                        warn!(visitor_name = %visitor_name, error = %e, "Visitor '{}': dial server failed: {}", visitor_name, e);
+                        return;
+                    }
+                };
+                // Wrap in yamux when tcp_mux is enabled (Go frp compat).
+                let mut _yamux_sess_stcp: Option<YamuxSession> = None;
+                let mut server_conn = if let (Some(ka), Some(ka_timeout)) =
+                    (yamux_keepalive, yamux_idle_dead_timeout)
+                {
+                    match crate::control::wrap_client_mux(raw_stream, ka, ka_timeout).await {
+                        Ok((io, session)) => {
+                            _yamux_sess_stcp = session;
+                            io
+                        }
+                        Err(e) => {
+                            warn!(visitor_name = %visitor_name, error = %e, "Visitor '{}': yamux wrap failed: {}", visitor_name, e);
+                            return;
+                        }
+                    }
+                } else {
+                    raw_stream
+                };
+
+                let nvc = crate::proxy::create_visitor_conn_msg(
+                    sn,
+                    sk,
+                    use_encryption,
+                    use_compression,
+                    Some(su).filter(|s| !s.is_empty()),
+                    Some(u).filter(|s| !s.is_empty()),
+                    Some(rid).filter(|s| !s.is_empty()),
+                );
+                debug!(visitor_name = %visitor_name, "NewVisitorConn message prepared");
+                if let Err(e) = write_visitor_conn_handshake(
+                    &mut server_conn,
+                    false,
+                    &nvc,
+                    transport.dial_timeout_secs,
+                )
+                .await
+                {
+                    warn!(visitor_name = %visitor_name, error = %e, "Visitor '{}': send NewVisitorConn failed: {}", visitor_name, e);
+                    return;
+                }
+                debug!(visitor_name = %visitor_name, sn = %sn, "Visitor '{}': sent NewVisitorConn for '{}'", visitor_name, sn);
+
+                // Read NewVisitorConnResp before bridging. Bound the
+                // wait (`#5706` preserves a 10s read timeout when
+                // `dial_timeout_secs == 0`): a server that accepts the
+                // dial but never answers must not pin this task (and
+                // its user connection) for the lifetime of the tunnel.
+                let resp_timeout = visitor_response_read_timeout(transport.dial_timeout_secs);
+                match tokio::time::timeout(resp_timeout, server_conn.read_v1_frame()).await {
+                    Ok(Ok(FrpMessage::NewVisitorConnResp(resp))) => {
+                        if let Some(err) = resp.error {
+                            warn!(visitor_name = %visitor_name, error = %err, "Visitor '{}': STCP server error: {}", visitor_name, err);
+                            return;
+                        }
+                        debug!(visitor_name = %visitor_name, proxy_name = %resp.proxy_name, "Visitor '{}': STCP relay ready for '{}'", visitor_name, resp.proxy_name);
+                    }
+                    Ok(Ok(other)) => {
+                        warn!(visitor_name = %visitor_name, type_byte = %other.v1_type_byte(), "Visitor received unexpected response type");
+                        return;
+                    }
+                    Ok(Err(e)) => {
+                        warn!(visitor_name = %visitor_name, error = %e, "Visitor '{}': read NewVisitorConnResp failed: {}", visitor_name, e);
+                        return;
+                    }
+                    Err(_elapsed) => {
+                        warn!(visitor_name = %visitor_name, timeout = ?resp_timeout, "Visitor '{}': timed out waiting for NewVisitorConnResp", visitor_name);
+                        return;
+                    }
+                }
+
+                // Shutdown boundary: don't start the relay bridge —
+                // drop the user connection and return.
+                if conn_cancel.is_cancelled() {
+                    info!(visitor_name = %visitor_name, "Visitor '{}': shutting down, abandoning STCP connection", visitor_name);
+                    return; // drops the user connection unbridged
+                }
+
+                relay_stcp_user_server(
+                    visitor_name,
+                    &conn_cancel,
+                    user_conn,
+                    server_conn,
+                    derived_key,
+                    use_compression,
+                    "STCP",
+                )
+                .await;
             }
-            Err(e) => {
-                warn!(name = %conn_cfg.name, error = %e, "Visitor '{}': accept error: {}", conn_cfg.name, e);
-                listener_cancel.cancel();
-                break;
-            }
-        }
+        });
     }
 }
 
@@ -718,5 +705,164 @@ async fn relay_stcp_user_server(
             ),
         )
         .await;
+    }
+}
+
+/// Backoff duration after a transient visitor `accept()` error (Go `#5790`/`#5804`).
+const VISITOR_ACCEPT_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Accept a visitor connection, retrying transient errors with bounded backoff
+/// without cancelling `listener_cancel`. Returns `None` only on shutdown or
+/// explicit cancellation of `listener_cancel`.
+async fn accept_visitor_with_backoff<T, F, Fut>(
+    mut accept_fn: F,
+    visitor_name: &str,
+    shutdown: &AtomicBool,
+    listener_cancel: &CancellationToken,
+) -> Option<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<T>>,
+{
+    loop {
+        if shutdown.load(Ordering::Relaxed) {
+            info!(name = %visitor_name, "Visitor '{}' shutting down gracefully", visitor_name);
+            listener_cancel.cancel();
+            return None;
+        }
+        let res = tokio::select! {
+            biased;
+            _ = listener_cancel.cancelled() => return None,
+            res = accept_fn() => res,
+        };
+        match res {
+            Ok(conn) => return Some(conn),
+            Err(e) => {
+                warn!(name = %visitor_name, error = %e, "Visitor '{}': accept error: {}", visitor_name, e);
+                tokio::select! {
+                    biased;
+                    _ = listener_cancel.cancelled() => return None,
+                    _ = tokio::time::sleep(VISITOR_ACCEPT_RETRY_BACKOFF) => {}
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod accept_backoff_tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::io;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn visitor_accept_retries_transient_errors_without_cancelling_listener() {
+        let queue = Arc::new(Mutex::new(VecDeque::from([
+            Err(io::Error::from_raw_os_error(libc::EMFILE)),
+            Err(io::Error::new(io::ErrorKind::ConnectionAborted, "aborted")),
+            Ok(7usize),
+        ])));
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let shutdown = AtomicBool::new(false);
+        let cancel = CancellationToken::new();
+        let start = tokio::time::Instant::now();
+
+        let q = queue.clone();
+        let a = attempts.clone();
+        let got = accept_visitor_with_backoff(
+            || {
+                let q = q.clone();
+                let a = a.clone();
+                async move {
+                    a.fetch_add(1, Ordering::SeqCst);
+                    q.lock().unwrap().pop_front().unwrap()
+                }
+            },
+            "stcp-test",
+            &shutdown,
+            &cancel,
+        )
+        .await;
+
+        assert_eq!(got, Some(7));
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert!(start.elapsed() >= VISITOR_ACCEPT_RETRY_BACKOFF * 2);
+        assert!(
+            !cancel.is_cancelled(),
+            "transient accept error must NOT cancel listener_cancel"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn visitor_accept_stops_and_cancels_on_shutdown_flag() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let cancel = CancellationToken::new();
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let s = shutdown.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            s.store(true, Ordering::Relaxed);
+        });
+
+        let a = attempts.clone();
+        let start = tokio::time::Instant::now();
+        let got: Option<()> = accept_visitor_with_backoff(
+            || {
+                let a = a.clone();
+                async move {
+                    a.fetch_add(1, Ordering::SeqCst);
+                    Err(io::Error::from_raw_os_error(libc::EMFILE))
+                }
+            },
+            "stcp-test",
+            &shutdown,
+            &cancel,
+        )
+        .await;
+
+        assert_eq!(got, None);
+        assert!(cancel.is_cancelled());
+        // Must have slept through the 50ms backoff before observing shutdown.
+        assert!(
+            start.elapsed() >= VISITOR_ACCEPT_RETRY_BACKOFF,
+            "expected >= {:?} backoff before observing shutdown, got {:?}",
+            VISITOR_ACCEPT_RETRY_BACKOFF,
+            start.elapsed()
+        );
+        assert!(
+            attempts.load(Ordering::SeqCst) == 1,
+            "expected one failed accept before shutdown check after backoff"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn visitor_accept_wakes_immediately_when_cancel_token_fires() {
+        let shutdown = AtomicBool::new(false);
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            cancel_clone.cancel();
+        });
+        let start = tokio::time::Instant::now();
+
+        let got: Option<()> = accept_visitor_with_backoff(
+            || async { Err(io::Error::from_raw_os_error(libc::EMFILE)) },
+            "stcp-test",
+            &shutdown,
+            &cancel,
+        )
+        .await;
+
+        assert_eq!(got, None);
+        assert!(cancel.is_cancelled());
+        assert!(
+            start.elapsed() >= Duration::from_millis(10)
+                && start.elapsed() < VISITOR_ACCEPT_RETRY_BACKOFF,
+            "cancel token must interrupt backoff sleep, elapsed={:?}",
+            start.elapsed()
+        );
     }
 }

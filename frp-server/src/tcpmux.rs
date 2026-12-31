@@ -340,8 +340,8 @@ pub async fn run_tcpmux_listener(
 
     loop {
         tokio::select! {
-            result = listener.accept() => {
-                let (mut stream, peer) = result?;
+            res = crate::vhost::accept_tcp(&listener, "TCPMux HTTP CONNECT", &shutdown_token) => {
+                let Some((mut stream, peer)) = res else { break; };
         let permit = state
             .conn_semaphore
             .as_ref()

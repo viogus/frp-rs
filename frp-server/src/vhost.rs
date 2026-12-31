@@ -839,8 +839,8 @@ pub async fn run_vhost_http_listener(
 
     loop {
         tokio::select! {
-            result = listener.accept() => {
-                let (stream, peer) = result?;
+            res = accept_tcp(&listener, "HTTP VHost", &shutdown_token) => {
+                let Some((stream, peer)) = res else { break; };
                 let permit = state
                     .conn_semaphore
                     .as_ref()
@@ -897,3 +897,203 @@ pub async fn run_vhost_http_listener(
 
 #[cfg(test)]
 mod tests;
+
+/// Backoff duration after a transient TCP `accept()` error (Go `#5790`/`#5804`).
+pub(crate) const ACCEPT_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Log a transient accept error and wait [`ACCEPT_RETRY_BACKOFF`].
+#[cfg(any(feature = "dashboard", test))]
+pub(crate) async fn warn_and_backoff_no_cancel(label: &str, err: &std::io::Error) {
+    warn!(error = %err, "{label} accept error: {err}");
+    tokio::time::sleep(ACCEPT_RETRY_BACKOFF).await;
+}
+
+/// Log a transient accept error and wait [`ACCEPT_RETRY_BACKOFF`], waking early
+/// when `stop` resolves. Returns `true` to retry or `false` when stopped.
+pub(crate) async fn warn_and_backoff_until<F>(label: &str, err: &std::io::Error, stop: F) -> bool
+where
+    F: std::future::Future<Output = ()>,
+{
+    warn!(error = %err, "{label} accept error: {err}");
+    tokio::select! {
+        biased;
+        _ = stop => false,
+        _ = tokio::time::sleep(ACCEPT_RETRY_BACKOFF) => true,
+    }
+}
+
+/// Log a transient accept error and wait [`ACCEPT_RETRY_BACKOFF`], waking early
+/// if `cancel` fires. Returns `true` to retry or `false` when cancelled.
+pub(crate) async fn warn_and_backoff_cancel(
+    label: &str,
+    err: &std::io::Error,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> bool {
+    if warn_and_backoff_until(label, err, cancel.cancelled()).await {
+        true
+    } else {
+        info!("{label} listener shutting down");
+        false
+    }
+}
+
+/// Retry `accept_fn` across transient errors with cancellable [`ACCEPT_RETRY_BACKOFF`].
+/// Returns `None` if `cancel` fires before a connection is accepted or during backoff.
+pub(crate) async fn accept_with_backoff<T, F, Fut>(
+    mut accept_fn: F,
+    label: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Option<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<T>>,
+{
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                info!("{label} listener shutting down");
+                return None;
+            }
+            res = accept_fn() => match res {
+                Ok(conn) => return Some(conn),
+                Err(e) => {
+                    if !warn_and_backoff_cancel(label, &e, cancel).await {
+                        return None;
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Accept a TCP connection, retrying transient errors with cancellable backoff.
+pub(crate) async fn accept_tcp(
+    listener: &TcpListener,
+    label: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Option<(tokio::net::TcpStream, std::net::SocketAddr)> {
+    accept_with_backoff(|| listener.accept(), label, cancel).await
+}
+
+#[cfg(test)]
+mod accept_backoff_tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::io;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_with_backoff_retries_transient_errors_and_succeeds() {
+        let queue = Arc::new(Mutex::new(VecDeque::from([
+            Err(io::Error::from_raw_os_error(libc::EMFILE)),
+            Err(io::Error::new(io::ErrorKind::ConnectionAborted, "aborted")),
+            Ok(42usize),
+        ])));
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cancel = CancellationToken::new();
+        let start = tokio::time::Instant::now();
+
+        let q = queue.clone();
+        let a = attempts.clone();
+        let got = accept_with_backoff(
+            || {
+                let q = q.clone();
+                let a = a.clone();
+                async move {
+                    a.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    q.lock().unwrap().pop_front().unwrap()
+                }
+            },
+            "test",
+            &cancel,
+        )
+        .await;
+
+        assert_eq!(got, Some(42));
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert!(start.elapsed() >= ACCEPT_RETRY_BACKOFF * 2);
+        assert!(!cancel.is_cancelled());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_with_backoff_wakes_immediately_on_cancel_during_backoff() {
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            cancel_clone.cancel();
+        });
+        let start = tokio::time::Instant::now();
+
+        let got: Option<()> = accept_with_backoff(
+            || async { Err(io::Error::from_raw_os_error(libc::EMFILE)) },
+            "test",
+            &cancel,
+        )
+        .await;
+
+        assert_eq!(got, None);
+        assert!(cancel.is_cancelled());
+        assert!(
+            start.elapsed() >= Duration::from_millis(10) && start.elapsed() < ACCEPT_RETRY_BACKOFF,
+            "cancel must interrupt backoff sleep, elapsed={:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn warn_and_backoff_until_wakes_immediately_on_stop_signal() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            drop(tx);
+        });
+        let start = tokio::time::Instant::now();
+        let err = io::Error::from_raw_os_error(libc::EMFILE);
+
+        let should_retry = warn_and_backoff_until("proxy", &err, async {
+            let _ = rx.await;
+        })
+        .await;
+
+        assert!(!should_retry);
+        assert!(
+            start.elapsed() >= Duration::from_millis(5) && start.elapsed() < ACCEPT_RETRY_BACKOFF,
+            "stop signal must interrupt backoff sleep, elapsed={:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn warn_and_backoff_no_cancel_sleeps_backoff() {
+        let start = tokio::time::Instant::now();
+        let err = io::Error::new(io::ErrorKind::ConnectionAborted, "aborted");
+
+        warn_and_backoff_no_cancel("dashboard listener", &err).await;
+
+        assert!(
+            start.elapsed() >= ACCEPT_RETRY_BACKOFF,
+            "expected >= {:?} backoff, got {:?}",
+            ACCEPT_RETRY_BACKOFF,
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn accept_tcp_accepts_live_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+
+        let dial = tokio::spawn(async move { tokio::net::TcpStream::connect(addr).await.unwrap() });
+        let accepted = accept_tcp(&listener, "test", &cancel).await;
+        assert!(accepted.is_some());
+        let _ = dial.await.unwrap();
+
+        cancel.cancel();
+        assert!(accept_tcp(&listener, "test", &cancel).await.is_none());
+    }
+}

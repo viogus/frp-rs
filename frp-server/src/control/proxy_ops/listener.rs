@@ -675,8 +675,12 @@ pub(crate) async fn listen_and_proxy(
                 }
             }
             Err(e) => {
-                tracing::error!(port = %port, error = %e, "Accept error on proxy port {}: {}", port, e);
-                break;
+                let label = format!("proxy '{}' (port {})", proxy_name, port);
+                if !crate::vhost::warn_and_backoff_until(&label, &e, internal_tx.closed()).await {
+                    warn!(proxy_name = %proxy_name, "Control handler gone, stopping proxy listener for '{}'", proxy_name);
+                    break;
+                }
+                continue;
             }
         }
     }

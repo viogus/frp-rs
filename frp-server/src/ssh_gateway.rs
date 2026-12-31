@@ -238,11 +238,18 @@ impl SshListener {
                 accepted = listener.accept() => match accepted {
                     Ok(conn) => conn,
                     Err(e) => {
-                        // Accept error classification unchanged: log and retry;
-                        // only cancellation (above) ends the loop. `biased;`
-                        // does not change this: the token arm is terminal, this
-                        // arm still `continue`s on any accept error.
-                        tracing::error!(error = %e, "SSH accept error: {}", e);
+                        // Log transient accept errors and back off 50ms
+                        // (interruptible by shutdown); only cancellation ends
+                        // the loop.
+                        if !crate::vhost::warn_and_backoff_cancel(
+                            "SSH",
+                            &e,
+                            &self.state.shutdown_token,
+                        )
+                        .await
+                        {
+                            return Ok(());
+                        }
                         continue;
                     }
                 },

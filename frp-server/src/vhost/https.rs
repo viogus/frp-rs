@@ -34,8 +34,8 @@ pub async fn run_vhost_https_listener(
 
     loop {
         tokio::select! {
-            result = listener.accept() => {
-                let (mut stream, peer) = result?;
+            res = crate::vhost::accept_tcp(&listener, "HTTPS VHost", &shutdown_token) => {
+                let Some((mut stream, peer)) = res else { break; };
                 let permit = state
                     .conn_semaphore
                     .as_ref()
