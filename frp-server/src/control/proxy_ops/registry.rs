@@ -354,15 +354,15 @@ pub(super) async fn register_proxy_entry(
         if (old.proxy_type == "tcp" || old.proxy_type == "udp" || old.proxy_type == "sudp")
             && old.remote_port.is_some_and(|p| p > 0)
         {
-            let mut port_counts = state.client_ports_used.write().await;
-            if let Some(count) = port_counts.get_mut(run_id) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    port_counts.remove(run_id);
-                }
-            }
+            decrement_client_port_count(state, run_id).await;
         }
         free_replaced_port(state, &old, port).await;
+        // Detach old ProxyMetrics and scrub Prometheus baseline when
+        // supersession changes proxy_type (Go frp #5788) so old active
+        // connections and cumulative bytes never leak onto the new type.
+        // Same-type supersession preserves metrics continuity.
+        let (name, old_ty, new_ty) = (&np.proxy_name, &old.proxy_type, &np.proxy_type);
+        reset_metrics_if_type_changed(state, old_ty, new_ty, name).await;
     }
 
     // Track port usage per client (matching Go frp's portsUsedNum).
@@ -380,4 +380,184 @@ pub(super) async fn register_proxy_entry(
             .or_insert(1);
     }
     Ok(())
+}
+
+/// Detach `ProxyMetrics` (and scrub Prometheus's delta baseline when built with
+/// `dashboard`) if a superseding registration changed the proxy's type
+/// (Go frp #5788). Same-type supersession keeps existing metrics continuity.
+pub(super) async fn reset_metrics_if_type_changed(
+    state: &Arc<AppState>,
+    old_type: &str,
+    new_type: &str,
+    proxy_name: &str,
+) {
+    if old_type != new_type {
+        state.proxy_metrics.remove(proxy_name);
+        #[cfg(feature = "dashboard")]
+        crate::metrics::prom::proxy_removed(proxy_name).await;
+    }
+}
+
+async fn decrement_client_port_count(state: &Arc<AppState>, run_id: &str) {
+    let mut port_counts = state.client_ports_used.write().await;
+    if let Some(count) = port_counts.get_mut(run_id) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            port_counts.remove(run_id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::proxy_ops::unregister_generation_tests::test_state;
+
+    fn minimal_np(proxy_name: &str, proxy_type: &str, remote_port: u16) -> msg::NewProxy {
+        msg::NewProxy {
+            proxy_name: proxy_name.to_string(),
+            proxy_type: proxy_type.to_string(),
+            use_encryption: None,
+            use_compression: None,
+            group: None,
+            group_key: None,
+            local_str: None,
+            remote_port: Some(remote_port.into()),
+            sk: None,
+            custom_domains: None,
+            subdomain: None,
+            locations: None,
+            http_user: None,
+            http_pwd: None,
+            host_header_rewrite: None,
+            headers: None,
+            response_headers: None,
+            route_by_http_user: None,
+            allow_users: None,
+            bandwidth_limit: None,
+            bandwidth_limit_mode: None,
+            annotations: None,
+            metas: None,
+            multiplexer: None,
+            virtual_net: None,
+            proxy_protocol_version: None,
+            advertise_subnet: None,
+            vnet_ip: None,
+            vnet_netmask: None,
+            vnet_mtu: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn superseding_proxy_with_new_type_detaches_old_type_metrics() {
+        let state = test_state();
+
+        // Register "p1" as tcp on control generation 1 and attach live metrics.
+        let np_tcp = minimal_np("p1", "tcp", 24101);
+        register_proxy_entry(&state, &np_tcp, "run-1", 1, 24101, false)
+            .await
+            .expect("register initial tcp proxy");
+        let old_m = state.proxy_metrics.get_or_create("p1");
+        let old_guard = frp_core::metrics::ConnGuard::new(old_m.clone());
+        old_m.record_traffic(1024, 0);
+        assert_eq!(old_m.snapshot().current_conns, 1);
+        assert_eq!(old_m.snapshot().bytes_in, 1024);
+
+        // Supersede "p1" with a different proxy type (udp) on control generation 2.
+        let np_udp = minimal_np("p1", "udp", 24102);
+        register_proxy_entry(&state, &np_udp, "run-1", 2, 24102, true)
+            .await
+            .expect("supersede p1 as udp");
+
+        // Old metrics entry must be detached immediately before any new traffic arrives.
+        assert!(
+            state.proxy_metrics.get("p1").is_none(),
+            "type-changing supersession must remove old proxy_metrics entry"
+        );
+        let new_m = state.proxy_metrics.get_or_create("p1");
+        assert!(!Arc::ptr_eq(&old_m, &new_m));
+        assert_eq!(new_m.snapshot().current_conns, 0);
+        assert_eq!(new_m.snapshot().bytes_in, 0);
+        assert_eq!(new_m.snapshot().bytes_out, 0);
+        assert_eq!(new_m.snapshot().total_conns, 0);
+
+        // Dropping the old guard and mutating the old Arc must not affect the new proxy.
+        drop(old_guard);
+        old_m.record_traffic(512, 256);
+        assert_eq!(old_m.snapshot().current_conns, 0);
+        assert_eq!(old_m.snapshot().bytes_in, 1536);
+        assert_eq!(new_m.snapshot().current_conns, 0);
+        assert_eq!(new_m.snapshot().bytes_in, 0);
+        assert_eq!(new_m.snapshot().bytes_out, 0);
+
+        // Same-type supersession ("tcp" -> "tcp") must preserve metrics continuity.
+        let np_tcp_1 = minimal_np("p2", "tcp", 24103);
+        register_proxy_entry(&state, &np_tcp_1, "run-1", 1, 24103, false)
+            .await
+            .expect("register p2 as tcp");
+        let p2_m = state.proxy_metrics.get_or_create("p2");
+        let p2_guard = frp_core::metrics::ConnGuard::new(p2_m.clone());
+        p2_m.record_traffic(1024, 128);
+
+        let np_tcp_2 = minimal_np("p2", "tcp", 24104);
+        register_proxy_entry(&state, &np_tcp_2, "run-1", 2, 24104, false)
+            .await
+            .expect("supersede p2 as tcp");
+        let p2_after = state
+            .proxy_metrics
+            .get("p2")
+            .expect("same-type supersession must preserve proxy_metrics");
+        assert!(Arc::ptr_eq(&p2_m, &p2_after));
+        assert_eq!(p2_after.snapshot().current_conns, 1);
+        assert_eq!(p2_after.snapshot().bytes_in, 1024);
+        assert_eq!(p2_after.snapshot().bytes_out, 128);
+        drop(p2_guard);
+    }
+
+    #[tokio::test]
+    async fn tcp_group_member_superseding_different_type_detaches_old_type_metrics() {
+        let state = test_state();
+        let np_udp = minimal_np("g1", "udp", 24111);
+        register_proxy_entry(&state, &np_udp, "run-1", 1, 24111, true)
+            .await
+            .expect("register initial udp proxy");
+        let old_m = state.proxy_metrics.get_or_create("g1");
+        let old_guard = frp_core::metrics::ConnGuard::new(old_m.clone());
+        old_m.record_traffic(1024, 0);
+
+        let mut np_tcp = minimal_np("g1", "tcp", 24112);
+        np_tcp.group = Some("grp".to_string());
+        np_tcp.group_key = Some("key".to_string());
+        let (itx, _rx) = tokio::sync::mpsc::channel(8);
+        let mut handles = std::collections::HashMap::new();
+        let mut udp_sockets = std::collections::HashMap::new();
+        let mut writer = Vec::new();
+        super::super::tcp_group::handle_tcp_group_member_registration(
+            &state,
+            "run-1",
+            2,
+            &mut writer,
+            np_tcp,
+            24112,
+            &itx,
+            &mut handles,
+            &mut udp_sockets,
+            false,
+            Some(24112),
+            false,
+        )
+        .await;
+
+        assert!(
+            state.proxy_metrics.get("g1").is_none(),
+            "tcp group superseding udp must remove old proxy_metrics entry"
+        );
+        let new_m = state.proxy_metrics.get_or_create("g1");
+        assert!(!Arc::ptr_eq(&old_m, &new_m));
+        drop(old_guard);
+        old_m.record_traffic(256, 64);
+        assert_eq!(new_m.snapshot().current_conns, 0);
+        assert_eq!(new_m.snapshot().bytes_in, 0);
+        assert_eq!(new_m.snapshot().bytes_out, 0);
+    }
 }
