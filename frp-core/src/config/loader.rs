@@ -38,12 +38,17 @@ pub fn parse_bandwidth_limit(s: &str) -> Option<u64> {
         }
     };
     let num: f64 = num_str.parse().ok()?;
-    if num <= 0.0 {
+    let byte_count = num * (mult as f64);
+    if byte_count.is_nan() || byte_count < (i64::MIN as f64) || byte_count >= ((1u64 << 63) as f64)
+    {
+        return None;
+    }
+    if byte_count <= 0.0 {
         // Go: 0 / negative values mean no limit (NewBandwidthLimiter returns
         // nil for bytes <= 0).
         return Some(0);
     }
-    Some((num * mult as f64) as u64)
+    Some(byte_count as u64)
 }
 
 /// Parse a comma-separated port range string into a list of [`PortsRange`].
@@ -1703,6 +1708,46 @@ pub(crate) fn validate_server_config(cfg: &mut ServerConfig) -> Result<(), Strin
     Ok(())
 }
 
+const MAX_XTCP_RETRIES_AN_HOUR: i64 = 3_600_000_000_000;
+const MAX_XTCP_MIN_RETRY_INTERVAL_SECS: i64 = 9_223_372_036;
+const MAX_XTCP_FALLBACK_TIMEOUT_MS: i64 = 9_223_372_036_854;
+
+/// Enforce Go `#5767` duration bounds on XTCP visitor retry/fallback fields.
+///
+/// Call [`VisitorConfig::complete_xtcp_defaults`] before validating so explicit
+/// `0` values expand to their Go defaults (`8 / 90 / 1000`) while negative
+/// values remain negative and are rejected here.
+pub fn validate_xtcp_visitor_bounds(v: &VisitorConfig) -> Result<(), String> {
+    if v.visitor_type != "xtcp" {
+        return Ok(());
+    }
+    if v.max_retries_an_hour < 0 {
+        return Err("maxRetriesAnHour must be non-negative".to_string());
+    }
+    if v.max_retries_an_hour > MAX_XTCP_RETRIES_AN_HOUR {
+        return Err(format!(
+            "maxRetriesAnHour must not exceed {MAX_XTCP_RETRIES_AN_HOUR}"
+        ));
+    }
+    if v.min_retry_interval < 0 {
+        return Err("minRetryInterval must be non-negative".to_string());
+    }
+    if v.min_retry_interval > MAX_XTCP_MIN_RETRY_INTERVAL_SECS {
+        return Err(format!(
+            "minRetryInterval must not exceed {MAX_XTCP_MIN_RETRY_INTERVAL_SECS} seconds"
+        ));
+    }
+    if v.fallback_timeout_ms < 0 {
+        return Err("fallbackTimeoutMs must be non-negative".to_string());
+    }
+    if v.fallback_timeout_ms > MAX_XTCP_FALLBACK_TIMEOUT_MS {
+        return Err(format!(
+            "fallbackTimeoutMs must not exceed {MAX_XTCP_FALLBACK_TIMEOUT_MS} ms"
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn validate_client_config(cfg: &mut ClientConfig) -> Result<(), String> {
     // Go frp v0.72.0 `validation/client.go:167-170`: system-CA verification
     // needs TLS on, except under `wss`, which turns TLS on regardless.
@@ -1723,7 +1768,7 @@ pub(super) fn validate_client_config(cfg: &mut ClientConfig) -> Result<(), Strin
     // were never validated — an empty name/serverName or bindPort==0 loaded
     // silently and the visitor never connected. Mirror Go's checks exactly:
     // bindPort -1 (no-bind) and positive ports pass; only 0 is rejected.
-    for v in &cfg.visitors {
+    for v in &mut cfg.visitors {
         if v.name.is_empty() {
             return Err("visitor config: name is required".to_string());
         }
@@ -1763,6 +1808,8 @@ pub(super) fn validate_client_config(cfg: &mut ClientConfig) -> Result<(), Strin
                 v.name
             ));
         }
+        v.complete_xtcp_defaults();
+        validate_xtcp_visitor_bounds(v).map_err(|e| format!("visitor {}: {e}", v.name))?;
     }
     // Negative poolCount: Go frp v0.71.0 has NO client-side check —
     // Go frpc loads the config fine and the SERVER rejects the negative at

@@ -2162,6 +2162,133 @@ fn test_parse_bandwidth_limit_edge_cases() {
 }
 
 #[test]
+fn parse_bandwidth_limit_rejects_nan_inf_and_out_of_int64_range() {
+    for bad in [
+        "NaNKB",
+        "+InfMB",
+        "-InfKB",
+        "1e308KB",
+        "8796093022208MB",
+        "-8796093022209MB",
+    ] {
+        assert_eq!(
+            parse_bandwidth_limit(bad),
+            None,
+            "bandwidth limit {bad:?} must be rejected"
+        );
+    }
+    assert_eq!(
+        parse_bandwidth_limit("9007199254740991KB"),
+        Some(9_007_199_254_740_991u64 * 1024)
+    );
+    assert_eq!(parse_bandwidth_limit("-1MB"), Some(0));
+    assert_eq!(parse_bandwidth_limit("-8796093022208MB"), Some(0));
+}
+
+#[test]
+fn validate_xtcp_visitor_completes_zeros_and_enforces_go_5767_bounds() {
+    let load = |extra: &str| {
+        load_client_config_from_str(&format!(
+            r#"
+serverAddr = "127.0.0.1"
+serverPort = 7000
+
+[[visitors]]
+name = "xv"
+type = "xtcp"
+serverName = "svc"
+bindPort = 6000
+keepTunnelOpen = true
+{extra}
+"#
+        ))
+    };
+
+    let completed = load(
+        r#"
+maxRetriesAnHour = 0
+minRetryInterval = 0
+fallbackTimeoutMs = 0
+"#,
+    )
+    .expect("explicit zero XTCP fields must complete and pass");
+    assert_eq!(completed.visitors[0].max_retries_an_hour, 8);
+    assert_eq!(completed.visitors[0].min_retry_interval, 90);
+    assert_eq!(completed.visitors[0].fallback_timeout_ms, 1000);
+
+    let above_i32 = load("maxRetriesAnHour = 2500000000")
+        .expect("maxRetriesAnHour > i32::MAX within bound must succeed");
+    assert_eq!(above_i32.visitors[0].max_retries_an_hour, 2_500_000_000);
+
+    let at_max = load(
+        r#"
+maxRetriesAnHour = 3600000000000
+minRetryInterval = 9223372036
+fallbackTimeoutMs = 9223372036854
+"#,
+    )
+    .expect("exact max XTCP bounds must succeed");
+    assert_eq!(at_max.visitors[0].max_retries_an_hour, 3_600_000_000_000);
+    assert_eq!(at_max.visitors[0].min_retry_interval, 9_223_372_036);
+    assert_eq!(at_max.visitors[0].fallback_timeout_ms, 9_223_372_036_854);
+
+    for (toml_snippet, expected) in [
+        (
+            "maxRetriesAnHour = -1",
+            "maxRetriesAnHour must be non-negative",
+        ),
+        (
+            "minRetryInterval = -1",
+            "minRetryInterval must be non-negative",
+        ),
+        (
+            "fallbackTimeoutMs = -1",
+            "fallbackTimeoutMs must be non-negative",
+        ),
+        (
+            "maxRetriesAnHour = 3600000000001",
+            "maxRetriesAnHour must not exceed 3600000000000",
+        ),
+        (
+            "minRetryInterval = 9223372037",
+            "minRetryInterval must not exceed 9223372036 seconds",
+        ),
+        (
+            "fallbackTimeoutMs = 9223372036855",
+            "fallbackTimeoutMs must not exceed 9223372036854 ms",
+        ),
+    ] {
+        let err = load(toml_snippet)
+            .expect_err(&format!("{toml_snippet} must be rejected"))
+            .to_string();
+        assert!(
+            err.contains(expected),
+            "for {toml_snippet}: expected substring {expected:?}, got {err:?}"
+        );
+    }
+
+    let stcp = load_client_config_from_str(
+        r#"
+serverAddr = "127.0.0.1"
+serverPort = 7000
+
+[[visitors]]
+name = "sv"
+type = "stcp"
+serverName = "svc"
+bindPort = 6001
+maxRetriesAnHour = 0
+minRetryInterval = 0
+fallbackTimeoutMs = 0
+"#,
+    )
+    .expect("stcp visitor with explicit zeros must load");
+    assert_eq!(stcp.visitors[0].max_retries_an_hour, 0);
+    assert_eq!(stcp.visitors[0].min_retry_interval, 0);
+    assert_eq!(stcp.visitors[0].fallback_timeout_ms, 0);
+}
+
+#[test]
 fn test_auth_client_config_default() {
     let cfg = AuthClientConfig::default();
     assert_eq!(cfg.method, "token");

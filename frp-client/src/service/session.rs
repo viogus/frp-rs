@@ -1102,7 +1102,7 @@ impl Service {
             let transport_tcp_recv_buf = cfg_local.tcp_recv_buffer_size;
             let transport_nocustomtls = cfg_local.disable_custom_tls_first_byte;
             let visitor_type = v.visitor_type.clone();
-            let fallback_timeout_ms = v.fallback_timeout_ms;
+            let fallback_timeout_ms = v.fallback_timeout_ms.max(0) as u64;
             let keep_tunnel_open = v.keep_tunnel_open;
             let max_retries_an_hour = v.max_retries_an_hour;
             let min_retry_interval = v.min_retry_interval;
