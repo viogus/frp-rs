@@ -160,9 +160,10 @@ if [ "$DO_MEMORY" -eq 1 ]; then
   mkdir -p "$CFG"
 
   # Go camelCase keys: frp-rs accepts them too (see the config-normalization
-  # compat layer), so ONE config pair drives both implementations. No proxies are
-  # configured — this measures the runtime baseline, which is what the README's
-  # "Memory (idle)" row claims.
+  # compat layer), so ONE config pair drives Go, default, and tiny (`micro`
+  # uses `tcpMux = false` and `transport.tls.enable = false` below). No proxies
+  # are configured — this measures the runtime baseline, which is what the
+  # README's "Memory (idle)" row claims.
   cat > "$CFG/frps.toml" <<EOF
 bindAddr = "127.0.0.1"
 bindPort = $PORT
@@ -181,12 +182,38 @@ token = "$TOKEN"
 [log]
 level = "error"
 EOF
+  # `micro` omits both TLS and tcp-mux, so it needs explicit plaintext,
+  # non-muxed configs; default, tiny, and Go keep the TLS + tcpMux configs above.
+  cat > "$CFG/frps-micro.toml" <<EOF
+bindAddr = "127.0.0.1"
+bindPort = $PORT
+[auth]
+method = "token"
+token = "$TOKEN"
+[transport]
+tcpMux = false
+[log]
+level = "error"
+EOF
+  cat > "$CFG/frpc-micro.toml" <<EOF
+serverAddr = "127.0.0.1"
+serverPort = $PORT
+[auth]
+method = "token"
+token = "$TOKEN"
+[transport]
+tcpMux = false
+[transport.tls]
+enable = false
+[log]
+level = "error"
+EOF
 
-  sample_pair() { # <label> <frps> <frpc>
-    local label="$1" sbin="$2" cbin="$3" spid cpid peak_s=0 peak_c=0 r
-    "$sbin" -c "$CFG/frps.toml" >/dev/null 2>&1 & spid=$!
+  sample_pair() { # <label> <frps> <frpc> [frpc-config] [frps-config]
+    local label="$1" sbin="$2" cbin="$3" ccfg="${4:-$CFG/frpc.toml}" scfg="${5:-$CFG/frps.toml}" spid cpid peak_s=0 peak_c=0 r
+    "$sbin" -c "$scfg" >/dev/null 2>&1 & spid=$!
     sleep 1
-    "$cbin" -c "$CFG/frpc.toml" >/dev/null 2>&1 & cpid=$!
+    "$cbin" -c "$ccfg" >/dev/null 2>&1 & cpid=$!
     sleep 5
     for _ in $(seq 1 10); do
       r=$(ps -o rss= -p "$spid" 2>/dev/null | tr -d ' ')
@@ -211,18 +238,21 @@ EOF
   # constrained deployment would actually run, so their baseline matters.
   sample_pair "frp-rs default" "$RS_DEFAULT_S" "$RS_DEFAULT_C"
   rs_rss_s=$RSS_S; rs_rss_c=$RSS_C
-  rss_tiny="—"; rss_micro="—"
-  if [ -x "$RS_TINY_S" ]; then
-    sample_pair "frp-rs tiny" "$RS_TINY_S" "$RS_TINY_C"; rss_tiny=$RSS_S
+  rss_tiny="—"; rss_tiny_c="—"; rss_micro="—"; rss_micro_c="—"
+  if [ -x "$RS_TINY_S" ] && [ -x "$RS_TINY_C" ]; then
+    sample_pair "frp-rs tiny" "$RS_TINY_S" "$RS_TINY_C"
+    rss_tiny=$RSS_S; rss_tiny_c=$RSS_C
   fi
-  if [ -x "$RS_MICRO_S" ]; then
-    sample_pair "frp-rs micro" "$RS_MICRO_S" "$RS_MICRO_C"; rss_micro=$RSS_S
+  if [ -x "$RS_MICRO_S" ] && [ -x "$RS_MICRO_C" ]; then
+    sample_pair "frp-rs micro" "$RS_MICRO_S" "$RS_MICRO_C" "$CFG/frpc-micro.toml" "$CFG/frps-micro.toml"
+    rss_micro=$RSS_S; rss_micro_c=$RSS_C
   fi
   sample_pair "Go frp $go_version" "$GO_FRPS" "$GO_FRPC"
   go_rss_s=$RSS_S; go_rss_c=$RSS_C
 
-  rss_line="| Memory (idle, frps) | ${go_rss_s} MB | ${rs_rss_s} MB | ${rss_tiny} MB | ${rss_micro} MB |"$'\n'
-  rss_line="${rss_line}| Memory (idle, frpc) | ${go_rss_c} MB | ${rs_rss_c} MB | — | — |"$'\n'
+  fmt_rss() { [ "$1" = "—" ] && printf '%s' "—" || printf '%s MB' "$1"; }
+  rss_line="| Memory (idle, frps) | $(fmt_rss "$go_rss_s") | $(fmt_rss "$rs_rss_s") | $(fmt_rss "$rss_tiny") | $(fmt_rss "$rss_micro") |"$'\n'
+  rss_line="${rss_line}| Memory (idle, frpc) | $(fmt_rss "$go_rss_c") | $(fmt_rss "$rs_rss_c") | $(fmt_rss "$rss_tiny_c") | $(fmt_rss "$rss_micro_c") |"$'\n'
 fi
 
 # ---------------------------------------------------------------- emit
@@ -240,6 +270,9 @@ cat <<EOF
 | frps binary | $(size_mb "$GO_FRPS") MB | $(size_mb "$RS_DEFAULT_S") MB | $(size_mb "$RS_TINY_S") MB | $(size_mb "$RS_MICRO_S") MB |
 | frpc binary | $(size_mb "$GO_FRPC") MB | $(size_mb "$RS_DEFAULT_C") MB | $(size_mb "$RS_TINY_C") MB | $(size_mb "$RS_MICRO_C") MB |
 ${rss_line}
+Note: \`micro\` compiles out \`tls\` and \`tcp-mux\`, so its idle RSS cells run with
+\`tcpMux = false\` and \`transport.tls.enable = false\`, whereas Go frp, \`default\`,
+and \`tiny\` run with TLS and \`tcpMux\` enabled.
 EOF
 
 if [ "$DO_MEMORY" -eq 0 ]; then

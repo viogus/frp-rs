@@ -205,7 +205,7 @@ async fn handle_static_file_conn(
 
     // Gorilla route-gate order — Go frp static_file.go router wiring
     // (verified against gorilla mux v1.8.1 source + live probes). The route
-    // carries PathPrefix("/<prefix>/") + Methods("GET"), and the router
+    // carries PathPrefix("/<prefix>/") + Methods("GET", "HEAD"), and the router
     // runs its auth middleware chain ONLY when a route fully matches
     // (mux.go Router.Match: chain built iff match.MatchErr == nil). The
     // gates therefore fire in this order, each short-circuiting the rest:

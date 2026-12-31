@@ -901,10 +901,85 @@ mod tests;
 /// Backoff duration after a transient TCP `accept()` error (Go `#5790`/`#5804`).
 pub(crate) const ACCEPT_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// Minimum interval between transient TCP `accept()` error warnings.
+const ACCEPT_WARN_MIN_INTERVAL_SECS: u64 = 10;
+
+/// Lock-free rate limiter for transient `accept()` error warnings.
+///
+/// Emits the first warning in each [`ACCEPT_WARN_MIN_INTERVAL_SECS`] window
+/// and counts suppressed duplicates until the next warning is emitted.
+struct AcceptWarnLimiter {
+    last_warn_secs: std::sync::atomic::AtomicU64,
+    suppressed: std::sync::atomic::AtomicU64,
+}
+
+impl AcceptWarnLimiter {
+    const fn new() -> Self {
+        Self {
+            last_warn_secs: std::sync::atomic::AtomicU64::new(0),
+            suppressed: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn allow_at(&self, offset_secs: u64) -> Option<u64> {
+        let tick = offset_secs.saturating_add(1);
+        let last = self
+            .last_warn_secs
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if last != 0 && tick.saturating_sub(last) < ACCEPT_WARN_MIN_INTERVAL_SECS {
+            self.suppressed
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
+        if self
+            .last_warn_secs
+            .compare_exchange(
+                last,
+                tick,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            Some(
+                self.suppressed
+                    .swap(0, std::sync::atomic::Ordering::Relaxed),
+            )
+        } else {
+            self.suppressed
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            None
+        }
+    }
+
+    fn allow_now(&self) -> Option<u64> {
+        static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let offset_secs = EPOCH
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_secs();
+        self.allow_at(offset_secs)
+    }
+}
+
+static ACCEPT_WARN_LIMITER: AcceptWarnLimiter = AcceptWarnLimiter::new();
+
+fn warn_accept_rate_limited(label: &str, err: &std::io::Error) {
+    match ACCEPT_WARN_LIMITER.allow_now() {
+        Some(0) => warn!(error = %err, "{label} accept error: {err}"),
+        Some(n) => warn!(
+            error = %err,
+            suppressed = n,
+            "{label} accept error ({n} transient accept warnings suppressed globally since previous warning): {err}"
+        ),
+        None => {}
+    }
+}
+
 /// Log a transient accept error and wait [`ACCEPT_RETRY_BACKOFF`].
 #[cfg(any(feature = "dashboard", test))]
 pub(crate) async fn warn_and_backoff_no_cancel(label: &str, err: &std::io::Error) {
-    warn!(error = %err, "{label} accept error: {err}");
+    warn_accept_rate_limited(label, err);
     tokio::time::sleep(ACCEPT_RETRY_BACKOFF).await;
 }
 
@@ -914,7 +989,7 @@ pub(crate) async fn warn_and_backoff_until<F>(label: &str, err: &std::io::Error,
 where
     F: std::future::Future<Output = ()>,
 {
-    warn!(error = %err, "{label} accept error: {err}");
+    warn_accept_rate_limited(label, err);
     tokio::select! {
         biased;
         _ = stop => false,
@@ -1095,5 +1170,22 @@ mod accept_backoff_tests {
 
         cancel.cancel();
         assert!(accept_tcp(&listener, "test", &cancel).await.is_none());
+    }
+
+    #[test]
+    fn accept_warn_limiter_throttles_burst_and_reports_suppressed_after_window() {
+        let limiter = AcceptWarnLimiter::new();
+        assert_eq!(limiter.allow_at(100), Some(0));
+        for i in 0..20u64 {
+            assert_eq!(limiter.allow_at(100 + (i % 10)), None);
+        }
+        assert_eq!(limiter.allow_at(110), Some(20));
+        assert_eq!(limiter.allow_at(119), None);
+        assert_eq!(limiter.allow_at(120), Some(1));
+
+        let epoch = AcceptWarnLimiter::new();
+        assert_eq!(epoch.allow_at(0), Some(0));
+        assert_eq!(epoch.allow_at(9), None);
+        assert_eq!(epoch.allow_at(10), Some(1));
     }
 }

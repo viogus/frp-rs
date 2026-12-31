@@ -1564,8 +1564,8 @@ PY
     printf '  FAIL  archive path scan failed (exit %s) — report not verified\n' "$archive_status"
     fail=1
   else
-    set -- $archive
-    printf '  info  archive path refs: %s, resolvable via the docs/archive/ prefix: %s\n' "${1:-0}" "${2:-0}"
+    read -r archive_total archive_resolved <<<"$archive"
+    printf '  info  archive path refs: %s, resolvable via the docs/archive/ prefix: %s\n' "${archive_total:-0}" "${archive_resolved:-0}"
     printf '        (the remainder point at specs that were never written — pre-existing)\n'
   fi
 
