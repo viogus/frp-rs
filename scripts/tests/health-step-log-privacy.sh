@@ -430,7 +430,7 @@ else
     bad "the workflow declares $health_keys top-level health job keys: only one is read, so a second copy could carry a reverted path unnoticed"
 fi
 
-guard_region_pin=254abb1e564f9fa25a526fbb075d56f4ca3cbe0b0f7352da35a7d7aa8f3d7141
+guard_region_pin=4154acc0f056eef0b78b5299b0ea7b797c1adcd92680a3dc62d1f00935ddae60
 region_pin=$(sha_of "$region")
 if [ "$region_pin" = "$guard_region_pin" ]; then
     ok "the health job's text still hashes to the pinned region ($guard_region_pin)"

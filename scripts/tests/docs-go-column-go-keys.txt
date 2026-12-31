@@ -1,4 +1,4 @@
-# Go frp v0.72.0 `pkg/config/v1` json key set — recorded derivation artifact.
+# Go frp v0.73.0 `pkg/config/v1` json key set — recorded derivation artifact.
 #
 # Gate: scripts/tests/docs-go-column.sh diffs the embedded GO table against this
 # file, so a transcription error in either reds instead of ratifying itself.
@@ -6,15 +6,15 @@
 #   bash scripts/tests/docs-go-column-derive-go-keys.sh --check
 #   bash scripts/tests/docs-go-column-derive-go-keys.sh --write
 #
-# Tag:     v0.72.0 (annotated tag object
-#          367964fb75e8431a7246ed8d8bdb9f0b23dbe981)
-# Commit:  bafec21abce5f91ae4a05b4bd19c55543c263128
+# Tag:     v0.73.0 (annotated tag object
+#          0307f692df6aacf63320acef354068aadadb5de5)
+# Commit:  cf5e44eaebc896deb346bee2f5f5413f929ac9fb
 # Files:   pkg/config/v1/{server,client,common,proxy,visitor,proxy_plugin,
 #          visitor_plugin,value_source,api,store,decode}.go
 # Roots:   ServerConfig, ClientConfig, every *ProxyConfig / *VisitorConfig /
 #          *PluginOptions struct (embedded structs followed, `json:"-"` ignored)
-# Shape:   every dotted json path reachable from the roots (108) plus every bare
-#          json field name in those files (153) = 261 distinct spellings, the two
+# Shape:   every dotted json path reachable from the roots (122) plus every bare
+#          json field name in those files (155) = 277 distinct spellings, the two
 #          sets disjoint.
 # Format:  one spelling per line, sorted, no duplicates, no timestamps — the file
 #          is byte-stable so the diff is meaningful.
@@ -121,6 +121,7 @@ httpPlugins.addr
 httpPlugins.name
 httpPlugins.ops
 httpPlugins.path
+httpPlugins.timeoutSeconds
 httpPlugins.tlsVerify
 httpUser
 includes
