@@ -731,12 +731,12 @@ impl AcceptWarnLimiter {
         }
     }
 
-    fn allow_at(&self, now_secs: u64) -> Option<u64> {
-        let now = now_secs.max(1);
+    fn allow_at(&self, offset_secs: u64) -> Option<u64> {
+        let tick = offset_secs.saturating_add(1);
         let last = self
             .last_warn_secs
             .load(std::sync::atomic::Ordering::Relaxed);
-        if last != 0 && now.saturating_sub(last) < ACCEPT_WARN_MIN_INTERVAL_SECS {
+        if last != 0 && tick.saturating_sub(last) < ACCEPT_WARN_MIN_INTERVAL_SECS {
             self.suppressed
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return None;
@@ -745,7 +745,7 @@ impl AcceptWarnLimiter {
             .last_warn_secs
             .compare_exchange(
                 last,
-                now,
+                tick,
                 std::sync::atomic::Ordering::Relaxed,
                 std::sync::atomic::Ordering::Relaxed,
             )
@@ -763,11 +763,12 @@ impl AcceptWarnLimiter {
     }
 
     fn allow_now(&self) -> Option<u64> {
-        let now_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        self.allow_at(now_secs)
+        static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let offset_secs = EPOCH
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_secs();
+        self.allow_at(offset_secs)
     }
 }
 
@@ -809,7 +810,7 @@ where
                             name = %visitor_name,
                             error = %e,
                             suppressed = n,
-                            "Visitor '{visitor_name}': accept error (suppressed {n} similar warnings): {e}"
+                            "Visitor '{visitor_name}': accept error ({n} transient accept warnings suppressed globally since previous warning): {e}"
                         );
                     }
                     None => {}
@@ -954,7 +955,7 @@ mod accept_backoff_tests {
 
         let epoch = AcceptWarnLimiter::new();
         assert_eq!(epoch.allow_at(0), Some(0));
-        assert_eq!(epoch.allow_at(10), None);
-        assert_eq!(epoch.allow_at(11), Some(1));
+        assert_eq!(epoch.allow_at(9), None);
+        assert_eq!(epoch.allow_at(10), Some(1));
     }
 }

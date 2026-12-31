@@ -1749,8 +1749,8 @@ async fn test_static_file_e2e_non_ascii_round_trip() {
 /// Route-gate order e2e: with a credentials-configured listener,
 /// gorilla's route gates precede the auth middleware — prefix miss →
 /// 404 page (auth never runs, with OR without valid credentials),
-/// valid-prefix non-GET → bare 405 (again auth-independent), and only a
-/// fully-matched GET reaches the auth chain (wrong creds → 401 page)
+/// valid-prefix non-GET/HEAD → bare 405 (again auth-independent), and only a
+/// fully-matched GET/HEAD reaches the auth chain (wrong creds → 401 page)
 /// and then http.FileServer (valid creds → 200 file / 301 slash-less
 /// dir; wrong creds on the slash-less dir → 401, auth before the
 /// FileServer-internal redirect).

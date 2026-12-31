@@ -34,7 +34,8 @@ version number is deliberately not independent (see
   to a Go `frps`, and an frp-rs `frps` serves Go `frpc` clients, with the same config
   files, encryption and authentication. This is a CI gate rather than a claim:
   `scripts/compat-test.sh` runs 86 scenarios plus a 17-case XTCP pairwise matrix
-  (daily on a live VPS) against the **real Go frp v0.73.0 release** in both directions on every push, and
+  against the **real Go frp v0.73.0 release** in both directions (the 86 scenarios
+  on every push to `main`, and the XTCP matrix daily on a live VPS), and
   `scripts/protocol-matrix.sh` asserts that all 11 transport rows actually move
   bytes and stay above a per-row throughput floor. Each of those counts is re-measured by `scripts/repo-health.sh`, which
   fails if this line drifts.
@@ -481,6 +482,10 @@ links. The short version:
 | frpc binary | 15.1 MB | 4.5 MB | 3.1 MB | 2.2 MB |
 | Memory (idle, frps) | 20.6 MB | 10.1 MB | 9.1 MB | 4.2 MB |
 | Memory (idle, frpc) | 18.7 MB | 9.6 MB | 8.8 MB | 4.4 MB |
+
+Note: `micro` compiles out `tls` and `tcp-mux`, so its idle RSS cells run with
+`tcpMux = false` and `transport.tls.enable = false`, whereas Go frp, `default`,
+and `tiny` run with TLS and `tcpMux` enabled.
 
 Measured on **macOS arm64**, both implementations at **v0.73.0**, with the declared
 release profile (`fat-LTO`, `opt-level=z`, `codegen-units=1`, `strip = "symbols"`,

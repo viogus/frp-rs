@@ -19,7 +19,8 @@ putting the old file back.
 
 That is not a promise, it is a CI gate: `scripts/compat-test.sh` runs **86
 scenarios plus a 17-case XTCP pairwise matrix against the real Go frp release**, in
-both directions and including V2, on every push; `scripts/protocol-matrix.sh`
+both directions and including V2 (the 86 scenarios on every push to `main`, and the
+XTCP matrix daily on a live VPS); `scripts/protocol-matrix.sh`
 asserts that all 11 transport rows actually move bytes and stay above a per-row
 throughput floor (`scripts/protocol-matrix.floors`). No other frp
 reimplementation offers a rollback-safe swap with evidence behind it.
@@ -135,7 +136,7 @@ cargo build --release -p frps -p frpc --no-default-features --features micro
 
 两个实现在**双向**上 wire 兼容：frp-rs 的 `frpc` 能连 Go 的 `frps`，frp-rs 的 `frps` 也能服务 Go 的 `frpc`。配置文件、加密方式、认证机制一致。所以这不是"迁移"——只替换**一个**二进制，另一侧完全不动，回滚就是把旧文件放回去。
 
-这不是承诺而是 CI 门禁：`scripts/compat-test.sh` 每次 push 都对**真实 Go frp 发行版**跑 86 项常规场景 + 17 项 XTCP 两两矩阵（双向，含 V2）；`scripts/protocol-matrix.sh` 断言 11 条传输链路确实有数据流动。
+这不是承诺而是 CI 门禁：`scripts/compat-test.sh` 对**真实 Go frp 发行版**跑 86 项常规场景（每次 push 到 `main`）+ 17 项 XTCP 两两矩阵（每日在真实 VPS 上运行；均覆盖双向与 V2）；`scripts/protocol-matrix.sh` 断言 11 条传输链路确实有数据流动。
 
 #### 2. 它能跑在 17 MB 二进制放不下的地方
 
