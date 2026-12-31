@@ -200,14 +200,11 @@ impl RootCommand {
     ///   `frps --disable-log-color verify -c <cfg>` and
     ///   `frps --tls-only verify -c <cfg>` all resolve the `verify` command
     ///   (rc 0), so neither flag consumed it.
-    /// * `frps`'s `--dashboard-tls-mode` is **not** here, and the measurement
-    ///   is why: it is registered with `VarP(BoolFuncFlag{…})`
-    ///   (`pkg/config/flags.go:256-258`), not `BoolVarP`, so pflag never sets
-    ///   `NoOptDefVal` on it. Measured: `frps --dashboard-tls-mode verify -c
-    ///   <valid cfg>` consumes `verify` as the flag's value, finds no bare word
-    ///   and **starts the server** instead of verifying (bounded and killed by
-    ///   the probe's watchdog, rc 143 — the `timeout`-based rows elsewhere in
-    ///   this repo report 124 for that shape).
+    /// * `frps`'s `--dashboard-tls-mode` is **also** here since Go v0.73.0
+    ///   (`#5721`/`#5722`): Go registers it as a pflag bool (`BoolVarP`,
+    ///   `NoOptDefVal = "true"`), so `frps --dashboard-tls-mode verify -c
+    ///   <valid cfg>` does **not** consume `verify` and resolves the `verify`
+    ///   command (rc 0).
     /// * `frpc` — `version`/`-v` and `strict_config`
     ///   (`cmd/frpc/sub/root.go:52-53`).
     pub(crate) fn bool_root_flags(self) -> &'static [&'static str] {
@@ -246,12 +243,13 @@ pub(crate) const FRPS_SUBCOMMANDS: [&str; 1] = ["verify"];
 
 /// The pflag **bool** long flags of Go's `frps` root command, normalized to `_`.
 /// See [`RootCommand::bool_root_flags`] for the source lines and the probes.
-pub(crate) const FRPS_BOOL_ROOT_FLAGS: [&str; 5] = [
+pub(crate) const FRPS_BOOL_ROOT_FLAGS: [&str; 6] = [
     "version",
     "strict_config",
     "enable_prometheus",
     "disable_log_color",
     "tls_only",
+    "dashboard_tls_mode",
 ];
 
 /// The pflag **bool** long flags of Go's `frpc` root command, normalized to `_`.
@@ -278,7 +276,7 @@ pub(crate) fn is_known_subcommand(s: &str, root: RootCommand) -> bool {
 /// "true"` (`pflag-1.0.5/bool.go:56`, reached from `BoolVarP`) — but the list is
 /// **per root command**: [`RootCommand::bool_root_flags`] carries the two sets
 /// with their `file:line` sources and the probes that pin them, and `frps`'s is
-/// the longer one (five names against `frpc`'s two) because Go hangs the whole
+/// the longer one (six names against `frpc`'s two) because Go hangs the whole
 /// server flag surface off `frps`'s root
 /// (`config.RegisterServerConfigFlags(rootCmd, &serverCfg)`,
 /// `cmd/frps/root.go:50`).
@@ -332,11 +330,9 @@ pub(crate) fn is_known_subcommand(s: &str, root: RootCommand) -> bool {
 /// direction of the same bug: `frpc --strict-config status -c cfg` is rc 0 and
 /// dials on Go, because `status` was not consumed. The `frps` rows are the same
 /// shape and are measured in `docs/developing.md` § CLI inputs:
-/// `frps --tls-only verify -c <valid cfg>` resolves `verify` (rc 0), so
-/// `--tls-only` must **not** consume, while
-/// `frps --dashboard-tls-mode verify -c <valid cfg>` consumes `verify` as the
-/// flag's value and starts the server (bounded and killed by the probe's watchdog, rc 143), so that
-/// one must.
+/// `frps --tls-only verify -c <valid cfg>` and
+/// `frps --dashboard-tls-mode verify -c <valid cfg>` (Go v0.73.0 `#5721`/`#5722`)
+/// both resolve `verify` (rc 0), so neither flag consumes the next token.
 pub(crate) fn consumes_value(s: &OsStr, root: RootCommand) -> bool {
     let Some(s) = s.to_str() else { return false };
     if s.contains('=') {
@@ -436,12 +432,9 @@ pub(crate) fn consumes_value(s: &OsStr, root: RootCommand) -> bool {
 /// * `frps --tls-only verify -c cfg.toml` — `--tls-only` is a pflag bool
 ///   (`pkg/config/flags.go:251`), so it does **not** swallow `verify`; Go
 ///   resolves the command, rc 0.
-/// * `frps --dashboard-tls-mode verify -c cfg.toml` — the same shape with a
-///   flag that is *not* a pflag bool (`VarP(BoolFuncFlag{…})`,
-///   `pkg/config/flags.go:256-258`): `verify` becomes the flag's **value**, no
-///   bare word survives, and Go runs the root command instead — measured, it
-///   starts the server (`frps started successfully`, killed by the 6 s probe watchdog at rc 143). The
-///   exemption list must therefore leave this name consuming.
+/// * `frps --dashboard-tls-mode verify -c cfg.toml` — since Go v0.73.0
+///   (`#5721`/`#5722`), `--dashboard-tls-mode` is a pflag bool, so it does
+///   **not** swallow `verify`; `verify` is hoisted and runs (rc 0).
 /// * `frps --strict-config true verify -c cfg.toml` — the space form: pflag's
 ///   bool does not consume `true`, `true` is the first bare word, and Go
 ///   refuses it (`unknown command "true" for "frps"`, rc 1) rather than

@@ -98,32 +98,40 @@ macro_rules! go_bool_flag_with_aliases {
     }};
 }
 
-/// A flag frp-rs registers as a bool where **Go's flag of the same name is a
-/// string**, so the help must not claim a Go bool it does not have. Go's own
-/// grammar is wider and is measured in `docs/developing.md`; here only the
-/// bool-shaped values are honoured.
-macro_rules! go_bool_flag_go_string {
-    ($name:literal, $alias:expr, $short:expr, $meaning:literal $(,)?) => {
-        go_bool_flag_impl!(
+/// A flag frp-rs registers as an **optional** Go-parity bool (`Option<bool>`):
+/// omitted → `None`, bare `--flag` → `Some(true)`, `--flag=<bool>` →
+/// `Some(parsed)` via `strconv.ParseBool` ([`parse_go_bool`]), non-bool and
+/// space-separated forms rejected, and repeated occurrences are last-wins.
+///
+/// Renders the exact same `--help` entries as [`go_bool_flag!`] (derived from
+/// `$name` and `$meaning` via `concat!`). Used by `--dashboard-tls-mode`
+/// (Go v0.73.0 `#5721`/`#5722`), where omitted preserves config TLS settings,
+/// `Some(false)` explicitly clears them, and `Some(true)` requires cert/key.
+macro_rules! go_opt_bool_flag {
+    ($name:literal, $alias:expr, $short:expr, $meaning:literal $(,)?) => {{
+        let value = go_bool_named(
+            $name,
+            $alias,
+            None,
+            concat!(
+                $meaning,
+                ". The Go-faithful value spelling is --",
+                $name,
+                "=<bool>"
+            ),
+        )
+        .argument::<String>("BOOL")
+        .adjacent()
+        .parse(parse_go_bool);
+        let switch = go_bool_named(
             $name,
             $alias,
             $short,
-            concat!(
-                $meaning,
-                ". frp-rs value spelling: --",
-                $name,
-                "=<bool>; Go's --",
-                $name,
-                " is a string flag and accepts any value there"
-            ),
-            concat!(
-                $meaning,
-                " (bare form = true); Go's --",
-                $name,
-                " is a string flag and consumes the next token"
-            )
+            concat!($meaning, " (bare form = true)"),
         )
-    };
+        .req_flag(true);
+        construct!([value, switch]).last().optional()
+    }};
 }
 
 /// An frp-rs-only bool flag: same parsing and value grammar, but Go registers

@@ -48,7 +48,7 @@ where
 fn default_visitor_bind_addr() -> String {
     "127.0.0.1".into()
 }
-fn default_fallback_timeout_ms() -> u64 {
+fn default_fallback_timeout_ms() -> i64 {
     1000
 }
 
@@ -1019,6 +1019,10 @@ impl ClientConfig {
         // to tokio's far-future deadline via `Instant::checked_add` rather
         // than panicking. Values <= 0 (explicit disable) keep their
         // semantics.
+
+        for v in &mut self.visitors {
+            v.complete_xtcp_defaults();
+        }
     }
 
     /// Merge file-stored proxies/visitors over this config.
@@ -1239,7 +1243,7 @@ pub struct VisitorConfig {
     /// Fallback timeout in milliseconds before switching from XTCP to STCP.
     /// Go frp compat: fallbackTimeoutMs. Default: 1000 (1 second, Go frp compat)
     #[serde(default = "default_fallback_timeout_ms", alias = "fallbackTimeoutMs")]
-    pub fallback_timeout_ms: u64,
+    pub fallback_timeout_ms: i64,
     /// Fallback visitor name if this one fails.
     #[serde(default, alias = "fallbackTo")]
     pub fallback_to: String,
@@ -1262,7 +1266,7 @@ pub struct VisitorConfig {
     /// Maximum XTCP NAT hole punch retries per hour.
     /// Go frp compat: maxRetriesAnHour. Default: 8.
     #[serde(default = "default_max_retries_an_hour", alias = "maxRetriesAnHour")]
-    pub max_retries_an_hour: i32,
+    pub max_retries_an_hour: i64,
     /// Minimum interval in seconds between XTCP retry attempts.
     /// Go frp compat: minRetryInterval. Default: 90 (Go frp compat)
     #[serde(default = "default_min_retry_interval", alias = "minRetryInterval")]
@@ -1322,7 +1326,28 @@ pub struct VisitorPluginConfig {
     pub destination_ip: String,
 }
 
-fn default_max_retries_an_hour() -> i32 {
+impl VisitorConfig {
+    /// Fill Go `XTCPVisitorConfig` zero-value defaults (`0 -> 8 / 90 / 1000`).
+    ///
+    /// Negative values are left untouched so validation still rejects them
+    /// instead of masking misconfiguration. Non-XTCP visitors are ignored.
+    pub fn complete_xtcp_defaults(&mut self) {
+        if self.visitor_type != "xtcp" {
+            return;
+        }
+        if self.max_retries_an_hour == 0 {
+            self.max_retries_an_hour = default_max_retries_an_hour();
+        }
+        if self.min_retry_interval == 0 {
+            self.min_retry_interval = default_min_retry_interval();
+        }
+        if self.fallback_timeout_ms == 0 {
+            self.fallback_timeout_ms = default_fallback_timeout_ms();
+        }
+    }
+}
+
+fn default_max_retries_an_hour() -> i64 {
     8
 }
 fn default_min_retry_interval() -> i64 {

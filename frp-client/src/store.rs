@@ -254,7 +254,11 @@ pub fn merge_client_config(cfg: &ClientConfig, store: Option<&StoreSource>) -> C
         .into_iter()
         .filter(|v| v.enabled)
         .collect::<Vec<_>>();
-    merged.merge_store_items(proxies, visitors)
+    let mut merged = merged.merge_store_items(proxies, visitors);
+    for v in &mut merged.visitors {
+        v.complete_xtcp_defaults();
+    }
+    merged
 }
 
 /// Validate a proxy for storage. The store keeps raw configs (no runtime
@@ -269,6 +273,14 @@ fn validate_proxy(proxy: &ProxyConfig) -> Result<(), StoreError> {
         return Err(StoreError::InvalidArgument(format!(
             "invalid proxy type: {}",
             proxy.proxy_type
+        )));
+    }
+    if !proxy.bandwidth_limit.is_empty()
+        && frp_core::config::parse_bandwidth_limit(&proxy.bandwidth_limit).is_none()
+    {
+        return Err(StoreError::InvalidArgument(format!(
+            "invalid bandwidth_limit: {:?}",
+            proxy.bandwidth_limit
         )));
     }
     Ok(())
@@ -287,6 +299,10 @@ fn validate_visitor(visitor: &VisitorConfig) -> Result<(), StoreError> {
             visitor.visitor_type
         )));
     }
+    let mut completed = visitor.clone();
+    completed.complete_xtcp_defaults();
+    frp_core::config::validate_xtcp_visitor_bounds(&completed)
+        .map_err(StoreError::InvalidArgument)?;
     Ok(())
 }
 
@@ -596,6 +612,164 @@ mod tests {
         let active = crate::service::filter_active_proxies(&merged, &merged.proxies);
         let names: Vec<&str> = active.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, vec!["store-active"]);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("json.tmp"));
+    }
+
+    #[test]
+    fn store_rejects_out_of_range_bandwidth_and_invalid_xtcp_visitor_bounds() {
+        let path = std::env::temp_dir().join(format!(
+            "frpc_store_bw_xtcp_bounds_{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("json.tmp"));
+        let store = StoreSource::new(&path).unwrap();
+
+        for bad_bw in ["NaNKB", "8796093022208MB"] {
+            let mut p = proxy("bad-bw");
+            p.bandwidth_limit = bad_bw.into();
+            assert!(
+                matches!(store.add_proxy(p), Err(StoreError::InvalidArgument(_))),
+                "add_proxy must reject bandwidth_limit {bad_bw:?}"
+            );
+        }
+        assert!(
+            !path.exists(),
+            "rejected proxies must not create store.json"
+        );
+
+        let parse_visitor = |extra: serde_json::Value| -> VisitorConfig {
+            let mut obj = serde_json::json!({
+                "name": "xv",
+                "type": "xtcp",
+                "serverName": "svc",
+                "bindPort": 6000,
+                "keepTunnelOpen": true
+            });
+            if let (Some(base), Some(ext)) = (obj.as_object_mut(), extra.as_object()) {
+                for (k, v) in ext {
+                    base.insert(k.clone(), v.clone());
+                }
+            }
+            serde_json::from_value(obj).expect("visitor JSON must deserialize")
+        };
+
+        for (field, value, expected) in [
+            (
+                "maxRetriesAnHour",
+                -1i64,
+                "maxRetriesAnHour must be non-negative",
+            ),
+            (
+                "minRetryInterval",
+                -1i64,
+                "minRetryInterval must be non-negative",
+            ),
+            (
+                "fallbackTimeoutMs",
+                -1i64,
+                "fallbackTimeoutMs must be non-negative",
+            ),
+            (
+                "maxRetriesAnHour",
+                3_600_000_000_001i64,
+                "maxRetriesAnHour must not exceed 3600000000000",
+            ),
+            (
+                "minRetryInterval",
+                9_223_372_037i64,
+                "minRetryInterval must not exceed 9223372036 seconds",
+            ),
+            (
+                "fallbackTimeoutMs",
+                9_223_372_036_855i64,
+                "fallbackTimeoutMs must not exceed 9223372036854 ms",
+            ),
+        ] {
+            let v = parse_visitor(serde_json::json!({ field: value }));
+            match store.add_visitor(v) {
+                Err(StoreError::InvalidArgument(msg)) => assert!(
+                    msg.contains(expected),
+                    "add_visitor {field}={value}: expected {expected:?}, got {msg:?}"
+                ),
+                other => panic!("add_visitor {field}={value} must fail InvalidArgument: {other:?}"),
+            }
+        }
+        assert!(
+            !path.exists(),
+            "rejected visitors must not create store.json"
+        );
+
+        let zero_visitor = parse_visitor(serde_json::json!({
+            "maxRetriesAnHour": 0,
+            "minRetryInterval": 0,
+            "fallbackTimeoutMs": 0
+        }));
+        store
+            .add_visitor(zero_visitor)
+            .expect("explicit zero XTCP visitor fields must be accepted");
+
+        let raw_before = std::fs::read_to_string(&path).unwrap();
+        let stored_raw = store.get_visitor("xv").unwrap();
+        assert_eq!(stored_raw.max_retries_an_hour, 0);
+        assert_eq!(stored_raw.min_retry_interval, 0);
+        assert_eq!(stored_raw.fallback_timeout_ms, 0);
+        let raw_json: serde_json::Value = serde_json::from_str(&raw_before).unwrap();
+        assert_eq!(raw_json["visitors"][0]["max_retries_an_hour"], 0);
+        assert_eq!(raw_json["visitors"][0]["min_retry_interval"], 0);
+        assert_eq!(raw_json["visitors"][0]["fallback_timeout_ms"], 0);
+
+        let merged = merge_client_config(&ClientConfig::default(), Some(&store));
+        assert_eq!(merged.visitors[0].max_retries_an_hour, 8);
+        assert_eq!(merged.visitors[0].min_retry_interval, 90);
+        assert_eq!(merged.visitors[0].fallback_timeout_ms, 1000);
+
+        for (field, value, expected) in [
+            (
+                "maxRetriesAnHour",
+                -1i64,
+                "maxRetriesAnHour must be non-negative",
+            ),
+            (
+                "minRetryInterval",
+                9_223_372_037i64,
+                "minRetryInterval must not exceed 9223372036 seconds",
+            ),
+            (
+                "fallbackTimeoutMs",
+                9_223_372_036_855i64,
+                "fallbackTimeoutMs must not exceed 9223372036854 ms",
+            ),
+        ] {
+            let v = parse_visitor(serde_json::json!({ field: value }));
+            match store.update_visitor(v) {
+                Err(StoreError::InvalidArgument(msg)) => assert!(
+                    msg.contains(expected),
+                    "update_visitor {field}={value}: expected {expected:?}, got {msg:?}"
+                ),
+                other => {
+                    panic!("update_visitor {field}={value} must fail InvalidArgument: {other:?}")
+                }
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            raw_before,
+            "rejected update_visitor must not modify store.json"
+        );
+
+        let valid_large = parse_visitor(serde_json::json!({
+            "maxRetriesAnHour": 2_500_000_000i64
+        }));
+        store
+            .update_visitor(valid_large)
+            .expect("update_visitor with 2_500_000_000 must succeed");
+        assert_eq!(
+            store.get_visitor("xv").unwrap().max_retries_an_hour,
+            2_500_000_000
+        );
+
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("json.tmp"));
     }

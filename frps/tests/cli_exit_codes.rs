@@ -51,7 +51,7 @@ fn bin() -> String {
 const EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The child's own **progress witness**: the SIGUSR1 task logs this line after
 /// its `tokio::signal::unix::signal` call returns (`frps/src/main.rs:699`/`:1052`
-/// in the `--config-dir` lane, `:1280`/`:1282` on `-c`),
+/// in the `--config-dir` lane, `:1286`/`:1288` on `-c`),
 /// which a `frps` that is still pre-init cannot have printed. It is *not* proof
 /// that SIGTERM's handler is installed — tokio registers signals per kind and
 /// lazily (`tokio-1.53.1/src/signal/unix.rs:283-300`), so the SIGTERM
@@ -586,7 +586,7 @@ fn oidc_without_an_issuer_is_refused_with_3_where_go_panics() {
 /// So the barrier is a **child-specific progress witness**: the SIGUSR1 task
 /// logs `SIGUSR1 reload ready` after its `tokio::signal::unix::signal` call
 /// returns (`frps/src/main.rs:699` installs the handler, `frps/src/main.rs:1052`
-/// logs the marker; the `-c` lane's twin is `frps/src/main.rs:1280`/`:1282`),
+/// logs the marker; the `-c` lane's twin is `frps/src/main.rs:1286`/`:1288`),
 /// i.e. only after that `frps` is past its
 /// own startup logging. A foreign listener cannot fake it — only the child under
 /// test writes to that log path. If the line never appears (a platform without
@@ -1881,7 +1881,7 @@ fn version_short_shorthand_clusters_and_equals_spelling_match_go() {
 ///
 /// **What this does not prove.** Only that the argv was *accepted* and a server
 /// came up: with `-c` the config file is authoritative for the transport
-/// section (`cli_overrides_enabled()` is false, `frp-core/src/cli/frps.rs:557`), so
+/// section (`cli_overrides_enabled()` is false, `frp-core/src/cli/frps.rs:554`), so
 /// the parsed `tls_only = false` never reaches the service — a mutant that
 /// consumed `=false` but stored `true` would still pass this test. The value
 /// actually being applied is pinned in
@@ -2456,7 +2456,7 @@ fn verify_handles_vhost_http_timeout_go_signed_int64_range() {
 /// `cmd.PersistentFlags().StringVarP(&c.Log.Level, "log_level", "", …)`), so
 /// `frps -c cfg -l ""` is rc **1** there too — but pflag's wording is
 /// `unknown shorthand flag: 'l' in -l`. frp-rs registers no `-l` short at all:
-/// `svr_log` has only the long spellings (`frp-core/src/cli/frps.rs:286`), and
+/// `svr_log` has only the long spellings (`frp-core/src/cli/frps.rs:283`), and
 /// `VALUE_TAKING_SHORTS_FRPS_ROOT` (`frp-core/src/cli/argv.rs:100`) is not the reason
 /// — it only governs a **two-character** `-xy` token. Measured over a *valid*
 /// config and over a missing one alike: rc **1**, **0 B stdout**, 44 B stderr
@@ -2817,13 +2817,11 @@ fn verify_strict_config_true_still_refuses_the_unknown_key() {
 /// frps verify -c good.toml -c later.toml            → pflag last-wins on the persistent `-c`
 /// ```
 ///
-/// The counter-example that keeps this honest is `--dashboard-tls-mode`, which is
-/// **not** a pflag bool on Go (`VarP(BoolFuncFlag{…})`, `pkg/config/flags.go:256`)
-/// and therefore *does* swallow `verify`: Go then starts the server instead of
-/// verifying. It is not asserted here — frp-rs models that flag as a bool and
-/// refuses the leftover token instead (rc 1, a recorded divergence in
-/// `docs/developing.md` § CLI inputs) — but it is the row that decides the
-/// exemption list in `consumes_value`.
+/// Since Go v0.73.0 (`#5721`/`#5722`), `--dashboard-tls-mode` is also a pflag
+/// bool (`BoolVarP`), so it does not swallow `verify` either: both
+/// `--dashboard-tls-mode verify` and `--dashboard_tls_mode=false verify` hoist
+/// and exit 0, and non-`-c` startup with `--dashboard-tls-mode` without
+/// cert/key fails with Go's exact `tls.certFile` / `tls.keyFile` errors.
 #[test]
 fn verify_resolves_leading_root_flags_and_ignores_the_rest() {
     let dir = TempDir::new();
@@ -2836,11 +2834,15 @@ fn verify_resolves_leading_root_flags_and_ignores_the_rest() {
     let swallowed = ephemeral_port().to_string();
     let after_cmd = ephemeral_port().to_string();
 
-    let rows: [Vec<&str>; 6] = [
+    let rows: [Vec<&str>; 10] = [
         vec!["-c", &cfg, "verify"],
         vec!["-p", swallowed.as_str(), "verify", "-c", &cfg],
         vec!["--tls-only", "verify", "-c", &cfg],
         vec!["--enable-prometheus", "verify", "-c", &cfg],
+        vec!["--dashboard-tls-mode", "verify", "-c", &cfg],
+        vec!["--dashboard_tls_mode=false", "verify", "-c", &cfg],
+        vec!["--dashboard-tls-mode=true", "verify", "-c", &cfg],
+        vec!["verify", "--dashboard-tls-mode", "-c", &cfg],
         vec!["verify", "--bind-port", after_cmd.as_str(), "-c", &cfg],
         vec!["verify", "--allow-unsafe", "X", "--version", "-c", &cfg],
     ];
@@ -2889,6 +2891,52 @@ fn verify_resolves_leading_root_flags_and_ignores_the_rest() {
         "the **last** `-c` is the one loaded, as Go's StringVar makes it; stderr={:?}",
         stderr_of(&out),
     );
+
+    // Non-`-c` startup with `./frps.toml` and `--dashboard-tls-mode` without
+    // cert/key fails with Go's exact error strings (`#5721`/`#5722`).
+    let default_cfg = format!(
+        "bindAddr = \"127.0.0.1\"\nbindPort = {}\n[auth]\ntoken = \"cli-exit-test\"\n",
+        ephemeral_port()
+    );
+    dir.write("frps.toml", &default_cfg);
+    for (args, expected_err) in [
+        (
+            vec!["--dashboard-tls-mode"],
+            "tls.certFile must be specified when tls is enabled",
+        ),
+        (
+            vec![
+                "--dashboard-tls-mode=true",
+                "--dashboard-tls-cert-file",
+                "c.pem",
+            ],
+            "tls.keyFile must be specified when tls is enabled",
+        ),
+    ] {
+        let out = Command::new(bin())
+            .current_dir(&dir.0)
+            .args(&args)
+            .output()
+            .expect("spawn frps");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{args:?} must fail with rc 1 (stdout={:?} stderr={:?})",
+            stdout_of(&out),
+            stderr_of(&out),
+        );
+        assert_eq!(
+            stdout_of(&out),
+            format!("{expected_err}\n"),
+            "{args:?} must report exact Go error on stdout; stderr={:?}",
+            stderr_of(&out),
+        );
+        assert!(
+            stderr_of(&out).is_empty(),
+            "{args:?} must keep stderr empty; stderr={:?}",
+            stderr_of(&out),
+        );
+    }
 }
 
 /// The other side of the same pflag rule, pinned so the help-precedence change

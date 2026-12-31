@@ -1245,7 +1245,9 @@ fn parse_site(site: &str, flag_argv: &[&str]) -> Result<bool, bpaf::ParseFailure
         "frps --tls-only" => parse_frps(&argv).map(|a| a.tls_only),
         "frps --enable-prometheus" => parse_frps(&argv).map(|a| a.enable_prometheus),
         "frps --disable-log-color" => parse_frps(&argv).map(|a| a.disable_log_color),
-        "frps --dashboard-tls-mode" => parse_frps(&argv).map(|a| a.dashboard_tls_mode),
+        "frps --dashboard-tls-mode" => {
+            parse_frps(&argv).map(|a| a.dashboard_tls_mode.unwrap_or(false))
+        }
         "frps --version" => parse_frps(&argv).map(|a| a.show_version),
         "frpc --disable-log-color" => parse_frpc_run(&argv).map(|a| a.disable_log_color),
         "frpc --version" => parse_frpc_run(&argv).map(|a| a.show_version),
@@ -1371,7 +1373,7 @@ fn every_go_bool_flag_help_states_its_own_spelling() {
             "frps",
             "--dashboard-tls-mode",
             "Enable dashboard TLS mode",
-            "go-string",
+            "go-bool",
         ),
         ("frps", "--version", "Version of frps", "go-bool"),
         (
@@ -1885,6 +1887,11 @@ fn every_go_bool_flag_rejects_a_repeated_flag() {
     // `--strict-config` already has (`docs/developing.md`). Pinned so the
     // behaviour cannot change silently in either direction.
     for (site, name, _) in GO_BOOL_SITES {
+        // `--dashboard-tls-mode` is an optional last-wins bool (`#5721`/`#5722`);
+        // its repetition behavior is pinned by `dashboard_tls_mode_tri_state_and_last_wins`.
+        if site == "frps --dashboard-tls-mode" {
+            continue;
+        }
         let bare_then_false = [name, &format!("{name}=false")];
         let false_then_bare = [&format!("{name}=false"), name];
         for argv in [bare_then_false.as_slice(), false_then_bare.as_slice()] {
@@ -3586,7 +3593,7 @@ fn override_server_config_applies_every_row_to_its_own_field() {
         dashboard_pwd: Some("dashboard-pwd".to_string()),
         dashboard_tls_cert_file: Some("cert.pem".to_string()),
         dashboard_tls_key_file: Some("key.pem".to_string()),
-        dashboard_tls_mode: false,
+        dashboard_tls_mode: None,
         enable_prometheus: true,
         disable_log_color: true,
         log_file: Some("frps.log".to_string()),
@@ -3638,4 +3645,181 @@ fn override_server_config_applies_every_row_to_its_own_field() {
     assert_eq!(cfg.kcp_bind_port, 7100, "kcp-bind-port");
     #[cfg(feature = "quic")]
     assert_eq!(cfg.quic_bind_port, 7200, "quic-bind-port");
+}
+
+#[test]
+fn dashboard_tls_mode_tri_state_and_last_wins() {
+    assert_eq!(parse_frps(&[]).unwrap().dashboard_tls_mode, None);
+    assert_eq!(
+        parse_frps(&["--dashboard-tls-mode"])
+            .unwrap()
+            .dashboard_tls_mode,
+        Some(true)
+    );
+    assert_eq!(
+        parse_frps(&["--dashboard_tls_mode"])
+            .unwrap()
+            .dashboard_tls_mode,
+        Some(true)
+    );
+    for val in ["true", "1", "t", "T", "TRUE", "True"] {
+        let flag = format!("--dashboard-tls-mode={val}");
+        assert_eq!(
+            parse_frps(&[&flag]).unwrap().dashboard_tls_mode,
+            Some(true),
+            "{flag}"
+        );
+    }
+    for val in ["false", "0", "f", "F", "FALSE", "False"] {
+        let flag = format!("--dashboard-tls-mode={val}");
+        assert_eq!(
+            parse_frps(&[&flag]).unwrap().dashboard_tls_mode,
+            Some(false),
+            "{flag}"
+        );
+    }
+    for bad in [
+        "--dashboard-tls-mode=auto",
+        "--dashboard-tls-mode=foo",
+        "--dashboard-tls-mode=",
+    ] {
+        assert!(parse_frps(&[bad]).is_err(), "{bad} must be rejected");
+    }
+    assert!(parse_frps(&["--dashboard-tls-mode", "false"]).is_err());
+
+    // Repeated flags are last-wins (Go pflag semantics).
+    assert_eq!(
+        parse_frps(&["--dashboard-tls-mode", "--dashboard-tls-mode=false"])
+            .unwrap()
+            .dashboard_tls_mode,
+        Some(false)
+    );
+    assert_eq!(
+        parse_frps(&["--dashboard-tls-mode=false", "--dashboard-tls-mode"])
+            .unwrap()
+            .dashboard_tls_mode,
+        Some(true)
+    );
+    assert_eq!(
+        parse_frps(&["--dashboard-tls-mode=true", "--dashboard-tls-mode=false"])
+            .unwrap()
+            .dashboard_tls_mode,
+        Some(false)
+    );
+    assert_eq!(
+        parse_frps(&["--dashboard-tls-mode=false", "--dashboard_tls_mode=true"])
+            .unwrap()
+            .dashboard_tls_mode,
+        Some(true)
+    );
+    // Trailing invalid repetition is still rejected.
+    assert!(parse_frps(&["--dashboard-tls-mode", "--dashboard-tls-mode=auto"]).is_err());
+}
+
+#[test]
+fn dashboard_tls_mode_override_tri_state_and_validation() {
+    // Omitted (`None`) preserves config `[webServer.tls]` and CLI cert/key overrides.
+    let mut cfg = crate::config::ServerConfig::default();
+    cfg.web_server.tls_cert_file = "cfg-cert.pem".to_string();
+    cfg.web_server.tls_key_file = "cfg-key.pem".to_string();
+    parse_frps(&[]).unwrap().override_server_config(&mut cfg);
+    assert_eq!(cfg.web_server.tls_cert_file, "cfg-cert.pem");
+    assert_eq!(cfg.web_server.tls_key_file, "cfg-key.pem");
+    assert!(!cfg.web_server.cli_tls_mode_requested);
+    assert!(crate::config::validate_server_config(&mut cfg).is_ok());
+
+    let mut cfg = crate::config::ServerConfig::default();
+    cfg.web_server.tls_cert_file = "cfg-cert.pem".to_string();
+    cfg.web_server.tls_key_file = "cfg-key.pem".to_string();
+    parse_frps(&["--dashboard-tls-cert-file", "cli-cert.pem"])
+        .unwrap()
+        .override_server_config(&mut cfg);
+    assert_eq!(cfg.web_server.tls_cert_file, "cli-cert.pem");
+    assert_eq!(cfg.web_server.tls_key_file, "cfg-key.pem");
+    assert!(!cfg.web_server.cli_tls_mode_requested);
+    assert!(crate::config::validate_server_config(&mut cfg).is_ok());
+
+    // Explicit `Some(false)` clears both flat and nested cert/key even when CLI flags set them.
+    let mut cfg = crate::config::ServerConfig::default();
+    cfg.web_server.tls_cert_file = "cfg-cert.pem".to_string();
+    cfg.web_server.tls_key_file = "cfg-key.pem".to_string();
+    cfg.web_server.tls.cert_file = "nested-cert.pem".to_string();
+    cfg.web_server.tls.key_file = "nested-key.pem".to_string();
+    parse_frps(&[
+        "--dashboard-tls-cert-file",
+        "cli-cert.pem",
+        "--dashboard-tls-key-file",
+        "cli-key.pem",
+        "--dashboard-tls-mode=false",
+    ])
+    .unwrap()
+    .override_server_config(&mut cfg);
+    assert!(cfg.web_server.tls_cert_file.is_empty());
+    assert!(cfg.web_server.tls_key_file.is_empty());
+    assert!(cfg.web_server.tls.cert_file.is_empty());
+    assert!(cfg.web_server.tls.key_file.is_empty());
+    assert!(!cfg.web_server.cli_tls_mode_requested);
+    assert!(crate::config::validate_server_config(&mut cfg).is_ok());
+
+    // Explicit `Some(true)` without cert fails with Go's exact error message.
+    let mut cfg = crate::config::ServerConfig::default();
+    parse_frps(&["--dashboard-tls-mode"])
+        .unwrap()
+        .override_server_config(&mut cfg);
+    assert!(cfg.web_server.cli_tls_mode_requested);
+    assert_eq!(
+        crate::config::validate_server_config(&mut cfg).unwrap_err(),
+        "tls.certFile must be specified when tls is enabled"
+    );
+
+    // Explicit `Some(true)` with key only still reports missing certFile first.
+    let mut cfg = crate::config::ServerConfig::default();
+    parse_frps(&[
+        "--dashboard-tls-mode=true",
+        "--dashboard-tls-key-file",
+        "cli-key.pem",
+    ])
+    .unwrap()
+    .override_server_config(&mut cfg);
+    assert_eq!(
+        crate::config::validate_server_config(&mut cfg).unwrap_err(),
+        "tls.certFile must be specified when tls is enabled"
+    );
+
+    // Explicit `Some(true)` with cert only fails with missing keyFile error.
+    let mut cfg = crate::config::ServerConfig::default();
+    parse_frps(&[
+        "--dashboard-tls-mode=true",
+        "--dashboard-tls-cert-file",
+        "cli-cert.pem",
+    ])
+    .unwrap()
+    .override_server_config(&mut cfg);
+    assert_eq!(
+        crate::config::validate_server_config(&mut cfg).unwrap_err(),
+        "tls.keyFile must be specified when tls is enabled"
+    );
+
+    // Explicit `Some(true)` with both cert and key (flat or nested) succeeds.
+    let mut cfg = crate::config::ServerConfig::default();
+    cfg.web_server.tls.cert_file = "nested-cert.pem".to_string();
+    cfg.web_server.tls.key_file = "nested-key.pem".to_string();
+    parse_frps(&["--dashboard-tls-mode"])
+        .unwrap()
+        .override_server_config(&mut cfg);
+    assert!(cfg.web_server.cli_tls_mode_requested);
+    assert!(crate::config::validate_server_config(&mut cfg).is_ok());
+
+    let mut cfg = crate::config::ServerConfig::default();
+    parse_frps(&[
+        "--dashboard-tls-mode=true",
+        "--dashboard-tls-cert-file",
+        "cli-cert.pem",
+        "--dashboard-tls-key-file",
+        "cli-key.pem",
+    ])
+    .unwrap()
+    .override_server_config(&mut cfg);
+    assert!(cfg.web_server.cli_tls_mode_requested);
+    assert!(crate::config::validate_server_config(&mut cfg).is_ok());
 }

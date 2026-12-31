@@ -962,7 +962,7 @@ async fn run(mut cli: FrpsArgs) {
                                 // (`frp-server/src/service.rs:1114`) — so this
                                 // arm means the service stopped for good. The
                                 // single-config path maps any `run()` error to
-                                // `EXIT_RUNTIME` (`frps/src/main.rs:1339-1350`),
+                                // `EXIT_RUNTIME` (`frps/src/main.rs:1345-1356`),
                                 // and this lane carries the same code out,
                                 // pinned on both lanes by
                                 // `config_dir_where_every_service_fails_to_run_exits_like_dash_c`
@@ -1222,6 +1222,12 @@ async fn run(mut cli: FrpsArgs) {
     }
     // Completion runs on the merged config, never before it (Go order).
     cfg.complete();
+    // Enforce Go v0.73.0 (`#5721`/`#5722`) required dashboard TLS files when
+    // `--dashboard-tls-mode` was explicitly enabled on the non-`-c` lane.
+    if let Err(e) = frp_core::config::validate_web_server_tls(&cfg.web_server) {
+        println!("{e}");
+        process::exit(frp_core::EXIT_RUNTIME);
+    }
     init_logging(&cli, Some(&cfg));
 
     // The sink exists from here on. `[web_server.tls] enable` is inert and the
@@ -1517,7 +1523,7 @@ mod worker_thread_tests {
             dashboard_pwd: None,
             dashboard_tls_cert_file: None,
             dashboard_tls_key_file: None,
-            dashboard_tls_mode: false,
+            dashboard_tls_mode: None,
             enable_prometheus: false,
             disable_log_color: false,
             log_file: None,

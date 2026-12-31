@@ -8,14 +8,14 @@ repository = "https://github.com/viogus/frp-rs"
 
 [features]
 default = ["full"]
-full = ["frp-client/default"]
+full = ["frp-client/default", "tls"]
 # Feature forwarding: enable the corresponding frp-client feature.
 quic = ["frp-client/quic"]
 kcp = ["frp-client/kcp"]
 websocket = ["frp-client/websocket"]
 oidc = ["frp-client/oidc"]
 tls = ["frp-client/tls"]
-http2http = ["frp-client/http2http"]
+http2http = ["frp-client/http2http", "tls"]
 vnet = ["frp-client/vnet"]
 admin = ["frp-client/admin"]
 compression = ["frp-client/compression"]
@@ -23,7 +23,7 @@ chacha20 = ["frp-client/chacha20"]
 tcp-mux = ["frp-client/tcp-mux"]
 client-plugins = ["frp-client/client-plugins"]
 # Tiny: removes heavy protocols (QUIC/KCP/WS/OIDC) but keeps TLS + tcp-mux + client-plugins
-tiny = ["frp-client/tls", "frp-client/tcp-mux", "frp-client/client-plugins"]
+tiny = ["tls", "frp-client/tcp-mux", "frp-client/client-plugins"]
 # Micro: absolutely minimal — just TCP + V1/V2 core, no optional deps
 micro = []
 # Enable debug/trace logging for development. Default: info only.

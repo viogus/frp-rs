@@ -186,7 +186,7 @@ grep -rn '"tcp"' frp-core/src frp-server/src frp-client/src
 ### 2.2 Config parsing and the type allow-lists
 
 **One struct serves every proxy type.** `ProxyConfig` is
-`frp-core/src/config/client.rs:1092`; there is no per-type config struct and no
+`frp-core/src/config/client.rs:1096`; there is no per-type config struct and no
 per-type parser. All types share the same fields, exactly as Go frp does, so a
 type that reuses `local_ip`/`local_port`/`remote_port` needs **no struct change**.
 Add a field only for a genuinely new knob, and then follow the house rules:
@@ -199,13 +199,13 @@ Add a field only for a genuinely new knob, and then follow the house rules:
   ignored* by Go frp — the config is accepted and the setting is dropped. This is
   the single most expensive compatibility bug class in this repository.
 - The client plugin config struct is separate: `PluginConfig` at
-  `frp-core/src/config/server.rs:1557`.
+  `frp-core/src/config/server.rs:1563`.
 
 **The type name itself is validated by an allow-list, and this is the first wall.**
-`fn validate_proxy_configs` (`frp-core/src/config/loader.rs:1339`) checks
-`p.proxy_type` against `const VALID_PROXY_TYPES` (`frp-core/src/config/loader.rs:1340`).
+`fn validate_proxy_configs` (`frp-core/src/config/loader.rs:1344`) checks
+`p.proxy_type` against `const VALID_PROXY_TYPES` (`frp-core/src/config/loader.rs:1345`).
 It is reached only from `fn validate_client_config`
-(`frp-core/src/config/loader.rs:1635`); the server path has no equivalent, so a
+(`frp-core/src/config/loader.rs:1654`); the server path has no equivalent, so a
 stray `[[proxies]]` block in `frps.toml` is rejected by the *parser* as
 `unknown field "proxies" in config file`, not by this allow-list. Miss the list and
 *every* frpc config file using your type fails to load. (The transcripts in §2.2–§2.6
@@ -221,7 +221,7 @@ $ echo $?
 ```
 
 Note what that demands of you: the message is a **second, hand-maintained copy of
-the list**, inline at `frp-core/src/config/loader.rs:1347`. Adding the name to the
+the list**, inline at `frp-core/src/config/loader.rs:1352`. Adding the name to the
 `const` and not to the message leaves the error text lying about what is valid.
 Change both, in the same commit.
 
@@ -232,8 +232,8 @@ differently:
 
 | # | Site | What it gates | If you skip it |
 |---|---|---|---|
-| 1 | `const VALID_PROXY_TYPES` — `frp-core/src/config/loader.rs:1340` (+ the message at `frp-core/src/config/loader.rs:1347`), checked by `validate_proxy_configs` at `frp-core/src/config/loader.rs:1339` | frpc config-file load | Fatal at startup: `invalid proxy_type '<type>'` (above). **The first wall, always** |
-| 2 | `const VALID_PROXY_TYPES` — `frp-client/src/store.rs:16`, used by `validate_proxy` at `frp-client/src/store.rs:262` | The runtime config store behind the admin API (`/api/store/*`) | Store writes are rejected with `invalid proxy type: <type>`, and an existing store file that contains your type **fails to load** |
+| 1 | `const VALID_PROXY_TYPES` — `frp-core/src/config/loader.rs:1345` (+ the message at `frp-core/src/config/loader.rs:1352`), checked by `validate_proxy_configs` at `frp-core/src/config/loader.rs:1344` | frpc config-file load | Fatal at startup: `invalid proxy_type '<type>'` (above). **The first wall, always** |
+| 2 | `const VALID_PROXY_TYPES` — `frp-client/src/store.rs:16`, used by `validate_proxy` at `frp-client/src/store.rs:266` | The runtime config store behind the admin API (`/api/store/*`) | Store writes are rejected with `invalid proxy type: <type>`, and an existing store file that contains your type **fails to load** |
 | 3 | the seed list in `by_type` — `frp-client/src/admin.rs:392` (feature `admin`) | `/api/proxy/<type>` (Go parity: every known type appears, even empty) | Cosmetic: the endpoint returns no entry for your type |
 | 4 | `const VALID_PROXY_TYPES` — `frp-server/src/ssh_gateway/args.rs:711` (feature `ssh`) | Proxy types accepted over the SSH tunnel gateway | `invalid proxy type: <type>, support types: [tcp http https tcpmux stcp]` |
 | 5 | `let valid_types = [...]` — `frp-server/src/dashboard.rs:752`, guard at `:755` (feature `dashboard`) | The dashboard v1 API's per-type endpoint | `404` for your type (a deliberate divergence from Go, which returns an empty list) |
@@ -263,7 +263,7 @@ mytcp must be an accepted store proxy type: Err(InvalidArgument("invalid proxy t
 Two neighbouring lists are **not** on this path, and it is worth knowing why so
 you do not hunt them: `const VALID_VISITOR_TYPES` (`frp-client/src/store.rs:19`,
 `["stcp", "sudp", "xtcp"]`) enumerates *visitor* types, and `const
-FRPC_SUBCOMMANDS` (`frp-core/src/cli/root.rs:232`, a `[&str; 12]` pinned in both
+FRPC_SUBCOMMANDS` (`frp-core/src/cli/root.rs:229`, a `[&str; 12]` pinned in both
 directions by the tests beside it) enumerates `frpc <subcommand>` names — it needs
 your type only if you are also adding an `frpc <type>` subcommand, which the
 minimal path does not.
@@ -496,7 +496,7 @@ give it a test next to the existing ones in `frp-core/src/config/tests.rs`. Call
 the loader bare, not as `frp_core::config::…`: the file starts with
 `use super::*;` (`frp-core/src/config/tests.rs:3`), and inside the crate its own
 name is not a valid path prefix. `load_client_config_from_str` is defined at
-`frp-core/src/config/loader.rs:176`:
+`frp-core/src/config/loader.rs:181`:
 
 ```rust
 #[test]
@@ -785,7 +785,7 @@ mismatch — server `tcp_mux = false`, client snake_case `tcp_mux = true` — fa
 identically. Do not generalise the drop to every camelCase key: `transport.tcpMux`
 under a `[transport]` table is **not** dropped — `normalize_client_config`
 (`frp-core/src/config/normalize.rs:1203`, called from
-`frp-core/src/config/loader.rs:186`) flattens `[transport]` and maps
+`frp-core/src/config/loader.rs:191`) flattens `[transport]` and maps
 `"tcpMux" => "tcp_mux"` (`frp-core/src/config/normalize.rs:1501`), so that
 spelling logs in and registers fine.
 
@@ -2864,19 +2864,18 @@ question: does the first surviving bare word become that command?
 | `frps --enable-prometheus verify -c good.toml`, `frps --disable-log-color verify -c good.toml` | rc 0, same (both are `BoolVarP`) | rc 1, the refusal | rc 0 |
 | `frps --version verify -c good.toml` | rc 0, `syntax is ok` — **no version line**: `showVersion` is read only by the root command's `RunE` (`cmd/frps/root.go:57`), never by `verifyCmd` | rc 1, the refusal | rc 0, no version line |
 | `frps -p <free> verify -c good.toml` | rc 0 — `-p` consumes its port, `verify` is the *next* token and is the first bare word | rc 1, the refusal | rc 0 |
-| `frps --dashboard-tls-mode verify -c good.toml` | **rc 143** — the probe's 6 s SIGTERM watchdog killed a server that had **started** (`frps started successfully`; the `timeout`-based rows elsewhere in this file report 124 for the same shape). `--dashboard-tls-mode` is registered with `VarP(BoolFuncFlag{…})` (`pkg/config/flags.go:256-258`), **not** `BoolVarP`, so pflag never sets `NoOptDefVal` on it and it consumes `verify` as its value — no bare word survives | rc 1, the refusal | rc 1, `` `verify` is not expected in this context`` — **still divergent**: the hoist correctly declines to move the token (the row above is why), but frp-rs models the flag as a bool, so it has no value slot to put `verify` in. The divider is "Go serves, frp-rs refuses"; the pre-existing `--dashboard-tls-mode` modelling divergence, not a command-resolution one |
+| `frps --dashboard-tls-mode verify -c good.toml` | rc 0, `syntax is ok` (Go v0.73.0 `#5721`/`#5722` registered `--dashboard-tls-mode` with `BoolVarP`, so it no longer consumes `verify`) | rc 1, the refusal | rc 0, resolved by the hoist |
 | `frps --strict-config true verify -c bad.toml` | rc 1 on **stderr**, ``Error: unknown command "true" for "frps"`` — pflag's bool does not consume `true`, so `true` is the first bare word and cobra refuses it instead of resolving `verify` | rc 1, `` `verify` is not expected`` | rc 1, `` `verify` is not expected in this context`` — same rc, same (empty) stdout, different message. The hoist declines for the right reason (the first bare word is `true`, not a command); the leftover frp-rs reports is `verify`, because its space-form `--strict-config true` *does* consume `true` (the documented extension below). The `unknown command "…"` message shape is the pre-existing divergence recorded in § `--strict-config` |
 
-The last two rows are the reason the classification is per root command and not a
-shared constant. Go's `frps` root registers **five** pflag bools — `version` and
-`strict_config` (`cmd/frps/root.go:44-48`) plus `enable_prometheus`,
-`disable_log_color` and `tls_only` (`pkg/config/flags.go:242,246,251`) — against
-`frpc`'s two, and it registers `dashboard_tls_mode` as a *consumer* even though
-it reads like the others. Getting that backwards is observable in both
-directions: treating `--dashboard-tls-mode` as a bool would hoist `verify` out of
-an argv where Go starts a server, and treating `--tls-only` as a consumer would
-leave `frps --tls-only verify -c cfg` refused where Go verifies. Both sets and
-both boundaries are pinned by
+The bool exemption list is per root command rather than a shared constant: Go's
+`frps` root registers **six** pflag bools — `version` and `strict_config`
+(`cmd/frps/root.go:44-48`) plus `enable_prometheus`, `disable_log_color`,
+`tls_only` (`pkg/config/flags.go:242,246,251`), and `dashboard_tls_mode`
+(`#5721`/`#5722`) — against `frpc`'s two. In both binaries, a space-form word
+after a bare bool (`frps --strict-config true verify -c bad.toml` above) is the
+first bare word and stops the hoist, while treating `--tls-only` or
+`--dashboard-tls-mode` as a consumer on `frps` would leave `verify` refused
+where Go verifies. Both sets and both boundaries are pinned by
 `the_bool_root_flag_sets_are_per_root_command` and
 `frps_hoists_verify_past_its_own_root_flags` (`frp-core/src/cli/hoist_tests.rs`), and the
 end-to-end rows by `verify_resolves_leading_root_flags_and_ignores_the_rest`
@@ -2915,8 +2914,8 @@ every child bounded and reaped.
 | `frps verify --log-format json -c <valid>` (`=json`, `--log_format json`, and the flag after `-c`) | rc **1**, stdout 0 B, stderr `Error: unknown flag: --log-format` + usage — Go **frps** has no such flag, so its `verify` refuses it | rc 1, the refusal (that binary has no `verify` at all) | rc **1**, `` `--log-format` is not expected in this context`` — **fixed in this round**: the flag used to ride into `verify` through `frps_build` and made this argv print `syntax is ok` and exit **0**, a validation command reporting success for an argv Go rejects. The run path keeps it (documented extension); pinned by `verify_refuses_the_two_frp_rs_only_root_flags_like_go` and `frps_verify_refuses_the_run_paths_extension_flags` |
 | `frps verify --config-dir <dir> -c <valid>`, `frps --config-dir <dir> verify -c <valid>` (`--config_dir` too) | rc **1**, stdout 0 B, stderr `Error: unknown flag: --config-dir` + usage (Go frps has no such flag) | rc 1, the refusal | rc **1**, `` `--config-dir` is not expected in this context`` — same rc, different message; the second of the two extension slots, refused from the start for exactly the reason the `--log-format` row above now is |
 | `frps verify --vhost-http-timeout 30 -c <valid>` (and the `--vhost_http_timeout` spelling) | rc **0**, `syntax is ok` (it is a Go `frps` root flag, and `verifyCmd` ignores it) | rc 1, the refusal (no `verify` subcommand) | rc **0**, the same line — **fixed in this round**: the flag used to be refused on both paths because frp-rs's `frps` did not model it. It is registered on the shared transport builder now, so the run path accepts it too (starts and listens, bounded in this harness; Go rc 124) and the rendered `--help` diff against Go has **no Go-only flag** left |
-| `frps verify --dashboard-tls-mode=auto -c <valid>`, `… --dashboard-tls-mode auto -c <valid>` | rc **0**, `syntax is ok` — the flag is a **string** on Go (`VarP(BoolFuncFlag{…})`, `pkg/config/flags.go:256-258`), so `auto` is its value | rc 1, the refusal | rc **1**, `` `auto` is not expected in this context`` — **divergent, and pre-existing**: frp-rs models that flag as a bool, which is the same model divergence the run path carries (the `--flag=<bool>` table's `--dashboard-tls-mode=auto` row: Go 124, base 1, head 1) |
-| `frps verify -c <valid> --dashboard-tls-mode` (trailing bare) | rc **1**, stdout 0 B, stderr `Error: flag needs an argument: --dashboard-tls-mode` + usage — a bare string flag with no value | rc 1, the refusal | rc **0**, `frps: the configuration file <valid> syntax is ok` — a **false success**, and the row that makes the "ignores every root flag" sentence wrong: frp-rs reads the bare spelling as `true`, so the flag is *not* ignored, it is misread. Same pre-existing bool-vs-string model, newly visible here; the run path accepts the bare flag too (Go rc 1 `flag needs an argument`, base and head proceed). Recorded, not pinned |
+| `frps verify --dashboard-tls-mode=auto -c <valid>`, `… --dashboard-tls-mode auto -c <valid>` | rc **1**, `strconv.ParseBool` error (Go v0.73.0 `#5721`/`#5722` changed it to `BoolVarP`) | rc 1, the refusal | rc **1**, `` `auto` is not expected in this context`` — matches Go v0.73.0 |
+| `frps verify -c <valid> --dashboard-tls-mode` (trailing bare) | rc **0**, `syntax is ok` (Go v0.73.0 `#5721`/`#5722` `BoolVarP`, bare = `true`) | rc 1, the refusal | rc **0**, `frps: the configuration file <valid> syntax is ok` — matches Go v0.73.0 |
 | `frps verify -c <valid> junk` | rc **0** — `verifyCmd` sets no `Args` validator, so cobra passes positionals through and the command ignores them | rc 1, the refusal | rc **1**, `` `junk` is not expected in this context`` — **divergent** (and the same divergence `frpc verify -c <valid> junk` has, measured: Go rc 0, frp-rs rc 1). Left as the pre-existing positional-arguments divergence, recorded here rather than pinned |
 | `frps verify --strict-config foo -c <valid>` | rc **0** — the stray token is an ignored positional and strict stays `true` | rc 1, the refusal | rc **1**, `` `foo` is not expected`` — same class as the row above, and the same as `frpc verify --strict-config foo -c <valid>` |
 | `frps verify --help` | rc 0, cobra's help for the command: `Usage: frps verify [flags]` with the whole root flag set under `Global Flags` | rc 1, the refusal | rc 0, bpaf's help for the command (`Usage: frps verify …`). The **rendering** is not Go's — the pre-existing help-shape divergence, not this command's |
@@ -3202,14 +3201,14 @@ Carriers, all of which agree:
 
 #### `--flag=<bool>`: the pflag value spelling on both binaries
 
-Five of these ten flags are a pflag bool **under the same name on the same Go
+Six of these ten flags are a pflag bool **under the same name on the same Go
 command**: `frps --tls-only`, `--enable-prometheus`, `--disable-log-color`,
-`-v`/`--version` and `frpc -v`/`--version`. Two more are Go pflag bools under a
-different name (`frpc tcp --use-encryption`/`--use-compression` are Go's `--ue`/
-`--uc`, on all eight proxy subcommands). One is a Go pflag bool on a *different*
-command (`frpc --disable-log-color` is on those eight, not on the root). One is
-a **string** flag on Go (`--dashboard-tls-mode`). One has no Go flag at all
-(`frpc status --json`).
+`--dashboard-tls-mode` (Go v0.73.0 `#5721`/`#5722`), `-v`/`--version`, and
+`frpc -v`/`--version`. Two more are Go pflag bools under a different name
+(`frpc tcp --use-encryption`/`--use-compression` are Go's `--ue`/`--uc`, on all
+eight proxy subcommands). One is a Go pflag bool on a *different* command (`frpc
+--disable-log-color` is on those eight, not on the root). One has no Go flag at
+all (`frpc status --json`).
 
 For every one of them that Go registers as a pflag bool, Go accepts three
 spellings of **one** flag: the bare `--flag` (sets `true`), `--flag=true` and
@@ -3277,7 +3276,7 @@ list below is what the sweep found:
 | `--tls-only` | `frps` | pflag bool |
 | `--enable-prometheus` | `frps` | pflag bool |
 | `--disable-log-color` | `frps` | pflag bool |
-| `--dashboard-tls-mode` | `frps` | **string** flag, not a bool |
+| `--dashboard-tls-mode` | `frps` | pflag bool (`BoolVarP`, Go v0.73.0 `#5721`/`#5722`) |
 | `-v`, `--version` | `frps` | pflag bool |
 | `--disable-log-color` | `frpc` (run) | **not on the root** — on the eight proxy subcommands |
 | `-v`, `--version` | `frpc` (run) | pflag bool (persistent rootCmd flag) |
@@ -3316,9 +3315,9 @@ Server-side (`frps`, valid config):
 | `--tls-only=foo` | 1 | 1 | 1 |
 | `--tls-only false` (space) | 1 `unknown command "false"` | 1 | 1 |
 | `--enable-prometheus` / `--disable-log-color`, all four bool spellings | 124 | 1 | **124** |
-| `--dashboard-tls-mode=true` / `=false` / `=1` / `=0` | 124 | 1 | **124** |
-| `--dashboard-tls-mode=auto` / `=disable` / `=` (empty) / `=foo` | **124** | 1 | 1 — Go's flag is a **string** |
-| `--dashboard-tls-mode` (bare) | **1** `unknown command "<cfg>"` — it consumes `-c`, which then dangles | 124 | 124 |
+| `--dashboard-tls-mode=true` / `=false` / `=1` / `=0` | 124 (with cert/key for `true`) | 1 | **124** (with cert/key for `true`; `=true` without cert/key exits 1 with Go's exact `tls.certFile`/`tls.keyFile` error) |
+| `--dashboard-tls-mode=auto` / `=disable` / `=` (empty) / `=foo` | 1 `strconv.ParseBool` (Go v0.73.0 `#5721`/`#5722`) | 1 | 1 |
+| `--dashboard-tls-mode` (bare) | 1 without cert/key, 124 with cert/key (Go v0.73.0 `#5721`/`#5722`) | 124 | 1 without cert/key, 124 with cert/key |
 | `--version` (bare) / `=true` / `=1` | 0, version on stdout | 0 (bare) / 1 | 0 |
 | `--version=false` / `=0` | 124 | 1 | **124** |
 | `--version=foo` | 1 `strconv.ParseBool` | 1 | 1 |
@@ -3348,43 +3347,41 @@ Client-side (`frpc`; the `frpc tcp` pair is compared against its Go names):
 
 What the table says, precisely:
 
-- **The `=BOOL` spelling is Go-faithful for the eight flags Go registers as
-  pflag bools** — five by the same name, `frpc tcp`'s pair by Go's `--ue`/
-  `--uc`, and `frpc --disable-log-color` on the command Go registers it on — for
-  every value `strconv.ParseBool` accepts and for a bad value (both exit 1; only
-  the message differs). One of the remaining two is `--dashboard-tls-mode`: Go's
-  flag is a
-  **string**, so it also accepts `=auto`, `=bogus`, the empty value, and its
-  bare form swallows the next token (`frps --dashboard-tls-mode -c cfg` is
-  `unknown command "cfg"`, rc 1, while frp-rs treats the bare form as `true` and
-  starts). frp-rs models the field as a bool, so only the bool-shaped values —
-  which Go happens to accept as strings — can be honoured; the residue is a
-  **modelling** divergence, not a value-spelling one, and it is unchanged by
-  this work. The value spelling is still an improvement (four rows move from 1
-  to 124), but it is *not* parity for that flag.
+- **The `=BOOL` spelling is Go-faithful for the nine flags Go registers as
+  pflag bools** — six by the same name (including `--dashboard-tls-mode` since
+  Go v0.73.0 `#5721`/`#5722`, which also accepts repeated last-wins flags and
+  implements tri-state override semantics on the non-`-c` lane: omitted
+  preserves config/CLI cert & key, `=false` clears them, bare/`=true` requires
+  both files with Go's exact `"tls.certFile must be specified when tls is
+  enabled"` / `"tls.keyFile must be specified when tls is enabled"` errors),
+  `frpc tcp`'s pair by Go's `--ue`/`--uc`, and `frpc --disable-log-color` on
+  the command Go registers it on — for every value `strconv.ParseBool` accepts
+  and for a bad value (both exit 1; only the message differs).
 - **The space-separated form is refused, and Go is not uniform about it.** The
   refusal (`Error: `false` is not expected in this context`, rc 1) is unchanged
   from the pre-change switch, and it agrees with Go exactly where Go's command
   takes no positional argument: the two root commands (`frps`, `frpc`) answer
   `Error: unknown command "false" for "frps"`, also rc 1. It does **not** agree
-  where Go ignores or consumes the token: `frpc tcp --ue false …` is accepted
-  there and starts (rc 124) — the token is not a value for a pflag bool, and the
-  `frps --tls-only false` row above shows the same machinery *not* consuming it —
-  while `--dashboard-tls-mode false` is consumed as that string flag's value.
-  Those
-  rows stay rc 1 here and are recorded rather than matched, because matching
-  them would mean *consuming* a token Go's bool never consumes — the same
-  divergence `--strict-config` documents, without that flag's ability to warn
-  (there is no single "the value was consumed" point to key on when the token is
-  a stray positional in some commands and a value in others).
-- **A repeated flag is refused, not last-wins.** Go's pflag is last-wins
-  (`frps --tls-only --tls-only=false` → 124, the reverse order → 124 too), while
-  every one of these flags fails the second occurrence with rc 1
+  where Go ignores the token: `frpc tcp --ue false …` is accepted there and
+  starts (rc 124) — the token is not a value for a pflag bool, and the
+  `frps --tls-only false` row above shows the same machinery *not* consuming it.
+  Those rows stay rc 1 here and are recorded rather than matched, because
+  matching them would mean *consuming* a token Go's bool never consumes — the
+  same divergence `--strict-config` documents, without that flag's ability to
+  warn (there is no single "the value was consumed" point to key on when the
+  token is a stray positional in some commands and a value in others).
+- **A repeated flag is refused, not last-wins — except `--dashboard-tls-mode`.**
+  Go's pflag is last-wins (`frps --tls-only --tls-only=false` → 124, the reverse
+  order → 124 too), while every other one of these flags fails the second
+  occurrence with rc 1
   (``argument `--tls-only` cannot be used multiple times in this context`` /
   ``… cannot be used at the same time as `--tls-only` ``). This is a
   pre-existing, recorded divergence of the shared parser shape, the same one
   `--strict-config` has; it is pinned by
   `every_go_bool_flag_rejects_a_repeated_flag` so it cannot drift silently.
+  `--dashboard-tls-mode` (`go_opt_bool_flag!`, Go v0.73.0 `#5721`/`#5722`) is
+  the exception and follows Go's last-wins semantics, pinned by
+  `dashboard_tls_mode_tri_state_and_last_wins`.
 - **`--json` has no Go counterpart.** `frpc status --json` is an frp-rs-only
   flag (`Error: unknown flag: --json`, rc 1, for every spelling on Go), so its
   `=BOOL` value spelling is an frp-rs extension of the shared parser; the flag's
@@ -3487,11 +3484,11 @@ What the table says, precisely:
 
 Carriers, all of which agree:
 
-- the **parser**: `go_bool_flag!` and its two documented variants
-  (`go_bool_flag_go_string!` for `--dashboard-tls-mode`,
-  `go_bool_flag_rs_only!` for `--json`) in `frp-core/src/cli/macros.rs`, so the help
-  text's claim about Go is derived from which macro the call site uses and the
-  flag name in the help is the name the parser registers (`concat!`, not a
+- the **parser**: `go_bool_flag!`, `go_opt_bool_flag!` (for
+  `--dashboard-tls-mode`, Go v0.73.0 `#5721`/`#5722`), and
+  `go_bool_flag_rs_only!` (for `--json`) in `frp-core/src/cli/macros.rs`, so the
+  help text's claim about Go is derived from which macro the call site uses and
+  the flag name in the help is the name the parser registers (`concat!`, not a
   second literal);
 - the **entry points**: `expand_bool_short_value_form` plus `cli_args`/`run_cli`
   (`frp-core/src/cli/macros.rs`), which expand pflag's `-v=<bool>` short spelling (never
@@ -4107,7 +4104,7 @@ would lift it. Unfreezing moves the surface to **Keep** and resumes full parity
 work; a bug fix on a frozen surface never needs an unfreeze.
 
 - **SUDP** (`type = "sudp"`) — a distinct proxy type, not a UDP variant
-  (`frp-core/src/config/loader.rs:1341`), with frp-rs-specific shared-port
+  (`frp-core/src/config/loader.rs:1346`), with frp-rs-specific shared-port
   handling. Unfreeze if a deployment is shown to use it (a user report — the
   repo carries no usage telemetry) or if Go frp changes its SUDP/VisitorManager
   behaviour and compat breaks beyond what a fix can cover.
@@ -4120,7 +4117,7 @@ work; a bug fix on a frozen surface never needs an unfreeze.
   Wintun (`wintun.dll`) integration *and* can test on a Windows host; this
   repo's CI does not exercise vnet on Windows.
 - **Non-default XTCP data plane (KCP+yamux)** — selected by `protocol = "kcp"`;
-  the default is QUIC (`frp-core/src/config/client.rs:1052`,
+  the default is QUIC (`frp-core/src/config/client.rs:1056`,
   `docs/config.md:675`). Unfreeze if a case is reported that the QUIC plane
   cannot serve (for example a hole punch where the QUIC handshake never
   completes but KCP does).

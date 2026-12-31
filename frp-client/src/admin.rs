@@ -1179,7 +1179,7 @@ async fn handle_head_not_allowed() -> StatusCode {
 /// routes and 404 on the two `{name}` routes (measured 200/404/200/404); all
 /// four now answer 405, so this change also repairs them. Only the
 /// request/response *payload shape* is frp-rs-specific, as `docs/deployment.md`
-/// states. POST is unchanged: `frpc/src/main.rs:1215` sends `POST` with a
+/// states. POST is unchanged: `frpc/src/main.rs:1283` sends `POST` with a
 /// JSON body (`admin_post_json`), and the comment on the `/api/reload` route
 /// documents POST as a deliberate frp-rs extension.
 /// `OPTIONS /api/reload` is already 405 on both, and `POST`/`HEAD /api/stop`
@@ -1274,53 +1274,53 @@ pub async fn run_admin_server(
     // The admin API exposes config with tokens, reload, and stop — binding to
     // 0.0.0.0/:: by accident is a serious exposure. Only bind to non-loopback
     // addresses when the user explicitly configured admin_addr to one.
-    let default_port = addr.rsplit(':').next().unwrap_or("7400");
-    let localhost_addr = format!("127.0.0.1:{}", default_port);
+    let (bind_addr, decision) = resolve_admin_bind_addr(&addr, &auth_user, &auth_password);
 
-    let bind_addr = if addr.starts_with("127.0.0.1:")
-        || addr.starts_with("::1")
-        || addr.starts_with("localhost:")
-    {
-        // Loopback explicitly configured — use as-is.
-        addr.clone()
-    } else if !addr.starts_with("0.0.0.0:") && !addr.starts_with("[::]:") && !addr.starts_with("::")
-    {
-        // Non-loopback, non-wildcard address explicitly configured. Allow it
-        // ONLY when admin auth is configured — without auth, every API
-        // endpoint (/api/config read incl. token, PUT config, /api/stop,
-        // store CRUD) is open to anyone who can reach the address. Force
-        // loopback instead so the exposure cannot happen by misconfiguration.
-        if auth_user.is_empty() || auth_password.is_empty() {
+    match decision {
+        AdminBindDecision::Loopback => {
+            // Loopback explicitly configured (127.0.0.1:<port>, [::1]:<port>,
+            // ::1..., localhost:<port>, or any SocketAddr where ip().is_loopback())
+            // — use as-is.
+        }
+        AdminBindDecision::ExternalWithAuth => {
+            // Non-loopback, non-wildcard address explicitly configured. Allow
+            // it only when admin auth is configured — this branch verified both
+            // user and password are non-empty.
+        }
+        AdminBindDecision::NonLoopbackNoAuth => {
+            // Without auth, every API endpoint (/api/config read incl. token,
+            // PUT config, /api/stop, store CRUD) is open to anyone who can
+            // reach the address. Force loopback instead so the exposure cannot
+            // happen by misconfiguration.
             tracing::error!(
                 original = %addr,
-                bind = %localhost_addr,
+                bind = %bind_addr,
                 "frpc admin: no admin auth configured — refusing to bind admin API to non-loopback address {}; binding {} (localhost only). Set admin_user and admin_password to bind externally.",
                 addr,
-                localhost_addr
+                bind_addr
             );
-            localhost_addr
-        } else {
-            addr.clone()
         }
-    } else {
-        // Wildcard (0.0.0.0 or [::]) or unspecified — force localhost.
-        if auth_user.is_empty() || auth_password.is_empty() {
+        AdminBindDecision::WildcardNoAuth => {
+            // Wildcard (0.0.0.0 or [::]) or unspecified — force localhost
+            // without auth so the API is never exposed publicly.
             tracing::warn!(
                 original = %addr,
-                bind = %localhost_addr,
+                bind = %bind_addr,
                 "frpc admin: no admin auth configured — binding to {} (localhost only) to prevent unauthenticated public access. Set admin_user and admin_password.",
-                localhost_addr
-            );
-        } else {
-            tracing::warn!(
-                original = %addr,
-                bind = %localhost_addr,
-                "frpc admin: binding to {} (localhost only). Set admin_addr to an explicit non-loopback address to bind externally.",
-                localhost_addr
+                bind_addr
             );
         }
-        localhost_addr
-    };
+        AdminBindDecision::WildcardWithAuth => {
+            // Wildcard (0.0.0.0 or [::]) or unspecified — force localhost even
+            // with auth; require an explicit non-loopback address to expose it.
+            tracing::warn!(
+                original = %addr,
+                bind = %bind_addr,
+                "frpc admin: binding to {} (localhost only). Set admin_addr to an explicit non-loopback address to bind externally.",
+                bind_addr
+            );
+        }
+    }
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
 
@@ -2294,5 +2294,81 @@ passwd = "socks-pass"
         get(&state);
         assert_eq!(records(&output), 3, "a later add still warns");
         drop(guard);
+    }
+
+    #[test]
+    fn resolve_admin_bind_preserves_ipv6_loopback_and_rebinds_others_when_unauthenticated() {
+        assert_eq!(
+            resolve_admin_bind_addr("[::1]:7400", "", ""),
+            ("[::1]:7400".to_string(), AdminBindDecision::Loopback)
+        );
+        assert_eq!(
+            resolve_admin_bind_addr("127.0.0.1:7400", "", ""),
+            ("127.0.0.1:7400".to_string(), AdminBindDecision::Loopback)
+        );
+        assert_eq!(
+            resolve_admin_bind_addr("[::]:7400", "", ""),
+            (
+                "127.0.0.1:7400".to_string(),
+                AdminBindDecision::WildcardNoAuth
+            )
+        );
+        assert_eq!(
+            resolve_admin_bind_addr("0.0.0.0:7400", "", ""),
+            (
+                "127.0.0.1:7400".to_string(),
+                AdminBindDecision::WildcardNoAuth
+            )
+        );
+        assert_eq!(
+            resolve_admin_bind_addr("192.168.1.5:7400", "", ""),
+            (
+                "127.0.0.1:7400".to_string(),
+                AdminBindDecision::NonLoopbackNoAuth
+            )
+        );
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdminBindDecision {
+    Loopback,
+    ExternalWithAuth,
+    NonLoopbackNoAuth,
+    WildcardNoAuth,
+    WildcardWithAuth,
+}
+
+fn is_loopback_admin_addr(addr: &str) -> bool {
+    addr.starts_with("127.0.0.1:")
+        || addr.starts_with("[::1]:")
+        || addr.starts_with("::1")
+        || addr.starts_with("localhost:")
+        || addr
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|sa| sa.ip().is_loopback())
+}
+
+fn resolve_admin_bind_addr(
+    addr: &str,
+    auth_user: &str,
+    auth_password: &str,
+) -> (String, AdminBindDecision) {
+    let default_port = addr.rsplit(':').next().unwrap_or("7400");
+    let localhost_addr = format!("127.0.0.1:{}", default_port);
+
+    if is_loopback_admin_addr(addr) {
+        (addr.to_string(), AdminBindDecision::Loopback)
+    } else if !addr.starts_with("0.0.0.0:") && !addr.starts_with("[::]:") && !addr.starts_with("::")
+    {
+        if auth_user.is_empty() || auth_password.is_empty() {
+            (localhost_addr, AdminBindDecision::NonLoopbackNoAuth)
+        } else {
+            (addr.to_string(), AdminBindDecision::ExternalWithAuth)
+        }
+    } else if auth_user.is_empty() || auth_password.is_empty() {
+        (localhost_addr, AdminBindDecision::WildcardNoAuth)
+    } else {
+        (localhost_addr, AdminBindDecision::WildcardWithAuth)
     }
 }

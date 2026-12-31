@@ -982,14 +982,10 @@ fn the_frps_command_list_is_exactly_the_parser_branches() {
 /// same three names are ordinary flags on `frpc`, where they would swallow
 /// a following token.
 ///
-/// The reverse-direction row is `--dashboard-tls-mode`: it looks like the
-/// other `--…-mode` flags but is registered with `VarP(BoolFuncFlag{…})`
-/// (`pkg/config/flags.go:256-258`), which never sets `NoOptDefVal`.
-/// Measured: `frps --dashboard-tls-mode verify -c <valid cfg>` consumes
-/// `verify` as the flag's value, finds no bare word and **starts the
-/// server** (killed by the 6 s probe watchdog at rc 143) instead of verifying. Treating it as
-/// a bool here would hoist `verify` out of that argv and turn a running
-/// server into a verify run.
+/// Since Go v0.73.0 (`#5721`/`#5722`), `--dashboard-tls-mode` is also
+/// registered as a pflag bool (`BoolVarP` / `NoOptDefVal = "true"`) on
+/// `frps`, so it no longer swallows `verify` and hoists it just like the
+/// other five `frps` bool root flags.
 #[test]
 fn the_bool_root_flag_sets_are_per_root_command() {
     for keeps in [
@@ -1003,6 +999,8 @@ fn the_bool_root_flag_sets_are_per_root_command() {
         "--enable_prometheus",
         "--disable-log-color",
         "--disable_log_color",
+        "--dashboard-tls-mode",
+        "--dashboard_tls_mode",
     ] {
         assert!(
             !consumes_value(OsStr::new(keeps), RootCommand::Frps),
@@ -1011,8 +1009,6 @@ fn the_bool_root_flag_sets_are_per_root_command() {
         );
     }
     for takes in [
-        "--dashboard-tls-mode",
-        "--dashboard_tls_mode",
         "--bind-port",
         "--bind_addr",
         "-p",
@@ -1063,12 +1059,10 @@ fn the_bool_root_flag_sets_are_per_root_command() {
 ///   the flag does not swallow it, so Go runs `verifyCmd` (rc 0); the base
 ///   binary answered rc 1 `` `verify` is not expected in this context ``;
 /// * `--tls-only` / `--enable-prometheus` / `--disable-log-color` /
-///   `--version` / `--strict_config` before `verify` — all pflag bools, so
-///   none of them consumes it (measured rc 0 on Go);
+///   `--dashboard-tls-mode` / `--version` / `--strict_config` before `verify` —
+///   all pflag bools (Go v0.73.0 `#5721`/`#5722`), so none of them consumes it;
 /// * `-p 7000 verify` — `-p` takes a value, so `verify` is that value's
 ///   *successor* and no hoist happens;
-/// * `--dashboard-tls-mode verify` — that flag consumes `verify` itself, so
-///   there is no command word at all (measured: Go starts the server);
 /// * `--strict-config true verify` — the space form: `true` is the first
 ///   bare word, and it is not a command, so `verify` is never reached
 ///   (measured: `unknown command "true" for "frps"`, rc 1).
@@ -1080,6 +1074,9 @@ fn frps_hoists_verify_past_its_own_root_flags() {
         "--tls-only",
         "--enable-prometheus",
         "--disable-log-color",
+        "--dashboard-tls-mode",
+        "--dashboard_tls_mode",
+        "--dashboard-tls-mode=false",
         "--version",
         "-v",
     ] {
@@ -1116,8 +1113,6 @@ fn frps_hoists_verify_past_its_own_root_flags() {
         // A value-taking flag swallows the command word itself: `verify` is
         // `-t`'s **value**, so no bare word survives...
         &["-t", "verify"][..],
-        // ...and the same for the flag that only *looks* like a bool.
-        &["--dashboard-tls-mode", "verify", "-c", "cfg.toml"][..],
         // The first bare word is `true`, which is not a command.
         &["--strict-config", "true", "verify", "-c", "cfg.toml"][..],
         // A real separator stops the scan.
@@ -1143,6 +1138,24 @@ fn frps_hoists_verify_past_its_own_root_flags() {
 #[test]
 fn the_hoisted_frps_argv_parses_as_verify() {
     match run_frps_cmd(&["-c", "cfg.toml", "verify"]).expect("hoisted argv parses") {
+        FrpsCmd::Verify(args) => {
+            assert_eq!(args.config, "cfg.toml");
+            assert!(args.strict_config);
+        }
+        other => panic!("expected the verify command, got {other:?}"),
+    }
+    match run_frps_cmd(&["--dashboard-tls-mode", "verify", "-c", "cfg.toml"])
+        .expect("hoisted --dashboard-tls-mode verify parses")
+    {
+        FrpsCmd::Verify(args) => {
+            assert_eq!(args.config, "cfg.toml");
+            assert!(args.strict_config);
+        }
+        other => panic!("expected the verify command, got {other:?}"),
+    }
+    match run_frps_cmd(&["--dashboard_tls_mode=false", "verify", "-c", "cfg.toml"])
+        .expect("hoisted --dashboard_tls_mode=false verify parses")
+    {
         FrpsCmd::Verify(args) => {
             assert_eq!(args.config, "cfg.toml");
             assert!(args.strict_config);

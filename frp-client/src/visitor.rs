@@ -35,7 +35,7 @@ pub(crate) struct VisitorListenerConfig {
     pub visitor_type: String,
     pub fallback_timeout_ms: u64,
     pub keep_tunnel_open: bool,
-    pub max_retries_an_hour: i32,
+    pub max_retries_an_hour: i64,
     pub min_retry_interval: i64,
     pub stun_server: String,
     /// XTCP P2P data plane protocol: "quic" (default, Go parity) or "kcp".
@@ -878,14 +878,14 @@ async fn keep_tunnel_open_worker(
     armed: &AtomicBool,
     cancel: CancellationToken,
     min_retry_interval: i64,
-    max_retries_an_hour: i32,
+    max_retries_an_hour: i64,
 ) {
     // FIRST action: blocking send (Go: `sv.startTunnelCh <- struct{}{}`).
     tokio::select! {
         _ = start_tx.send(()) => {}
         _ = cancel.cancelled() => return,
     }
-    let burst = max_retries_an_hour.max(1) as usize;
+    let burst = usize::try_from(max_retries_an_hour.max(1)).unwrap_or(usize::MAX);
     let refill_secs = (3600.0 / max_retries_an_hour.max(1) as f64).max(1.0);
     let mut tokens = burst;
     let mut ticker = tokio::time::interval(Duration::from_secs(min_retry_interval.max(1) as u64));

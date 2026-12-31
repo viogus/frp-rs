@@ -97,7 +97,7 @@ macro_rules! frps_flag_specs {
                 ( dashboard_pwd: Option<String>, go ( long: "dashboard-pwd", short: None, varname: Some("string"), usage: "dashboard password (default \"admin\")" ) ),
                 ( dashboard_tls_cert_file: Option<String>, go ( long: "dashboard-tls-cert-file", short: None, varname: Some("string"), usage: "dashboard tls cert file" ) ),
                 ( dashboard_tls_key_file: Option<String>, go ( long: "dashboard-tls-key-file", short: None, varname: Some("string"), usage: "dashboard tls key file" ) ),
-                ( dashboard_tls_mode: bool, go ( long: "dashboard-tls-mode", short: None, varname: None, usage: "if enable dashboard tls mode" ) ),
+                ( dashboard_tls_mode: Option<bool>, go ( long: "dashboard-tls-mode", short: None, varname: None, usage: "if enable dashboard tls mode" ) ),
                 ( enable_prometheus: bool, go ( long: "enable-prometheus", short: None, varname: None, usage: "enable prometheus dashboard" ) ),
             }
             SvrLog as log {
@@ -479,7 +479,7 @@ macro_rules! proxy_flag_specs {
                     /// implements. The same spelling means the same thing in
                     /// frp-server's SSH gateway (`frp-server/src/ssh_gateway/args.rs:692`),
                     /// and `ProxyConfig::multiplexer`
-                    /// (`frp-core/src/config/client.rs:1142`) is where it lands.
+                    /// (`frp-core/src/config/client.rs:1146`) is where it lands.
                     mux: Option<String>,
                     opt_str, "mux", [], None, "MUX"
                 ),

@@ -739,14 +739,24 @@ async fn test_static_file_e2e_last_modified_and_304() {
         String::from_utf8_lossy(&g_resp)
     );
 
-    // HEAD: not a gorilla route match (Methods("GET") exact, no HEAD
-    // rewrite — round-13-era claim was false) → bare 405 gate render,
-    // zero body bytes, and no file I/O happened.
+    // HEAD returns the exact same headers as GET (including Content-Length,
+    // Content-Type, Last-Modified) with zero body bytes (#5682).
     let head = raw_get(addr, b"HEAD /doc.txt HTTP/1.1\r\nHost: t\r\n\r\n").await;
     assert_eq!(
         String::from_utf8_lossy(&head),
-        "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\
-         Connection: close\r\n\r\n"
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n\
+         Last-Modified: Sat, 01 Jan 2000 00:00:00 GMT\r\n\
+         Content-Length: 12\r\nConnection: close\r\n\r\n"
+    );
+    // HEAD with matching If-Modified-Since returns 304 Not Modified with
+    // Last-Modified and zero body bytes.
+    let head_ims = "HEAD /doc.txt HTTP/1.1\r\nHost: t\r\n\
+                    If-Modified-Since: Sat, 01 Jan 2000 00:00:00 GMT\r\n\r\n";
+    assert_eq!(
+        raw_get(addr, head_ims.as_bytes()).await,
+        b"HTTP/1.1 304 Not Modified\r\n\
+          Last-Modified: Sat, 01 Jan 2000 00:00:00 GMT\r\n\
+          Connection: close\r\n\r\n"
     );
 }
 
@@ -799,13 +809,12 @@ async fn test_static_file_e2e_dir_redirect_and_index() {
         b"HTTP/1.1 301 Moved Permanently\r\nLocation: sub/\r\n\
           Content-Length: 0\r\nConnection: close\r\n\r\n",
     );
-    // HEAD and POST never reach FileServer's redirect: gorilla's
-    // Methods("GET") route gate answers a bare 405 first (no auth chain
-    // either — this listener configures no credentials).
+    // HEAD reaches FileServer's directory redirect (301, zero body bytes);
+    // POST still hits the route method gate (bare 405).
     assert_eq!(
         raw_get(addr, b"HEAD /sub HTTP/1.1\r\nHost: t\r\n\r\n").await,
-        b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\
-          Connection: close\r\n\r\n",
+        b"HTTP/1.1 301 Moved Permanently\r\nLocation: sub/\r\n\
+          Content-Length: 0\r\nConnection: close\r\n\r\n",
     );
     assert_eq!(
         raw_get(addr, b"POST /sub HTTP/1.1\r\nHost: t\r\n\r\n").await,
@@ -1770,16 +1779,15 @@ async fn test_static_file_e2e_method_and_route_gates_before_auth() {
         super::super::GO_404_NOT_FOUND_RENDER.as_bytes(),
     );
 
-    // 2. Method gate → bare 405 before auth: no credentials, valid
-    // credentials, and wrong credentials all answer 405 on a
-    // valid-prefix path (route gate, not middleware).
+    // 2. Method gate → bare 405 before auth for non-GET/HEAD methods
+    // (including lowercase "head"/"get" — route matching is exact-case).
     let auth_lines = [
         String::new(),
         format!("\r\nAuthorization: {good}"),
         format!("\r\nAuthorization: {bad}"),
     ];
     for auth_line in &auth_lines {
-        for method in ["HEAD", "POST"] {
+        for method in ["POST", "PUT", "DELETE", "head"] {
             let req = format!("{method} /static/plain.txt HTTP/1.1\r\nHost: t{auth_line}\r\n\r\n");
             assert_eq!(
                 raw_get(addr, req.as_bytes()).await,
@@ -1789,6 +1797,56 @@ async fn test_static_file_e2e_method_and_route_gates_before_auth() {
             );
         }
     }
+    // HEAD on a prefix miss returns 404 headers with Content-Length: 19 and 0 body bytes.
+    assert_eq!(
+        raw_get(addr, b"HEAD /staticx/y HTTP/1.1\r\nHost: t\r\n\r\n").await,
+        b"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\n\
+          X-Content-Type-Options: nosniff\r\nContent-Length: 19\r\n\
+          Connection: close\r\n\r\n",
+    );
+    // HEAD with missing/bad auth returns 401 headers with Content-Length: 13 and 0 body bytes.
+    for auth_line in [String::new(), format!("\r\nAuthorization: {bad}")] {
+        let req = format!("HEAD /static/plain.txt HTTP/1.1\r\nHost: t{auth_line}\r\n\r\n");
+        assert_eq!(
+            raw_get(addr, req.as_bytes()).await,
+            b"HTTP/1.1 401 Unauthorized\r\n\
+              Content-Length: 13\r\n\
+              Content-Type: text/plain; charset=utf-8\r\n\
+              Www-Authenticate: Basic realm=\"Restricted\"\r\n\
+              X-Content-Type-Options: nosniff\r\n\
+              \r\n",
+            "HEAD with auth {auth_line:?}"
+        );
+    }
+    // HEAD with valid auth returns 200 headers with matching Content-Length and 0 body bytes.
+    let head_ok_req =
+        format!("HEAD /static/plain.txt HTTP/1.1\r\nHost: t\r\nAuthorization: {good}\r\n\r\n");
+    let head_ok = raw_get(addr, head_ok_req.as_bytes()).await;
+    let head_ok_s = String::from_utf8_lossy(&head_ok);
+    assert!(
+        head_ok_s.starts_with("HTTP/1.1 200 OK\r\n")
+            && head_ok_s.contains("Content-Type: text/plain; charset=utf-8\r\n")
+            && head_ok_s.contains("Content-Length: 10\r\n")
+            && head_ok_s.ends_with("\r\n\r\n"),
+        "HEAD 200 headers only, got: {head_ok_s:?}"
+    );
+    // HEAD missing file with valid auth returns 404 headers with Content-Length: 19 and 0 body bytes.
+    let head_404_req =
+        format!("HEAD /static/missing.txt HTTP/1.1\r\nHost: t\r\nAuthorization: {good}\r\n\r\n");
+    assert_eq!(
+        raw_get(addr, head_404_req.as_bytes()).await,
+        b"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\n\
+          X-Content-Type-Options: nosniff\r\nContent-Length: 19\r\n\
+          Connection: close\r\n\r\n",
+    );
+    // HEAD slash-less dir with valid auth returns 301 redirect.
+    let head_redir_req =
+        format!("HEAD /static/sub HTTP/1.1\r\nHost: t\r\nAuthorization: {good}\r\n\r\n");
+    assert_eq!(
+        raw_get(addr, head_redir_req.as_bytes()).await,
+        b"HTTP/1.1 301 Moved Permanently\r\nLocation: sub/\r\n\
+          Content-Length: 0\r\nConnection: close\r\n\r\n",
+    );
 
     // 3. Matched GET with wrong creds → the Go frp 401 page (the
     // 200ms anti-brute-force delay is inside the handler, already
@@ -1976,4 +2034,43 @@ fn test_join_components_non_utf8_component_byte_exact() {
     assert_eq!(one.as_os_str().as_bytes(), b"/base/raw\xff.txt");
     let two = join_components("/base", &[b"sub".to_vec(), b"raw\xff.txt".to_vec()]);
     assert_eq!(two.as_os_str().as_bytes(), b"/base/sub/raw\xff.txt");
+}
+
+/// #5682: HEAD on directory listings and large files (> 64 KiB) returns
+/// exact headers matching GET (including Content-Length and Content-Type)
+/// with zero body bytes.
+#[tokio::test]
+async fn test_static_file_e2e_head_dir_listing_and_large_file() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "sub/alpha.txt", b"a");
+    let large_body = vec![b'Z'; 70 * 1024];
+    write_file(dir.path(), "large.bin", &large_body);
+    let Some(handle) = start_static(dir.path(), None, None).await else {
+        return;
+    };
+    let addr = handle.local_addr;
+
+    let get_list = raw_get(addr, b"GET /sub/ HTTP/1.1\r\nHost: t\r\n\r\n").await;
+    let get_sep = get_list
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("GET listing head terminator");
+    let head_list = raw_get(addr, b"HEAD /sub/ HTTP/1.1\r\nHost: t\r\n\r\n").await;
+    assert_eq!(
+        head_list,
+        &get_list[..get_sep + 4],
+        "HEAD /sub/ must emit exact GET listing headers with 0 body bytes"
+    );
+
+    let get_large = raw_get(addr, b"GET /large.bin HTTP/1.1\r\nHost: t\r\n\r\n").await;
+    let large_sep = get_large
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("GET large file head terminator");
+    let head_large = raw_get(addr, b"HEAD /large.bin HTTP/1.1\r\nHost: t\r\n\r\n").await;
+    assert_eq!(
+        head_large,
+        &get_large[..large_sep + 4],
+        "HEAD /large.bin must emit exact GET headers with 0 body bytes"
+    );
 }

@@ -214,8 +214,9 @@ async fn test_static_file_plugin_rejects_path_traversal() {
 }
 
 #[tokio::test]
-async fn test_static_file_plugin_head_is_405() {
+async fn test_static_file_plugin_head_returns_headers_only() {
     let dir = temp_dir_with_index("head-body");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
     let cfg = PluginConfig {
         plugin_type: "static_file".into(),
         local_path: dir.to_str().unwrap().into(),
@@ -225,22 +226,100 @@ async fn test_static_file_plugin_head_is_405() {
         .await
         .expect("start static_file plugin");
 
-    // gorilla Methods("GET") matches the raw request method exactly — HEAD
-    // is NOT rewritten onto the GET route (round-13-era claim was false;
-    // mux_test.go:2643 pins it), so HEAD answers the bare 405
-    // methodNotAllowedHandler render before any auth or file I/O.
+    // #5682: HEAD matches GET headers (Content-Length, Content-Type,
+    // Last-Modified) with zero body bytes.
+    let (get_status, get_resp) = http_req(handle.local_addr, "GET", "/", None).await;
+    assert_eq!(get_status, 200, "GET / must succeed: {get_resp}");
+    let get_head = get_resp
+        .split_once("\r\n\r\n")
+        .map(|(h, _)| format!("{h}\r\n\r\n"))
+        .expect("GET head terminator");
     let (status, body) = http_req(handle.local_addr, "HEAD", "/", None).await;
-    assert_eq!(status, 405, "HEAD must be a route-method miss: {body}");
+    assert_eq!(status, 200, "HEAD / must succeed: {body}");
+    assert_eq!(body, get_head, "HEAD / must match GET headers with 0 body");
+    assert!(body.contains("Content-Length: 9\r\n"), "got: {body:?}");
     assert!(
-        body.starts_with(
-            "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        ),
-        "bare 405 render, got: {body:?}"
+        body.contains("Content-Type: text/html; charset=utf-8\r\n"),
+        "got: {body:?}"
+    );
+    assert!(body.contains("Last-Modified: "), "got: {body:?}");
+
+    // HEAD 304 Not Modified (If-Modified-Since).
+    let last_mod = body
+        .lines()
+        .find_map(|l| l.strip_prefix("Last-Modified: "))
+        .expect("Last-Modified header")
+        .to_string();
+    let (status, body_304) = http_req_headers(
+        handle.local_addr,
+        "HEAD",
+        "/",
+        &[("If-Modified-Since".to_string(), last_mod)],
+    )
+    .await;
+    assert_eq!(status, 304, "HEAD IMS must return 304: {body_304}");
+    assert!(body_304.ends_with("\r\n\r\n"), "304 has 0 body bytes");
+
+    // HEAD 301 directory redirect.
+    let (status, body_301) = http_req(handle.local_addr, "HEAD", "/sub", None).await;
+    assert_eq!(status, 301, "HEAD /sub must redirect: {body_301}");
+    assert!(body_301.contains("Location: sub/\r\n"), "got: {body_301:?}");
+    assert!(body_301.ends_with("\r\n\r\n"), "301 has 0 body bytes");
+
+    // HEAD 404 returns headers with Content-Length: 19 and 0 body bytes.
+    let (status, body_404) = http_req(handle.local_addr, "HEAD", "/missing.html", None).await;
+    assert_eq!(status, 404, "HEAD missing file must 404: {body_404}");
+    assert!(
+        body_404.contains("Content-Length: 19\r\n") && body_404.ends_with("\r\n\r\n"),
+        "HEAD 404 must omit body while keeping Content-Length: 19, got: {body_404:?}"
     );
 
-    // POST: same gate, on a valid file path too.
-    let (status, body) = http_req(handle.local_addr, "POST", "/index.html", None).await;
-    assert_eq!(status, 405, "POST must be a route-method miss: {body}");
+    // Non-GET/HEAD methods still return 405.
+    for method in ["POST", "PUT", "DELETE"] {
+        let (status, body) = http_req(handle.local_addr, method, "/index.html", None).await;
+        assert_eq!(status, 405, "{method} must be a route-method miss: {body}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_static_file_plugin_head_auth() {
+    let dir = temp_dir_with_index("secret-head");
+    let cfg = PluginConfig {
+        plugin_type: "static_file".into(),
+        local_path: dir.to_str().unwrap().into(),
+        http_user: "admin".into(),
+        http_password: "s3cret".into(),
+        ..Default::default()
+    };
+    let handle = frp_client::plugin::start_static_file_proxy(&cfg)
+        .await
+        .expect("start static_file plugin");
+
+    // Missing auth -> 401 headers with Content-Length: 13 and 0 body bytes.
+    let (status, body) = http_req(handle.local_addr, "HEAD", "/", None).await;
+    assert_eq!(status, 401, "HEAD missing auth must 401: {body}");
+    assert!(
+        body.contains("Content-Length: 13\r\n")
+            && body.contains("Www-Authenticate: Basic realm=\"Restricted\"\r\n")
+            && body.ends_with("\r\n\r\n"),
+        "HEAD 401 headers only, got: {body:?}"
+    );
+
+    // Wrong auth -> 401 headers only.
+    let (status, body) = http_req(handle.local_addr, "HEAD", "/", Some(("admin", "wrong"))).await;
+    assert_eq!(status, 401, "HEAD wrong auth must 401: {body}");
+    assert!(body.ends_with("\r\n\r\n"), "HEAD 401 has 0 body bytes");
+
+    // Valid auth -> 200 headers with Content-Length: 11 and 0 body bytes.
+    let (status, body) = http_req(handle.local_addr, "HEAD", "/", Some(("admin", "s3cret"))).await;
+    assert_eq!(status, 200, "HEAD valid auth must 200: {body}");
+    assert!(
+        body.contains("Content-Length: 11\r\n")
+            && body.contains("Content-Type: text/html; charset=utf-8\r\n")
+            && body.ends_with("\r\n\r\n"),
+        "HEAD 200 headers only, got: {body:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

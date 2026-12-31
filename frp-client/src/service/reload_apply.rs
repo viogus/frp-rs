@@ -130,7 +130,7 @@ impl Service {
         // `reload::auth_reload_refusal`. Scope note: the store merge **cannot**
         // contribute an `[auth]` section at all — `store::merge_client_config`
         // clones the config and overlays only proxies and visitors
-        // (`frp-client/src/store.rs:235-258`) — so the config file is the only
+        // (`frp-client/src/store.rs:235-262`) — so the config file is the only
         // source this comparison ever sees. The `store.reload()` a few lines
         // above *has* already run when the check refuses, so re-reading the
         // store file is one side effect a refused reload can still have;
