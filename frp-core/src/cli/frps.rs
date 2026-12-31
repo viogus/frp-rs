@@ -763,7 +763,10 @@ impl FrpsArgs {
         if let Some(ref v) = dashboard_tls_key_file {
             cfg.web_server.tls_key_file = v.clone();
         }
-        // Go v0.73.0 (`#5721`/`#5722`) tri-state dashboard TLS mode overlay:
+        // Go v0.73.0 (`#5721`/`#5722`) tri-state dashboard TLS mode overlay.
+        // Because `web_server.tls.enable` is inert
+        // (`frp-core/src/config/server.rs:979`) and dashboard TLS is driven by
+        // the two cert/key files (`frp-server/src/dashboard.rs:3166`):
         // - `None`: flag omitted, preserve config `[webServer.tls]` and any CLI
         //   cert/key overrides;
         // - `Some(false)`: explicitly disable dashboard TLS by clearing both

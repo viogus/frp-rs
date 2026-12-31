@@ -2865,14 +2865,17 @@ question: does the first surviving bare word become that command?
 | `frps --version verify -c good.toml` | rc 0, `syntax is ok` — **no version line**: `showVersion` is read only by the root command's `RunE` (`cmd/frps/root.go:57`), never by `verifyCmd` | rc 1, the refusal | rc 0, no version line |
 | `frps -p <free> verify -c good.toml` | rc 0 — `-p` consumes its port, `verify` is the *next* token and is the first bare word | rc 1, the refusal | rc 0 |
 | `frps --dashboard-tls-mode verify -c good.toml` | rc 0, `syntax is ok` (Go v0.73.0 `#5721`/`#5722` registered `--dashboard-tls-mode` with `BoolVarP`, so it no longer consumes `verify`) | rc 1, the refusal | rc 0, resolved by the hoist |
+| `frps --strict-config true verify -c bad.toml` | rc 1 on **stderr**, ``Error: unknown command "true" for "frps"`` — pflag's bool does not consume `true`, so `true` is the first bare word and cobra refuses it instead of resolving `verify` | rc 1, `` `verify` is not expected`` | rc 1, `` `verify` is not expected in this context`` — same rc, same (empty) stdout, different message. The hoist declines for the right reason (the first bare word is `true`, not a command); the leftover frp-rs reports is `verify`, because its space-form `--strict-config true` *does* consume `true` (the documented extension below). The `unknown command "…"` message shape is the pre-existing divergence recorded in § `--strict-config` |
 
-The last two rows are the reason the classification is per root command and not a
-shared constant. Go's `frps` root registers **six** pflag bools — `version` and
-`strict_config` (`cmd/frps/root.go:44-48`) plus `enable_prometheus`,
-`disable_log_color`, `tls_only` (`pkg/config/flags.go:242,246,251`), and
-`dashboard_tls_mode` (`#5721`/`#5722`) — against `frpc`'s two. Treating
-`--tls-only` or `--dashboard-tls-mode` as a consumer would leave `verify`
-refused where Go verifies. Both sets and both boundaries are pinned by
+The bool exemption list is per root command rather than a shared constant: Go's
+`frps` root registers **six** pflag bools — `version` and `strict_config`
+(`cmd/frps/root.go:44-48`) plus `enable_prometheus`, `disable_log_color`,
+`tls_only` (`pkg/config/flags.go:242,246,251`), and `dashboard_tls_mode`
+(`#5721`/`#5722`) — against `frpc`'s two. In both binaries, a space-form word
+after a bare bool (`frps --strict-config true verify -c bad.toml` above) is the
+first bare word and stops the hoist, while treating `--tls-only` or
+`--dashboard-tls-mode` as a consumer on `frps` would leave `verify` refused
+where Go verifies. Both sets and both boundaries are pinned by
 `the_bool_root_flag_sets_are_per_root_command` and
 `frps_hoists_verify_past_its_own_root_flags` (`frp-core/src/cli/hoist_tests.rs`), and the
 end-to-end rows by `verify_resolves_leading_root_flags_and_ignores_the_rest`
@@ -3367,14 +3370,18 @@ What the table says, precisely:
   same divergence `--strict-config` documents, without that flag's ability to
   warn (there is no single "the value was consumed" point to key on when the
   token is a stray positional in some commands and a value in others).
-- **A repeated flag is refused, not last-wins.** Go's pflag is last-wins
-  (`frps --tls-only --tls-only=false` → 124, the reverse order → 124 too), while
-  every one of these flags fails the second occurrence with rc 1
+- **A repeated flag is refused, not last-wins — except `--dashboard-tls-mode`.**
+  Go's pflag is last-wins (`frps --tls-only --tls-only=false` → 124, the reverse
+  order → 124 too), while every other one of these flags fails the second
+  occurrence with rc 1
   (``argument `--tls-only` cannot be used multiple times in this context`` /
   ``… cannot be used at the same time as `--tls-only` ``). This is a
   pre-existing, recorded divergence of the shared parser shape, the same one
   `--strict-config` has; it is pinned by
   `every_go_bool_flag_rejects_a_repeated_flag` so it cannot drift silently.
+  `--dashboard-tls-mode` (`go_opt_bool_flag!`, Go v0.73.0 `#5721`/`#5722`) is
+  the exception and follows Go's last-wins semantics, pinned by
+  `dashboard_tls_mode_tri_state_and_last_wins`.
 - **`--json` has no Go counterpart.** `frpc status --json` is an frp-rs-only
   flag (`Error: unknown flag: --json`, rc 1, for every spelling on Go), so its
   `=BOOL` value spelling is an frp-rs extension of the shared parser; the flag's
