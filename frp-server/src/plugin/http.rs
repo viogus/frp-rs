@@ -69,15 +69,6 @@ struct PluginEvent {
     content: serde_json::Value,
 }
 
-fn deserialize_optional_nullable_value<'de, D>(
-    deserializer: D,
-) -> Result<Option<Option<serde_json::Value>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Option::<serde_json::Value>::deserialize(deserializer).map(Some)
-}
-
 /// Expected JSON response from a plugin server (Go `Response`):
 /// `{"reject":false,"unchange":true,"rejectReason":"","content":{...}}`.
 #[derive(Deserialize, Default)]
@@ -91,10 +82,7 @@ struct PluginResponse {
     /// When false, the plugin replaced `content` (mutation).
     #[serde(default)]
     unchange: bool,
-    /// Mutated content (Go: `content`):
-    /// - `None`: key omitted (zero-value `{}` when `unchange: false`).
-    /// - `Some(None)`: explicit `"content": null` (Go `#5792`/`#5802`).
-    /// - `Some(Some(val))`: explicit non-null JSON value.
+    /// Mutated content: None=omitted, Some(None)=null, Some(Some(v))=value.
     #[serde(default, deserialize_with = "deserialize_optional_nullable_value")]
     content: Option<Option<serde_json::Value>>,
 }
@@ -158,6 +146,15 @@ struct PluginDef {
     /// Build failures are retained and cause every matching `notify` call to
     /// fail closed instead of bypassing plugin enforcement.
     client: Result<frp_core::http_client::HttpClient, String>,
+}
+
+fn deserialize_optional_nullable_value<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<serde_json::Value>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<serde_json::Value>::deserialize(deserializer).map(Some)
 }
 
 impl HttpPluginManager {
