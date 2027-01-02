@@ -282,6 +282,12 @@ was the last per-chunk allocation in the frp-rs bridge data path.
   Safety is unchanged: the buffer moves into `Shared::buffer` only after
   the frame has released it, and comes back to the pool only after the
   chunk is empty and exclusively owned again.
+- `Stream::poll_read` drains `Shared::buffer`, registers the reader waker on
+  `n == 0`, and checks `FlowController::window_update_needed` under a single
+  `Shared` mutex acquisition (`src/connection/stream.rs`,
+  `src/connection/stream/flow_control.rs`), dropping the lock before polling
+  `window_update_sender` so steady-state reads pay one lock and half-window
+  credits are emitted on the draining `poll_read` itself.
 - New dependency: `crossbeam-queue = "0.3"` (`Cargo.toml`), already in
   the workspace dependency tree (frp-core's KCP chunk pool uses the
   same queue), so no new crates enter the build.
@@ -563,11 +569,11 @@ nothing about this crate's test targets.
 | `Cargo.toml` | 23 (`+23/-0`) | `crossbeam-queue = "0.3"` (body-pool patch); restored `[dev-dependencies.quickcheck]` + empty `[workspace]` (vendoring repair); the unused `[dependencies.tokio]` is removed (write-path split no longer needs it) |
 | `src/connection.rs` | 556 (`+455/-101`) | per-stream RST on inbound cap; exact outbound-ACK counter; configurable `body_pool_cap` + quiet-ping-tick `body_pool` drain (`>= MIN_POOLED_BODY_LEN` `Data` activity gate, `<= 1` on tick 2, `0` on tick 3) + hidden pool-length observers; `new_split` + driver-owned `Writer` with burst flush (`poll_writes`, `writer_needs_flush`, `reply_in_flight`); wires `Rtt::with_ping_interval(cfg.ping_interval)` and inbound `Stream::send_initial_window_update` |
 | `src/connection/rtt.rs` | 202 (`+183/-19`) | `DEFAULT_PING_INTERVAL`, `Rtt::with_ping_interval`, phase-locked `next_ping_deadline` grid with `>= ping_interval` delay re-anchoring in `next_ping`, `Arbitrary` update, and unit tests (`#5730`) |
-| `src/connection/stream/flow_control.rs` | 384 (`+347/-37`) | receive-window cap clamp; seed-RTT growth gate (`window_growth_gate_open`); `initial_stream_receive_window` baseline + `pending_initial_window_update` initial delta without false BDP doubling (`#5685`) |
+| `src/connection/stream/flow_control.rs` | 400 (`+362/-38`) | receive-window cap clamp; seed-RTT growth gate (`window_growth_gate_open`); `initial_stream_receive_window` baseline + `pending_initial_window_update` initial delta without false BDP doubling (`#5685`); non-mutating `window_update_needed` predicate |
 | `src/lib.rs` | 452 (`+435/-17`) | `initial_stream_receive_window`, `max_stream_receive_window`, `window_growth_seed_rtt` (`WINDOW_GROWTH_SEED_RTT` default seed), `ping_interval`, and `body_pool_cap` (`set_body_pool_cap` / `body_pool_cap`) fields + accessors + cross-field window assertions (`DEFAULT_CREDIT = 256 KiB` preserved); `web_time::Duration` import; `#[cfg(test)] impl Arbitrary for Config` repair + config invariant tests |
 | `src/frame/io.rs` | 368 (`+280/-88`) | `Io` split into `Reader`/`Writer`; `pub(crate) const MIN_POOLED_BODY_LEN = 4096` + pooled read/write bodies (`vec![0u8; len]` + `ZERO_CHUNK` slab fill under `opt-level = "z"`), `split_send_size` field, body return at `WriteState::Body` completion; `poll_finish_current`/`poll_send_frame`/`poll_flush_io` |
 | `src/chunks.rs` | 86 (`+79/-7`) | coalesce small (`<= 4096 B`) incoming chunks up to `16 KiB` per tail `Chunk`; shrink drained `VecDeque` capacity > 64 back to 16; unit tests |
-| `src/connection/stream.rs` | 91 (`+89/-2`) | body-pool field + `poll_write` reuse + immediate `poll_read` consumed-chunk return (`capacity >= 4096`); `send_initial_window_update` + `Shared::has_pending_initial_window_update` (`#5685`); test call site gains the pool (repair #2 above) |
+| `src/connection/stream.rs` | 264 (`+238/-26`) | body-pool field + `poll_write` reuse + single-lock `poll_read` drain, consumed-chunk return (`capacity >= 4096`), and post-drain `window_update_needed` check; `send_initial_window_update` + `Shared::has_pending_initial_window_update` (`#5685`); unit tests |
 | `src/connection/closing.rs` | 106 (`+53/-53`) | takes ownership of the `frame::Writer` transferred from `Active` and drains it (`poll_drain`) |
 | `src/frame/header.rs` | 4 (`+4/-0`) | `#[allow(dead_code)]` on `internal_error()` |
 | `src/frame.rs` | 8 (`+6/-2`) | `pub(crate) mod io` + `#[allow(dead_code)]` on `Frame::internal_error()` |

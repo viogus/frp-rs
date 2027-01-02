@@ -45,6 +45,19 @@ impl FlowController {
         }
     }
 
+    /// Return `true` when [`Self::next_window_update`] would emit a `WindowUpdate`
+    /// for `buffer_len` unread buffered bytes, without mutating window state.
+    pub(crate) fn window_update_needed(&self, buffer_len: usize) -> bool {
+        let bytes_received = self.max_receive_window - self.receive_window;
+        let next_window_update =
+            bytes_received.saturating_sub(buffer_len.try_into().unwrap_or(u32::MAX));
+        if self.pending_initial_window_update {
+            next_window_update > 0
+        } else {
+            next_window_update >= self.max_receive_window / 2
+        }
+    }
+
     /// Calculate the number of additional window bytes the receiving side (local) should grant the
     /// sending side (remote) via a window update message.
     ///
@@ -379,7 +392,8 @@ mod tests {
                 buffer_len,
             }: Input,
         ) {
-            controller.next_window_update(buffer_len);
+            let needed = controller.window_update_needed(buffer_len);
+            assert_eq!(needed, controller.next_window_update(buffer_len).is_some());
         }
 
         QuickCheck::new().quickcheck(property as fn(_))

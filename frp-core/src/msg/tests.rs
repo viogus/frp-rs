@@ -1187,3 +1187,57 @@ fn test_missing_optional_fields_default_to_none() {
     assert_eq!(db.role, None);
     assert_eq!(db.candidate_ports, None);
 }
+
+#[test]
+fn b64_batched_display_matches_base64_encode_across_batch_boundaries() {
+    use std::fmt::Write as _;
+
+    struct CountingWriter {
+        out: String,
+        write_str_calls: usize,
+    }
+
+    impl std::fmt::Write for CountingWriter {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.write_str_calls += 1;
+            self.out.push_str(s);
+            Ok(())
+        }
+    }
+
+    for len in 0..=600usize {
+        let data: Vec<u8> = (0..len)
+            .map(|i| ((i.wrapping_mul(131)).wrapping_add(len.wrapping_mul(17)) & 0xff) as u8)
+            .collect();
+        let expected = crate::base64::encode(&data);
+        let got = B64(&data).to_string();
+        assert_eq!(got, expected, "B64 mismatch at input length {len}");
+
+        if matches!(len, 0 | 1 | 2 | 3 | 191 | 192 | 193 | 383 | 384 | 385 | 600) {
+            let pkt = UDPPacket {
+                content: data,
+                local_addr: None,
+                remote_addr: None,
+            };
+            let json = serde_json::to_string(&pkt).expect("serialize UDPPacket");
+            let back: UDPPacket = serde_json::from_str(&json).expect("deserialize UDPPacket");
+            assert_eq!(
+                back, pkt,
+                "UDPPacket JSON roundtrip mismatch at length {len}"
+            );
+        }
+    }
+
+    let payload_1500: Vec<u8> = (0..1500usize).map(|i| (i.wrapping_mul(73)) as u8).collect();
+    let mut writer = CountingWriter {
+        out: String::with_capacity(2048),
+        write_str_calls: 0,
+    };
+    write!(&mut writer, "{}", B64(&payload_1500)).expect("format 1500B B64");
+    assert_eq!(writer.out, crate::base64::encode(&payload_1500));
+    assert!(
+        writer.write_str_calls <= 9,
+        "1500B B64::fmt must batch into <= 9 write_str calls (64 triples per batch), got {}",
+        writer.write_str_calls
+    );
+}

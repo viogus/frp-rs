@@ -667,24 +667,70 @@ async fn bridge_plain_flushes_per_read_full_or_short() {
         }
     }
 
+    // Reader that yields full-capacity chunks separated by Poll::Pending
+    // (simulating distinct interactive exact-buffer bursts) before EOF.
+    struct PendingSeparatedFullChunks {
+        remaining: usize,
+        yield_pending: bool,
+    }
+    impl AsyncRead for PendingSeparatedFullChunks {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if self.yield_pending {
+                self.yield_pending = false;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            if self.remaining == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            self.remaining -= 1;
+            self.yield_pending = true;
+            let n = buf.remaining();
+            buf.initialize_unfilled_to(n);
+            buf.advance(n);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    // Two synchronously-ready full chunks (128 KiB < 256 KiB) coalesce into
+    // 1 EOF flush + 1 shutdown flush = 2 total.
     let flushes = Arc::new(AtomicUsize::new(0));
     let user_r = TwoFullChunks(2);
     let work_w = CountingWriter(flushes.clone());
-    // work_r EOFs immediately; user_w sinks.
     let work_r = TwoFullChunks(0);
     let user_w = CountingWriter(Arc::new(AtomicUsize::new(0)));
 
     bridge_plain(user_r, user_w, work_r, work_w, false, Vec::new(), None).await;
-
-    // Two full-capacity reads => one flush per read plus the final
-    // shutdown flush (Plain's shutdown_bridge flushes): 3 total. A flush
-    // gated on `n < cap` would strand an exact-size burst in a buffered
-    // transport (TLS/WS/yamux) — the unconditional flush is what pushes
-    // each read's bytes out.
     assert_eq!(
         flushes.load(Ordering::SeqCst),
+        2,
+        "two synchronously-ready 64 KiB chunks (< 256 KiB) must coalesce into EOF + shutdown flushes"
+    );
+
+    // Two full-capacity chunks separated by Poll::Pending flush on each Pending
+    // plus the final shutdown flush: 3 total (never stranding an exact-cap burst).
+    let pending_flushes = Arc::new(AtomicUsize::new(0));
+    bridge_plain(
+        PendingSeparatedFullChunks {
+            remaining: 2,
+            yield_pending: false,
+        },
+        CountingWriter(Arc::new(AtomicUsize::new(0))),
+        TwoFullChunks(0),
+        CountingWriter(pending_flushes.clone()),
+        false,
+        Vec::new(),
+        None,
+    )
+    .await;
+    assert_eq!(
+        pending_flushes.load(Ordering::SeqCst),
         3,
-        "expected per-read flush plus final flush, got batched"
+        "expected per-Pending flush on exact-cap bursts plus final shutdown flush"
     );
 }
 
@@ -715,22 +761,32 @@ async fn bridge_user_to_work_compressed_flushes_on_full_reads() {
         }
     }
 
-    // Reader that yields N full-capacity chunks (each = BUFFER_SIZE) then EOF.
-    struct NFulllChunks(usize);
+    // Reader that yields N full-capacity chunks (each = BUFFER_SIZE), optionally
+    // returning Poll::Pending after each chunk to model distinct bursts, then EOF.
+    struct NFulllChunks {
+        remaining: usize,
+        separate_with_pending: bool,
+        yield_pending: bool,
+    }
     impl AsyncRead for NFulllChunks {
         fn poll_read(
             mut self: Pin<&mut Self>,
-            _: &mut Context<'_>,
+            cx: &mut Context<'_>,
             buf: &mut ReadBuf<'_>,
         ) -> Poll<std::io::Result<()>> {
-            if self.0 == 0 {
+            if self.yield_pending {
+                self.yield_pending = false;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            if self.remaining == 0 {
                 return Poll::Ready(Ok(()));
             } // EOF
-            self.0 -= 1;
+            self.remaining -= 1;
+            if self.separate_with_pending {
+                self.yield_pending = true;
+            }
             let n = buf.remaining();
-            // Repeated bytes — snappy-compressible, so the compressed
-            // output per chunk is tiny. Flush is unconditional per read
-            // (see the loop note), so full reads must flush too.
             buf.put_slice(&vec![0x41u8; n]);
             Poll::Ready(Ok(()))
         }
@@ -738,30 +794,52 @@ async fn bridge_user_to_work_compressed_flushes_on_full_reads() {
 
     let reads = 32usize;
     let flushes = Arc::new(AtomicUsize::new(0));
-    let user_r = NFulllChunks(reads);
+    let user_r = NFulllChunks {
+        remaining: reads,
+        separate_with_pending: true,
+        yield_pending: false,
+    };
     let work_w = CountingWriter(flushes.clone());
 
     bridge_user_to_work(
         user_r,
         WorkWriter::Plain(work_w),
-        true, // compression on — the batched path
+        true,
         Vec::new(),
         None,
         None,
     )
     .await;
 
-    // All reads are full capacity; the compressed path must still flush
-    // per chunk — an exact-size burst (n == cap) in a buffered transport
-    // would otherwise sit unflushed until more data or EOF. Expect one
-    // flush per read (plus the final shutdown flush from Plain's
-    // shutdown_bridge): at least `reads` total.
+    // Distinct full-capacity bursts separated by Poll::Pending must flush on
+    // every Pending so an exact-cap burst never sits buffered awaiting more data.
     let f = flushes.load(Ordering::SeqCst);
     assert!(
         f >= reads,
-        "expected per-read flush on compressed full reads, got {f} flushes for {reads} reads"
+        "expected per-burst flush on Pending-separated compressed full reads, got {f} flushes for {reads} reads"
     );
-    assert!(f >= 1, "expected at least the final flush, got {f}");
+
+    // Conversely, when all 32 compressible chunks are already synchronously ready,
+    // read-readiness coalescing batches their small compressed wire output.
+    let coalesced = Arc::new(AtomicUsize::new(0));
+    bridge_user_to_work(
+        NFulllChunks {
+            remaining: reads,
+            separate_with_pending: false,
+            yield_pending: false,
+        },
+        WorkWriter::Plain(CountingWriter(coalesced.clone())),
+        true,
+        Vec::new(),
+        None,
+        None,
+    )
+    .await;
+    let cf = coalesced.load(Ordering::SeqCst);
+    assert!(
+        (1..reads).contains(&cf),
+        "expected coalesced flushes on synchronously-ready compressible full reads, got {cf}"
+    );
 }
 
 #[tokio::test]
@@ -791,18 +869,28 @@ async fn bridge_user_to_work_compressed_flushes_on_short_reads() {
         }
     }
 
-    // Reader that yields N short chunks (each < BUFFER_SIZE) then EOF.
-    struct NShortChunks(usize);
+    // Interactive reader that yields N short chunks (each < BUFFER_SIZE) separated
+    // by Poll::Pending (no more data ready until the next interactive packet), then EOF.
+    struct NShortChunks {
+        remaining: usize,
+        yield_pending: bool,
+    }
     impl AsyncRead for NShortChunks {
         fn poll_read(
             mut self: Pin<&mut Self>,
-            _: &mut Context<'_>,
+            cx: &mut Context<'_>,
             buf: &mut ReadBuf<'_>,
         ) -> Poll<std::io::Result<()>> {
-            if self.0 == 0 {
+            if self.yield_pending {
+                self.yield_pending = false;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            if self.remaining == 0 {
                 return Poll::Ready(Ok(()));
             }
-            self.0 -= 1;
+            self.remaining -= 1;
+            self.yield_pending = true;
             let n = buf.remaining().min(16);
             buf.put_slice(&vec![0x42u8; n]);
             Poll::Ready(Ok(()))
@@ -811,7 +899,10 @@ async fn bridge_user_to_work_compressed_flushes_on_short_reads() {
 
     let reads = 64usize;
     let flushes = Arc::new(AtomicUsize::new(0));
-    let user_r = NShortChunks(reads);
+    let user_r = NShortChunks {
+        remaining: reads,
+        yield_pending: false,
+    };
     let work_w = CountingWriter(flushes.clone());
 
     bridge_user_to_work(
@@ -824,13 +915,12 @@ async fn bridge_user_to_work_compressed_flushes_on_short_reads() {
     )
     .await;
 
-    // Flush is unconditional in bridge_user_to_work, so every read —
-    // short or full — gets exactly one flush. This test pins the
-    // interactive (short-read) case end to end.
+    // Interactive short reads return Poll::Pending after each packet, so every
+    // short read flushes immediately.
     let f = flushes.load(Ordering::SeqCst);
     assert!(
         f >= reads,
-        "expected per-read flush on short reads (interactive), got {f} for {reads} reads"
+        "expected per-read flush on interactive short reads, got {f} for {reads} reads"
     );
 }
 
@@ -2879,4 +2969,289 @@ async fn test_bridge_work_to_user_preserves_batch_buf_on_compressible_large_fram
         "16 consecutive <= 4096 B decoded chunks must shrink batch_buf <= 8192 (got {})",
         batch_buf3.capacity()
     );
+}
+
+#[tokio::test]
+async fn batch_flush_coalesces_ready_burst_up_to_256k_and_flushes_immediately_on_pending_and_exact_64k_ping_pong(
+) {
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
+    use tokio::io::AsyncWrite;
+
+    /// Buffered AsyncWrite wrapper that counts `poll_flush` invocations and
+    /// withholds written bytes in `pending` until `poll_flush` (or
+    /// `poll_shutdown`) forwards them to `inner`. Any missing flush on
+    /// `Poll::Pending` will therefore strand bytes and fail/time out readers.
+    struct FlushCountingBufferedWriter<W> {
+        inner: W,
+        pending: Vec<u8>,
+        offset: usize,
+        flushes: Arc<AtomicUsize>,
+    }
+
+    impl<W: AsyncWrite + Unpin> FlushCountingBufferedWriter<W> {
+        fn new(inner: W, flushes: Arc<AtomicUsize>) -> Self {
+            Self {
+                inner,
+                pending: Vec::new(),
+                offset: 0,
+                flushes,
+            }
+        }
+
+        fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            while self.offset < self.pending.len() {
+                let n = std::task::ready!(
+                    Pin::new(&mut self.inner).poll_write(cx, &self.pending[self.offset..])
+                )?;
+                if n == 0 {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "buffered test writer write zero",
+                    )));
+                }
+                self.offset += n;
+            }
+            if !self.pending.is_empty() {
+                self.pending.clear();
+                self.offset = 0;
+            }
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+    }
+
+    impl<W: AsyncWrite + Unpin> AsyncWrite for FlushCountingBufferedWriter<W> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.pending.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let counting_new_flush = self.offset == 0;
+            std::task::ready!(self.poll_drain(cx))?;
+            if counting_new_flush {
+                self.flushes.fetch_add(1, Ordering::SeqCst);
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            std::task::ready!(self.poll_drain(cx))?;
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    let chunk_size = *crate::buffer_pool::BUFFER_SIZE;
+    assert_eq!(chunk_size, 64 * 1024, "expected default 64 KiB pool chunk");
+
+    // (a) Pre-buffered 256 KiB (4 x 64 KiB) burst when limiter.is_none() triggers
+    //     1 flush instead of 4, and 512 KiB (8 x 64 KiB) triggers 2 flushes in
+    //     both user->work and work->user directions.
+    for burst_chunks in [4usize, 8usize] {
+        let expected_flushes = burst_chunks / 4;
+        let burst =
+            pseudo_random_bytes(burst_chunks * chunk_size, 0xba7c_0000 + burst_chunks as u32);
+
+        let (mut u_tx, u_r_bridge) = tokio::io::duplex(1024 * 1024);
+        let (w_w_raw, mut w_rx) = tokio::io::duplex(1024 * 1024);
+        let (mut w_tx, w_r_bridge) = tokio::io::duplex(1024 * 1024);
+        let (u_w_raw, mut u_rx) = tokio::io::duplex(1024 * 1024);
+
+        // Pre-populate both input pipes before spawning so all chunks are
+        // synchronously ready (`Poll::Ready`) during the burst.
+        u_tx.write_all(&burst).await.unwrap();
+        w_tx.write_all(&burst).await.unwrap();
+
+        let u2w_flushes = Arc::new(AtomicUsize::new(0));
+        let w2u_flushes = Arc::new(AtomicUsize::new(0));
+        let w_w_bridge = FlushCountingBufferedWriter::new(w_w_raw, u2w_flushes.clone());
+        let u_w_bridge = FlushCountingBufferedWriter::new(u_w_raw, w2u_flushes.clone());
+
+        let bridge = tokio::spawn(async move {
+            bridge_plain(
+                u_r_bridge,
+                u_w_bridge,
+                w_r_bridge,
+                w_w_bridge,
+                false,
+                Vec::new(),
+                None,
+            )
+            .await;
+        });
+
+        let mut got_u2w = vec![0u8; burst.len()];
+        tokio::time::timeout(Duration::from_secs(2), w_rx.read_exact(&mut got_u2w))
+            .await
+            .expect("timed out draining user->work burst")
+            .unwrap();
+        assert_eq!(got_u2w, burst);
+
+        let mut got_w2u = vec![0u8; burst.len()];
+        tokio::time::timeout(Duration::from_secs(2), u_rx.read_exact(&mut got_w2u))
+            .await
+            .expect("timed out draining work->user burst")
+            .unwrap();
+        assert_eq!(got_w2u, burst);
+
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            u2w_flushes.load(Ordering::SeqCst),
+            expected_flushes,
+            "user->work {} KiB ready burst must coalesce into {} flushes",
+            burst.len() / 1024,
+            expected_flushes
+        );
+        assert_eq!(
+            w2u_flushes.load(Ordering::SeqCst),
+            expected_flushes,
+            "work->user {} KiB ready burst must coalesce into {} flushes",
+            burst.len() / 1024,
+            expected_flushes
+        );
+
+        drop(u_tx);
+        drop(w_tx);
+        tokio::time::timeout(Duration::from_secs(2), bridge)
+            .await
+            .expect("bridge must exit cleanly after EOF")
+            .unwrap();
+    }
+
+    // (b) Interactive exact 64 KiB ping-pong: peer waits to receive the full
+    //     64 KiB request before sending its 64 KiB reply across multiple rounds.
+    //     Proves Poll::Pending flushes immediately (< 256 KiB) AND re-registers
+    //     the real task waker after the noop-waker readiness probe.
+    {
+        let (mut u_tx, u_r_bridge) = tokio::io::duplex(256 * 1024);
+        let (w_w_raw, mut w_rx) = tokio::io::duplex(256 * 1024);
+        let (mut w_tx, w_r_bridge) = tokio::io::duplex(256 * 1024);
+        let (u_w_raw, mut u_rx) = tokio::io::duplex(256 * 1024);
+
+        let u2w_flushes = Arc::new(AtomicUsize::new(0));
+        let w2u_flushes = Arc::new(AtomicUsize::new(0));
+        let w_w_bridge = FlushCountingBufferedWriter::new(w_w_raw, u2w_flushes.clone());
+        let u_w_bridge = FlushCountingBufferedWriter::new(u_w_raw, w2u_flushes.clone());
+
+        let bridge = tokio::spawn(async move {
+            bridge_plain(
+                u_r_bridge,
+                u_w_bridge,
+                w_r_bridge,
+                w_w_bridge,
+                false,
+                Vec::new(),
+                None,
+            )
+            .await;
+        });
+
+        let backend = tokio::spawn(async move {
+            for round in 0..3u32 {
+                let mut req = vec![0u8; chunk_size];
+                w_rx.read_exact(&mut req).await.unwrap();
+                let resp = pseudo_random_bytes(chunk_size, 0x9000 + round);
+                w_tx.write_all(&resp).await.unwrap();
+                w_tx.flush().await.unwrap();
+            }
+            w_tx
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            for round in 0..3u32 {
+                let req = pseudo_random_bytes(chunk_size, 0x8000 + round);
+                u_tx.write_all(&req).await.unwrap();
+                u_tx.flush().await.unwrap();
+
+                let mut resp = vec![0u8; chunk_size];
+                u_rx.read_exact(&mut resp).await.unwrap();
+                assert_eq!(resp, pseudo_random_bytes(chunk_size, 0x9000 + round));
+            }
+        })
+        .await
+        .expect(
+            "interactive exact 64 KiB ping-pong hung (missing Pending flush or lost task waker)",
+        );
+
+        let w_tx = backend.await.unwrap();
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(u2w_flushes.load(Ordering::SeqCst), 3);
+        assert_eq!(w2u_flushes.load(Ordering::SeqCst), 3);
+
+        drop(u_tx);
+        drop(w_tx);
+        tokio::time::timeout(Duration::from_secs(2), bridge)
+            .await
+            .expect("ping-pong bridge must exit cleanly")
+            .unwrap();
+    }
+
+    // (c) When limiter.is_some(), every 64 KiB chunk still flushes individually
+    //     (4 flushes for a pre-buffered 256 KiB burst).
+    {
+        let burst = pseudo_random_bytes(4 * chunk_size, 0xba7c_9999);
+        let lim = BandwidthLimiter::shared(1_000_000_000).unwrap();
+
+        let (mut u_tx, u_r_bridge) = tokio::io::duplex(1024 * 1024);
+        let (w_w_raw, mut w_rx) = tokio::io::duplex(1024 * 1024);
+        let (mut w_tx, w_r_bridge) = tokio::io::duplex(1024 * 1024);
+        let (u_w_raw, mut u_rx) = tokio::io::duplex(1024 * 1024);
+
+        u_tx.write_all(&burst).await.unwrap();
+        w_tx.write_all(&burst).await.unwrap();
+
+        let u2w_flushes = Arc::new(AtomicUsize::new(0));
+        let w2u_flushes = Arc::new(AtomicUsize::new(0));
+        let w_w_bridge = FlushCountingBufferedWriter::new(w_w_raw, u2w_flushes.clone());
+        let u_w_bridge = FlushCountingBufferedWriter::new(u_w_raw, w2u_flushes.clone());
+
+        let bridge = tokio::spawn(async move {
+            bridge_plain_rate_limited(
+                u_r_bridge,
+                u_w_bridge,
+                w_r_bridge,
+                w_w_bridge,
+                false,
+                Vec::new(),
+                Some(&lim),
+                None,
+            )
+            .await;
+        });
+
+        let mut got_u2w = vec![0u8; burst.len()];
+        w_rx.read_exact(&mut got_u2w).await.unwrap();
+        assert_eq!(got_u2w, burst);
+
+        let mut got_w2u = vec![0u8; burst.len()];
+        u_rx.read_exact(&mut got_w2u).await.unwrap();
+        assert_eq!(got_w2u, burst);
+
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            u2w_flushes.load(Ordering::SeqCst),
+            4,
+            "rate-limited user->work must flush every chunk individually"
+        );
+        assert_eq!(
+            w2u_flushes.load(Ordering::SeqCst),
+            4,
+            "rate-limited work->user must flush every chunk individually"
+        );
+
+        drop(u_tx);
+        drop(w_tx);
+        bridge.await.unwrap();
+    }
 }

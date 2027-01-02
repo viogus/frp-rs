@@ -331,46 +331,88 @@ impl AsyncRead for Stream {
             return Poll::Ready(Ok(0));
         }
 
-        match self.send_window_update(cx) {
-            Poll::Ready(Ok(())) => {}
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            // Continue reading buffered data even though sending a window update blocked.
-            Poll::Pending => {}
-        }
+        let split_send_size = self.config.split_send_size;
+        let (n, can_read, need_window_update) = {
+            let mut shared = self.shared.lock();
+            let mut n = 0;
+            while let Some(chunk) = shared.buffer.front_mut() {
+                if chunk.is_empty() {
+                    // frp-rs patch: the chunk is fully consumed and exclusively
+                    // owned here — return its buffer to the connection-scoped pool
+                    // for reuse by the next read (mirror of the write-side return
+                    // in `frame::Io`). Best-effort: a full pool or a buffer above
+                    // the configured split-send size is simply dropped.
+                    if let Some(chunk) = shared.buffer.pop() {
+                        let buf = chunk.into_vec();
+                        if buf.capacity() >= 4096 && buf.capacity() <= split_send_size {
+                            let _ = self.body_pool.push(buf);
+                        }
+                    }
+                    continue;
+                }
+                let k = std::cmp::min(chunk.len(), buf.len() - n);
+                buf[n..n + k].copy_from_slice(&chunk.as_ref()[..k]);
+                n += k;
+                chunk.advance(k);
+                if chunk.is_empty() {
+                    if let Some(chunk) = shared.buffer.pop() {
+                        let buf = chunk.into_vec();
+                        if buf.capacity() >= 4096 && buf.capacity() <= split_send_size {
+                            let _ = self.body_pool.push(buf);
+                        }
+                    }
+                }
+                if n == buf.len() {
+                    break;
+                }
+            }
 
-        // Copy data from stream buffer.
-        let mut shared = self.shared();
-        let mut n = 0;
-        while let Some(chunk) = shared.buffer.front_mut() {
-            if chunk.is_empty() {
-                // frp-rs patch: the chunk is fully consumed and exclusively
-                // owned here — return its buffer to the connection-scoped pool
-                // for reuse by the next read (mirror of the write-side return
-                // in `frame::Io`). Best-effort: a full pool or a buffer above
-                // the configured split-send size is simply dropped.
-                if let Some(chunk) = shared.buffer.pop() {
-                    let buf = chunk.into_vec();
-                    if buf.capacity() >= 4096 && buf.capacity() <= self.config.split_send_size {
-                        let _ = self.body_pool.push(buf);
+            let can_read = shared.state().can_read();
+            if n == 0 && can_read {
+                shared.reader = Some(cx.waker().clone());
+            }
+            let need_window_update = can_read && shared.window_update_needed();
+            (n, can_read, need_window_update)
+        };
+
+        if need_window_update {
+            match self.window_update_sender.poll_ready(cx) {
+                Poll::Ready(Ok(())) => {
+                    let will_ack = self.flag == Flag::Ack;
+                    let credit = {
+                        let mut shared = self.shared.lock();
+                        let credit = if shared.state().can_read() {
+                            shared.next_window_update().filter(|&c| c > 0)
+                        } else {
+                            None
+                        };
+                        if credit.is_some() && will_ack {
+                            shared.update_state(
+                                self.conn,
+                                self.id,
+                                State::Open { acknowledged: true },
+                            );
+                        }
+                        credit
+                    };
+                    if let Some(credit) = credit {
+                        let mut frame = Frame::window_update(self.id, credit).right();
+                        self.add_flag(frame.header_mut());
+                        let cmd = StreamCommand::SendFrame(frame);
+                        if self.window_update_sender.start_send(cmd).is_err() && n == 0 {
+                            return Poll::Ready(Err(self.write_zero_err()));
+                        }
                     }
                 }
-                continue;
-            }
-            let k = std::cmp::min(chunk.len(), buf.len() - n);
-            buf[n..n + k].copy_from_slice(&chunk.as_ref()[..k]);
-            n += k;
-            chunk.advance(k);
-            if chunk.is_empty() {
-                if let Some(chunk) = shared.buffer.pop() {
-                    let buf = chunk.into_vec();
-                    if buf.capacity() >= 4096 && buf.capacity() <= self.config.split_send_size {
-                        let _ = self.body_pool.push(buf);
+                Poll::Ready(Err(_)) => {
+                    if n == 0 {
+                        return Poll::Ready(Err(self.write_zero_err()));
                     }
                 }
+                Poll::Pending => {}
             }
-            if n == buf.len() {
-                break;
-            }
+        } else if n == 0 && can_read && self.window_update_sender.is_closed() {
+            return Poll::Ready(Err(self.write_zero_err()));
         }
 
         if n > 0 {
@@ -378,15 +420,10 @@ impl AsyncRead for Stream {
             return Poll::Ready(Ok(n));
         }
 
-        // Buffer is empty, let's check if we can expect to read more data.
-        if !shared.state().can_read() {
+        if !can_read {
             log::debug!("{}/{}: eof", self.conn, self.id);
             return Poll::Ready(Ok(0)); // stream has been reset
         }
-
-        // Since we have no more data at this point, we want to be woken up
-        // by the connection when more becomes available for us.
-        shared.reader = Some(cx.waker().clone());
 
         Poll::Pending
     }
@@ -600,6 +637,10 @@ impl Shared {
         self.flow_controller.has_pending_initial_window_update()
     }
 
+    pub(crate) fn window_update_needed(&self) -> bool {
+        self.flow_controller.window_update_needed(self.buffer.len())
+    }
+
     pub(crate) fn next_window_update(&mut self) -> Option<u32> {
         self.flow_controller.next_window_update(self.buffer.len())
     }
@@ -707,5 +748,89 @@ mod tests {
             write_waker.woken(),
             "the write half must be woken once the channel has capacity again"
         );
+    }
+
+    #[test]
+    fn poll_read_preserves_drained_bytes_on_backpressured_or_closed_window_update_channel() {
+        let mut cfg = Config::default();
+        cfg.set_window_growth_seed_rtt(None);
+        let cfg = Arc::new(cfg);
+
+        // 1. Backpressured `window_update_sender`: `n > 0` must still return `Ok(n)`
+        // without losing the pending window update credit.
+        let (sender, mut receiver) = mpsc::channel(0);
+        let mut stream = Stream::new_inbound(
+            StreamId::new(1),
+            connection::Id::next(),
+            cfg.clone(),
+            DEFAULT_CREDIT,
+            sender,
+            Rtt::new(),
+            Default::default(),
+            Arc::new(ArrayQueue::new(4)),
+        );
+
+        let noop = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&noop);
+
+        // Park `window_update_sender`'s dedicated slot by queuing one initial half-window update.
+        {
+            let mut shared = stream.shared();
+            shared.consume_receive_window(128 * 1024).unwrap();
+            shared.buffer.push(vec![0x11u8; 128 * 1024]);
+        }
+        let mut out = vec![0u8; 128 * 1024];
+        assert!(matches!(
+            Pin::new(&mut stream).poll_read(&mut cx, &mut out),
+            Poll::Ready(Ok(n)) if n == 128 * 1024
+        ));
+
+        // Now `window_update_sender` is full (`poll_ready` -> `Pending`).
+        // Receive and drain another 128 KiB: `poll_read` must return `Ok(128 KiB)`
+        // and leave the credit unconsumed for the next poll once capacity frees.
+        {
+            let mut shared = stream.shared();
+            shared.consume_receive_window(128 * 1024).unwrap();
+            shared.buffer.push(vec![0x22u8; 128 * 1024]);
+        }
+        assert!(matches!(
+            Pin::new(&mut stream).poll_read(&mut cx, &mut out),
+            Poll::Ready(Ok(n)) if n == 128 * 1024
+        ));
+        assert!(out.iter().all(|&b| b == 0x22));
+        assert!(stream.shared().window_update_needed());
+
+        // Drain the first queued WindowUpdate from `receiver`, then poll `n == 0`:
+        // the deferred WindowUpdate must now be emitted while returning `Pending`.
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            StreamCommand::SendFrame(_)
+        ));
+        assert!(Pin::new(&mut stream)
+            .poll_read(&mut cx, &mut [0u8; 16])
+            .is_pending());
+        assert!(!stream.shared().window_update_needed());
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            StreamCommand::SendFrame(_)
+        ));
+
+        // 2. Disconnected `window_update_sender` with `read_after_close == true`:
+        // `n > 0` returns `Ok(n)` first, then `n == 0` surfaces `WriteZero`.
+        drop(receiver);
+        {
+            let mut shared = stream.shared();
+            shared.consume_receive_window(128 * 1024).unwrap();
+            shared.buffer.push(vec![0x33u8; 128 * 1024]);
+        }
+        assert!(matches!(
+            Pin::new(&mut stream).poll_read(&mut cx, &mut out),
+            Poll::Ready(Ok(n)) if n == 128 * 1024
+        ));
+        assert!(out.iter().all(|&b| b == 0x33));
+        match Pin::new(&mut stream).poll_read(&mut cx, &mut [0u8; 16]) {
+            Poll::Ready(Err(e)) => assert_eq!(e.kind(), io::ErrorKind::WriteZero),
+            other => panic!("expected WriteZero on n == 0 with closed channel, got {other:?}"),
+        }
     }
 }

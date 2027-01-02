@@ -166,21 +166,16 @@ impl WsByteStream {
     }
 }
 
-/// Expand a 4-byte RFC 6455 masking key rotated by `offset` into 32 bytes so
-/// LLVM auto-vectorizes XOR loops to 256-bit AVX2 / 128-bit NEON ops in safe Rust.
+/// Expand a 4-byte RFC 6455 masking key rotated by `offset` into an 8-byte
+/// array and native-endian `u64` word for safe word-wide XOR masking.
 #[inline]
-fn expand_mask32(mask: [u8; 4], offset: usize) -> [u8; 32] {
-    let rot = [
-        mask[offset & 3],
-        mask[(offset + 1) & 3],
-        mask[(offset + 2) & 3],
-        mask[(offset + 3) & 3],
-    ];
-    let mut out = [0u8; 32];
-    for chunk in out.as_chunks_mut::<4>().0 {
-        chunk.copy_from_slice(&rot);
-    }
-    out
+fn expand_mask64(mask: [u8; 4], offset: usize) -> ([u8; 8], u64) {
+    let m0 = mask[offset & 3];
+    let m1 = mask[(offset + 1) & 3];
+    let m2 = mask[(offset + 2) & 3];
+    let m3 = mask[(offset + 3) & 3];
+    let mask8 = [m0, m1, m2, m3, m0, m1, m2, m3];
+    (mask8, u64::from_ne_bytes(mask8))
 }
 
 /// XOR a payload with an RFC 6455 masking key starting at key rotation `offset`.
@@ -189,24 +184,49 @@ fn xor_mask_offset(payload: &mut [u8], mask: [u8; 4], offset: usize) {
     if payload.is_empty() {
         return;
     }
-    let mask32 = expand_mask32(mask, offset);
-    let (chunks, tail) = payload.as_chunks_mut::<32>();
+    let (mask8, mask64) = expand_mask64(mask, offset);
+    let (chunks, tail) = payload.as_chunks_mut::<8>();
     for chunk in chunks {
-        for i in 0..32 {
-            chunk[i] ^= mask32[i];
-        }
+        *chunk = (u64::from_ne_bytes(*chunk) ^ mask64).to_ne_bytes();
     }
     for (i, b) in tail.iter_mut().enumerate() {
-        *b ^= mask32[i];
+        *b ^= mask8[i];
     }
 }
 
-/// Copy and mask `src` into `dst` via a single contiguous extend + SIMD-friendly XOR pass.
+/// Copy and mask `src` into `dst` in a single pass using safe `u64` word XORs.
 #[inline]
 fn copy_masked(dst: &mut Vec<u8>, src: &[u8], mask: [u8; 4], offset: usize) {
-    let start = dst.len();
-    dst.extend_from_slice(src);
-    xor_mask_offset(&mut dst[start..], mask, offset);
+    if src.is_empty() {
+        return;
+    }
+    dst.reserve(src.len());
+    let (mask8, mask64) = expand_mask64(mask, offset);
+    let (blocks, block_rem) = src.as_chunks::<64>();
+    for block in blocks {
+        let mut out = [0u8; 64];
+        for (in_chunk, out_chunk) in block
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(out.as_chunks_mut::<8>().0)
+        {
+            *out_chunk = (u64::from_ne_bytes(*in_chunk) ^ mask64).to_ne_bytes();
+        }
+        dst.extend_from_slice(&out);
+    }
+    let (chunks, rem) = block_rem.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_ne_bytes(*chunk) ^ mask64;
+        dst.extend_from_slice(&word.to_ne_bytes());
+    }
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        for (i, &b) in rem.iter().enumerate() {
+            tail[i] = b ^ mask8[i];
+        }
+        dst.extend_from_slice(&tail[..rem.len()]);
+    }
 }
 
 /// XOR a payload with an RFC 6455 masking key from offset 0 (used in unit tests).

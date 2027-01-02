@@ -82,46 +82,47 @@ pub const V2_TYPE_VNET_ROUTE_REMOVE: u16 = 44;
 /// Stack-buffer base64 encoder, streamed through `Serializer::collect_str`.
 ///
 /// Byte-identical to `crate::base64::encode` (same standard alphabet, same
-/// `=` padding, same empty-input output) but without the intermediate
-/// `String` that `serialize_str(&base64::encode(..))` built per packet: each
-/// 3-byte block is encoded into a 4-byte ASCII stack buffer and written
-/// straight into the serializer. serde_json's `collect_str` escapes and
-/// writes the `Display` output with no allocation of its own, and the payload
-/// is borrowed, so encoding a packet allocates nothing at all.
+/// `=` padding, same empty-input output) without allocating an intermediate
+/// `String`: up to 64 3-byte input triples (`192` input bytes -> `256` base64
+/// ASCII bytes) are encoded per stack batch and written to the formatter in a
+/// single `write_str` call, cutting per-packet `Formatter::write_str` overhead
+/// by 64× on 1,500 B UDP payloads.
 struct B64<'a>(&'a [u8]);
 
 impl fmt::Display for B64<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         const ALPHABET: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        // Every ALPHABET byte is ASCII, so each 4-byte quad is valid UTF-8 by
-        // construction. `from_utf8` (not `_unchecked`) keeps this safe; the
-        // check compiles down to a cheap 4-byte ASCII test.
-        let mut quad = [0u8; 4];
+        // Every ALPHABET byte (and '=') is strictly ASCII, so each batch slice
+        // is valid UTF-8 by construction. `from_utf8` keeps this 100% safe.
+        let mut buf = [0u8; 256];
         let (chunks, remainder) = self.0.as_chunks::<3>();
-        for chunk in chunks {
-            let (b0, b1, b2) = (chunk[0], chunk[1], chunk[2]);
-            quad[0] = ALPHABET[(b0 >> 2) as usize];
-            quad[1] = ALPHABET[((b0 & 0x03) << 4 | b1 >> 4) as usize];
-            quad[2] = ALPHABET[((b1 & 0x0f) << 2 | b2 >> 6) as usize];
-            quad[3] = ALPHABET[(b2 & 0x3f) as usize];
-            f.write_str(core::str::from_utf8(&quad).map_err(|_| fmt::Error)?)?;
+        for batch in chunks.chunks(64) {
+            let mut out = 0usize;
+            for &[b0, b1, b2] in batch {
+                buf[out] = ALPHABET[(b0 >> 2) as usize];
+                buf[out + 1] = ALPHABET[((b0 & 0x03) << 4 | b1 >> 4) as usize];
+                buf[out + 2] = ALPHABET[((b1 & 0x0f) << 2 | b2 >> 6) as usize];
+                buf[out + 3] = ALPHABET[(b2 & 0x3f) as usize];
+                out += 4;
+            }
+            f.write_str(core::str::from_utf8(&buf[..out]).map_err(|_| fmt::Error)?)?;
         }
         match remainder {
             [] => {}
-            [b0] => {
-                quad[0] = ALPHABET[(b0 >> 2) as usize];
-                quad[1] = ALPHABET[((b0 & 0x03) << 4) as usize];
-                quad[2] = b'=';
-                quad[3] = b'=';
-                f.write_str(core::str::from_utf8(&quad).map_err(|_| fmt::Error)?)?;
+            &[b0] => {
+                buf[0] = ALPHABET[(b0 >> 2) as usize];
+                buf[1] = ALPHABET[((b0 & 0x03) << 4) as usize];
+                buf[2] = b'=';
+                buf[3] = b'=';
+                f.write_str(core::str::from_utf8(&buf[..4]).map_err(|_| fmt::Error)?)?;
             }
-            [b0, b1] => {
-                quad[0] = ALPHABET[(b0 >> 2) as usize];
-                quad[1] = ALPHABET[((b0 & 0x03) << 4 | b1 >> 4) as usize];
-                quad[2] = ALPHABET[((b1 & 0x0f) << 2) as usize];
-                quad[3] = b'=';
-                f.write_str(core::str::from_utf8(&quad).map_err(|_| fmt::Error)?)?;
+            &[b0, b1] => {
+                buf[0] = ALPHABET[(b0 >> 2) as usize];
+                buf[1] = ALPHABET[((b0 & 0x03) << 4 | b1 >> 4) as usize];
+                buf[2] = ALPHABET[((b1 & 0x0f) << 2) as usize];
+                buf[3] = b'=';
+                f.write_str(core::str::from_utf8(&buf[..4]).map_err(|_| fmt::Error)?)?;
             }
             _ => unreachable!("remainder is at most 2 bytes"),
         }

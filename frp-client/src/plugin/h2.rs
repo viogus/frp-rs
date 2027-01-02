@@ -15,7 +15,7 @@
 //! field on those options (plaintext inbound, HTTP/1.1 only).
 
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -266,8 +266,44 @@ impl Drop for BackendPool {
 struct H2ConnConfig {
     target: String,
     host_rewrite: String,
-    request_headers: HashMap<String, String>,
+    override_names_lower: HashSet<String>,
+    configured_xff: bool,
+    injectable_headers: Vec<(String, Vec<u8>)>,
     backend: Backend,
+}
+
+impl H2ConnConfig {
+    fn new(
+        target: String,
+        host_rewrite: String,
+        request_headers: HashMap<String, String>,
+        backend: Backend,
+    ) -> Self {
+        let override_names_lower: HashSet<String> = request_headers
+            .keys()
+            .map(|k| k.to_ascii_lowercase())
+            .collect();
+        let configured_xff = override_names_lower.contains("x-forwarded-for");
+        let mut injectable_headers = Vec::with_capacity(request_headers.len());
+        for (k, v) in request_headers {
+            if k.eq_ignore_ascii_case("host") || is_hop_by_hop(&k) {
+                continue;
+            }
+            let trimmed = trim_ascii_ws(v.as_bytes());
+            if trimmed.iter().any(|&b| b == b'\r' || b == b'\n') {
+                continue;
+            }
+            injectable_headers.push((k, trimmed.to_vec()));
+        }
+        Self {
+            target,
+            host_rewrite,
+            override_names_lower,
+            configured_xff,
+            injectable_headers,
+            backend,
+        }
+    }
 }
 
 /// Shared plugin state across all inbound HTTP/2 connections for one
@@ -285,12 +321,12 @@ impl H2PluginShared {
         backend: Backend,
     ) -> Self {
         Self {
-            cfg: Arc::new(H2ConnConfig {
+            cfg: Arc::new(H2ConnConfig::new(
                 target,
                 host_rewrite,
                 request_headers,
                 backend,
-            }),
+            )),
             pool: BackendPool::new(),
         }
     }
@@ -459,8 +495,7 @@ async fn handle_stream(
     let idempotent = is_idempotent_method(request.method());
     let head = build_http1_request_head(
         &request,
-        &shared.cfg.host_rewrite,
-        &shared.cfg.request_headers,
+        &shared.cfg,
         real_peer,
         request.body().is_end_stream(),
     );
@@ -702,18 +737,28 @@ fn cap_chunk(len: usize, remaining: Option<u64>) -> (Option<u64>, usize) {
 /// as a connection-scoped header, and a client's Proxy-Authorization would
 /// have leaked to the backend.
 fn is_hop_by_hop(name: &str) -> bool {
-    const HOP: [&str; 9] = [
-        "connection",
-        "keep-alive",
-        "proxy-connection",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-    ];
-    HOP.iter().any(|h| name.eq_ignore_ascii_case(h))
+    match name.len() {
+        2 => name.eq_ignore_ascii_case("te"),
+        7 => name.eq_ignore_ascii_case("trailer") || name.eq_ignore_ascii_case("upgrade"),
+        10 => name.eq_ignore_ascii_case("connection") || name.eq_ignore_ascii_case("keep-alive"),
+        16 => name.eq_ignore_ascii_case("proxy-connection"),
+        17 => name.eq_ignore_ascii_case("transfer-encoding"),
+        18 => name.eq_ignore_ascii_case("proxy-authenticate"),
+        19 => name.eq_ignore_ascii_case("proxy-authorization"),
+        _ => false,
+    }
+}
+
+#[inline]
+fn has_configured_override(override_names_lower: &HashSet<String>, name: &str) -> bool {
+    if override_names_lower.is_empty() {
+        return false;
+    }
+    if name.bytes().all(|b| !b.is_ascii_uppercase()) {
+        override_names_lower.contains(name)
+    } else {
+        override_names_lower.contains(&name.to_ascii_lowercase())
+    }
 }
 
 /// Re-encode an h2 request as an HTTP/1.1 request head with the plugin's
@@ -733,8 +778,7 @@ fn is_hop_by_hop(name: &str) -> bool {
 /// h2 end-stream flag the caller reads off the real stream.
 fn build_http1_request_head<B>(
     request: &http::Request<B>,
-    host_rewrite: &str,
-    request_headers: &HashMap<String, String>,
+    cfg: &H2ConnConfig,
     real_peer: std::net::IpAddr,
     body_end_stream: bool,
 ) -> Vec<u8> {
@@ -749,27 +793,7 @@ fn build_http1_request_head<B>(
     head.extend_from_slice(target.as_bytes());
     head.extend_from_slice(b" HTTP/1.1\r\n");
 
-    // M9 (Go https2http.go:44-46 parity): the plugin appends the REAL tunnel
-    // peer as X-Forwarded-For (SetXForwarded runs on every request, h1 and h2
-    // alike). A configured x-forwarded-for request header replaces the whole
-    // chain (Go Header.Set runs after SetXForwarded), so the append is
-    // skipped when one is configured; otherwise the client's own chain is
-    // preserved and the peer appended, exactly like the h1 path in
-    // read_request_and_build_forward.
-    let configured_xff = request_headers
-        .keys()
-        .any(|k| k.eq_ignore_ascii_case("x-forwarded-for"));
-    let client_xff: Vec<String> = if configured_xff {
-        Vec::new()
-    } else {
-        request
-            .headers()
-            .iter()
-            .filter(|(name, _)| name.as_str().eq_ignore_ascii_case("x-forwarded-for"))
-            .filter_map(|(_, value)| value.to_str().ok().map(|s| s.to_string()))
-            .collect()
-    };
-
+    let configured_xff = cfg.configured_xff;
     let declared_content_length = parse_request_content_length(request.headers())
         .ok()
         .flatten();
@@ -783,7 +807,7 @@ fn build_http1_request_head<B>(
             continue;
         }
         // Skip headers that request_headers will override (Go Header.Set).
-        if request_headers.keys().any(|k| k.eq_ignore_ascii_case(n)) {
+        if has_configured_override(&cfg.override_names_lower, n) {
             continue;
         }
         // X-Forwarded-For is re-emitted canonically below with the tunnel
@@ -812,8 +836,8 @@ fn build_http1_request_head<B>(
     // Host: host_header_rewrite wins; "host" in request_headers is skipped
     // (Go's Header.Set cannot set Host — it is controlled by
     // hostHeaderRewrite or the original request); else the `:authority`.
-    let host_value = if !host_rewrite.is_empty() {
-        Some(host_rewrite.as_bytes())
+    let host_value = if !cfg.host_rewrite.is_empty() {
+        Some(cfg.host_rewrite.as_bytes())
     } else {
         request.uri().authority().map(|a| a.as_str().as_bytes())
     };
@@ -822,18 +846,9 @@ fn build_http1_request_head<B>(
         head.extend_from_slice(h);
         head.extend_from_slice(b"\r\n");
     }
-    // Inject configured request headers (Go rewriteHTTPPluginRequest). These
-    // land in `outreq.Header` too, so the same TrimString pass applies on the
-    // way out (Go Header.WriteSubset trims EVERY value it writes, configured
-    // ones included).
-    for (k, v) in request_headers {
-        if k.eq_ignore_ascii_case("host") || is_hop_by_hop(k) {
-            continue;
-        }
-        let v = trim_ascii_ws(v.as_bytes());
-        if v.iter().any(|&b| b == b'\r' || b == b'\n') {
-            continue;
-        }
+    // Inject precompiled, pre-trimmed request headers (Go
+    // rewriteHTTPPluginRequest + Header.WriteSubset TrimString).
+    for (k, v) in &cfg.injectable_headers {
         head.extend_from_slice(k.as_bytes());
         head.extend_from_slice(b": ");
         head.extend_from_slice(v);
@@ -841,30 +856,41 @@ fn build_http1_request_head<B>(
     }
     // Append the real tunnel peer to the client's X-Forwarded-For chain (Go
     // SetXForwarded: `strings.Join(prior, ", ") + ", " + clientIP`, the
-    // prior chain being the SLICE of inbound row values). Skipped when a
-    // configured x-forwarded-for replaced the chain above.
+    // prior chain being the SLICE of inbound row values) directly into `head`
+    // without allocating `Vec<String>` or an intermediate joined `String`.
+    // Skipped when a configured x-forwarded-for replaced the chain above.
     //
-    // The presence test is on the ROW LIST, not on the joined string
-    // (round-18 FIX 4): an EMPTY-value inbound row is a real (empty) chain
-    // element — `strings.Join(["", peer], ", ")` is ", <peer>" with the
-    // leading comma — while only the NO-row case (nil slice) emits the bare
-    // peer. The old `xff.is_empty()` string check conflated the two and
-    // dropped the row; same semantics as the h1 twin
-    // (plugin/mod.rs `l3_empty_xff_row_kept_in_chain`) and the vhost.rs
-    // round-13 empty-XFF pin.
+    // An EMPTY-value inbound row is a real (empty) chain element —
+    // `strings.Join(["", peer], ", ")` is ", <peer>" with the leading comma —
+    // while only the NO-row case emits the bare peer. Outer ASCII SP/HTAB on
+    // the synthesized chain is trimmed in place (Go Header.WriteSubset
+    // textproto.TrimString parity) while inner spacing before `, ` survives.
     if !configured_xff {
-        let mut xff = client_xff.join(", ");
-        if !client_xff.is_empty() {
-            xff.push_str(", ");
-        }
-        xff.push_str(&real_peer.to_string());
-        // Go's Header.WriteSubset trims EVERY value at egress
-        // (textproto.TrimString), the synthesized chain included — outer
-        // padding only; inner row padding and the ", " joins survive (a
-        // padded inbound row " 192.0.2.1 " yields "192.0.2.1 , <peer>").
-        let xff = trim_ascii_ws(xff.as_bytes());
+        use std::io::Write;
         head.extend_from_slice(b"X-Forwarded-For: ");
-        head.extend_from_slice(xff);
+        let val_start = head.len();
+        for row in request
+            .headers()
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+        {
+            head.extend_from_slice(row.as_bytes());
+            head.extend_from_slice(b", ");
+        }
+        let _ = write!(&mut head, "{real_peer}");
+        let lead_ws = head[val_start..]
+            .iter()
+            .take_while(|&&b| b == b' ' || b == b'\t')
+            .count();
+        if lead_ws > 0 {
+            let new_len = head.len() - lead_ws;
+            head.copy_within(val_start + lead_ws.., val_start);
+            head.truncate(new_len);
+        }
+        while head.len() > val_start && matches!(head.last(), Some(b' ' | b'\t')) {
+            head.pop();
+        }
         head.extend_from_slice(b"\r\n");
     }
     if let Some(cl) = declared_content_length {

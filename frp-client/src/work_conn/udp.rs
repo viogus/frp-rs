@@ -39,15 +39,22 @@ pub(super) const UDP_SESSION_IDLE_TIMEOUT_MS: u64 = UDP_SESSION_IDLE_TIMEOUT.as_
 /// Rust server's UDP_WORK_CONN_READ_TIMEOUT is the same 60s.
 pub(super) const UDP_WORK_CONN_PING_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Current time as u64 epoch milliseconds. The timestamp is only a liveness
-/// signal (all sites use Relaxed stores/loads, no happens-before needed), so
-/// wall-clock rather than monotonic time is fine; saturates to 0 if the
-/// clock is before the Unix epoch (unreachable in practice).
+/// Monotonic timestamp in milliseconds for per-packet UDP session liveness.
+///
+/// Backed by a process-wide `OnceLock<std::time::Instant>` rather than
+/// `SystemTime::now()` so liveness checks are immune to NTP/wall-clock jumps
+/// and avoid wall-clock queries on the hot path. Offset by 24 hours (`BASE_MS`)
+/// so values are strictly non-zero and relative backdating via `saturating_sub`
+/// never underflows near process startup.
 pub(super) fn now_epoch_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    static MONO_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    const BASE_MS: u64 = 86_400_000;
+    BASE_MS.saturating_add(
+        MONO_EPOCH
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis() as u64,
+    )
 }
 
 /// One remote visitor's UDP session: its own local socket (bound to a fresh
@@ -383,15 +390,33 @@ impl UdpSessionTable {
         Some(true)
     }
 
+    /// Fast deterministic shard index over `(IpAddr, u16)` using SplitMix64
+    /// integer mixing — zero SipHash setup per packet while spreading
+    /// sequential ports and adjacent IPs evenly across all shards.
+    #[inline]
+    pub(super) fn shard_idx(remote: &SocketAddr) -> usize {
+        let mut h: u64 = match remote.ip() {
+            IpAddr::V4(v4) => u32::from_be_bytes(v4.octets()) as u64,
+            IpAddr::V6(v6) => {
+                let b = v6.octets();
+                let hi = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+                let lo = u64::from_be_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+                hi.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ lo
+            }
+        };
+        h ^= (remote.port() as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+        h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^= h >> 31;
+        (h as usize) % UDP_SESSION_SHARDS
+    }
+
     /// Lock the shard owning `remote`.
     pub(super) fn shard(
         &self,
         remote: &SocketAddr,
     ) -> std::sync::MutexGuard<'_, HashMap<SocketAddr, UdpSession>> {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        remote.hash(&mut h);
-        let idx = (h.finish() as usize) % UDP_SESSION_SHARDS;
+        let idx = Self::shard_idx(remote);
         self.shards[idx].lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -1870,5 +1895,63 @@ mod tests {
         }
         let _ = n_cancel_tx.send(true);
         normal_task.await.unwrap();
+    }
+
+    #[test]
+    fn fast_shard_hash_distributes_sequential_ports_across_shards() {
+        use super::*;
+
+        let mut v4_counts = [0usize; UDP_SESSION_SHARDS];
+        let mut v6_counts = [0usize; UDP_SESSION_SHARDS];
+
+        for offset in 0..64u16 {
+            let port = 10_000 + offset;
+            let v4 = SocketAddr::from(([127, 0, 0, 1], port));
+            let v6 = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port));
+
+            let idx4 = UdpSessionTable::shard_idx(&v4);
+            let idx6 = UdpSessionTable::shard_idx(&v6);
+            assert!(idx4 < UDP_SESSION_SHARDS);
+            assert!(idx6 < UDP_SESSION_SHARDS);
+            assert_eq!(
+                idx4,
+                UdpSessionTable::shard_idx(&v4),
+                "shard_idx must be deterministic for IPv4"
+            );
+            assert_eq!(
+                idx6,
+                UdpSessionTable::shard_idx(&v6),
+                "shard_idx must be deterministic for IPv6"
+            );
+            v4_counts[idx4] += 1;
+            v6_counts[idx6] += 1;
+        }
+
+        let v4_used = v4_counts.iter().filter(|&&c| c > 0).count();
+        let v6_used = v6_counts.iter().filter(|&&c| c > 0).count();
+        assert!(
+            v4_used >= 6,
+            "64 sequential IPv4 ports must spread across >= 6 shards, got {v4_counts:?}"
+        );
+        assert!(
+            v6_used >= 6,
+            "64 sequential IPv6 ports must spread across >= 6 shards, got {v6_counts:?}"
+        );
+        assert!(
+            v4_counts.iter().all(|&c| c <= 20),
+            "IPv4 shard distribution skewed: {v4_counts:?}"
+        );
+        assert!(
+            v6_counts.iter().all(|&c| c <= 20),
+            "IPv6 shard distribution skewed: {v6_counts:?}"
+        );
+
+        let t1 = now_epoch_ms();
+        let t2 = now_epoch_ms();
+        assert!(
+            t1 >= 60_000,
+            "monotonic timestamp base must be well above 0"
+        );
+        assert!(t2 >= t1, "now_epoch_ms must be monotonic");
     }
 }

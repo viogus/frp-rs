@@ -20,7 +20,7 @@
 #   checked — an out-of-tree token names a file this tree does not
 #   contain, so pinning it would forbid citing Go frp by
 #   `file:line`, which this repo's own convention requires.
-#   pins: checked=611 weak=111 ambiguous=1 excluded=101 foreign_reported=1102 spaced_reported=0 skipped_large=0 skipped_binary=0 weak_set=e4f4d9f88109d5c6 ambiguous_set=1a668834c8d8f144 excluded_set=f27a4478973baf34
+#   pins: checked=611 weak=111 ambiguous=1 excluded=101 foreign_reported=1101 spaced_reported=0 skipped_large=0 skipped_binary=0 weak_set=d6574e45ac10d535 ambiguous_set=1a668834c8d8f144 excluded_set=f27a4478973baf34
 .github/workflows/ab-matrix.yml	15	17	d3ca8d7588c88a54	c35eb273098ddf0f	absolute	scripts/ab-matrix.sh	.github/workflows/ab-matrix.yml:15-17	32
 .github/workflows/ab-matrix.yml	15	17	d3ca8d7588c88a54	c35eb273098ddf0f	absolute	scripts/ab-measurable-delta.sh	.github/workflows/ab-matrix.yml:15-17	20
 .github/workflows/ci.yml	2485	-	e9765b5fb64124d3	-	absolute	frp-server/src/service.rs	.github/workflows/ci.yml:2485	1562
@@ -150,12 +150,12 @@ frp-core/src/auth.rs	965	969	0db3ab4e2a5efe6e	d10b36aa74a59bcf	absolute	frp-core
 frp-core/src/auth.rs	982	997	0c7fa4d0b344ca7d	72a2c026bfa33a65	absolute	frp-core/src/auth/oidc_impl/tests.rs	frp-core/src/auth.rs:982-997	379
 frp-core/src/auth.rs	986	990	c813be72aa93ab75	0bf37874b7af9907	absolute	frp-core/src/auth/oidc_impl/tests.rs	frp-core/src/auth.rs:986-990	567
 frp-core/src/auth/oidc_jwt.rs	31	44	aae1b770ca31f8aa	74bb09cf1f882b5e	absolute	frp-core/src/auth/oidc_impl/tests.rs	frp-core/src/auth/oidc_jwt.rs:31-44	907
-frp-core/src/bridge.rs	162	-	0d7fed4728ed765b	-	absolute	frp-core/benches/crypto_bridge.rs	frp-core/src/bridge.rs:162	55
-frp-core/src/bridge.rs	171	175	84c0f11e1cae2010	d10b36aa74a59bcf	shorthand	frp-core/benches/crypto_bridge.rs	:171-175	55
-frp-core/src/bridge.rs	181	-	cc814c422d3534ae	-	continuation	frp-core/benches/crypto_bridge.rs	181	55
-frp-core/src/bridge.rs	190	194	84c0f11e1cae2010	d10b36aa74a59bcf	shorthand	frp-core/benches/crypto_bridge.rs	:190-194	56
-frp-core/src/bridge.rs	663	689	003fa8d0789d97e9	3313813633c3beac	absolute	frp-server/src/control/bridge/injector.rs	frp-core/src/bridge.rs:663-689	1343
-frp-core/src/bridge.rs	663	689	003fa8d0789d97e9	3313813633c3beac	absolute	frp-server/src/control/bridge/tests.rs	frp-core/src/bridge.rs:663-689	1478
+frp-core/src/bridge.rs	166	-	0d7fed4728ed765b	-	absolute	frp-core/benches/crypto_bridge.rs	frp-core/src/bridge.rs:166	55
+frp-core/src/bridge.rs	175	179	84c0f11e1cae2010	d10b36aa74a59bcf	shorthand	frp-core/benches/crypto_bridge.rs	:175-179	55
+frp-core/src/bridge.rs	185	-	cc814c422d3534ae	-	continuation	frp-core/benches/crypto_bridge.rs	185	55
+frp-core/src/bridge.rs	194	198	84c0f11e1cae2010	d10b36aa74a59bcf	shorthand	frp-core/benches/crypto_bridge.rs	:194-198	56
+frp-core/src/bridge.rs	730	756	003fa8d0789d97e9	3313813633c3beac	absolute	frp-server/src/control/bridge/injector.rs	frp-core/src/bridge.rs:730-756	1343
+frp-core/src/bridge.rs	730	756	003fa8d0789d97e9	3313813633c3beac	absolute	frp-server/src/control/bridge/tests.rs	frp-core/src/bridge.rs:730-756	1478
 frp-core/src/buffer_pool.rs	107	-	46c29247ea6ef70e	-	absolute	docs/developing.md	frp-core/src/buffer_pool.rs:107	1163
 frp-core/src/cli/argv.rs	100	-	6e07551895cbef02	-	absolute	frps/tests/cli_exit_codes.rs	frp-core/src/cli/argv.rs:100	2460
 frp-core/src/cli/frps.rs	283	-	387fb6e012f25b5a	-	absolute	frps/tests/cli_exit_codes.rs	frp-core/src/cli/frps.rs:283	2459
@@ -334,29 +334,29 @@ frp-core/src/logging.rs	443	-	b586228d2c96d87a	-	absolute	frps/tests/log_complet
 frp-core/src/logging.rs	443	-	b586228d2c96d87a	-	absolute	frps/tests/log_completion.rs	frp-core/src/logging.rs:443	1117
 frp-core/src/logging.rs	443	-	b586228d2c96d87a	-	absolute	frps/tests/log_completion.rs	frp-core/src/logging.rs:443	832
 frp-core/src/logging.rs	467	-	e46b9fc201aa016b	-	absolute	frps/tests/log_completion.rs	frp-core/src/logging.rs:467	833
-frp-core/src/msg.rs	694	699	2d3748ed9d43c0a1	981b6bd3b6da21de	absolute	frp-core/tests/protocol_round14.rs	frp-core/src/msg.rs:694-699	198
-frp-core/src/mux.rs	1321	-	e251d04442c20c8a	-	absolute	vendor/yamux/README-FRP-RS.md	frp-core/src/mux.rs:1321	389
-frp-core/src/mux.rs	1469	-	d82146cbcbcf67ad	-	shorthand	vendor/yamux/README-FRP-RS.md	:1469	390
-frp-core/src/mux.rs	1473	-	1b6cd0adf8673a4a	-	shorthand	vendor/yamux/README-FRP-RS.md	:1473	390
-frp-core/src/mux.rs	1807	-	89690e809ab41daf	-	absolute	vendor/yamux/README-FRP-RS.md	frp-core/src/mux.rs:1807	392
-frp-core/src/mux.rs	1812	-	a04a221663bbe6e2	-	shorthand	vendor/yamux/README-FRP-RS.md	:1812	392
+frp-core/src/msg.rs	695	700	2d3748ed9d43c0a1	981b6bd3b6da21de	absolute	frp-core/tests/protocol_round14.rs	frp-core/src/msg.rs:695-700	198
+frp-core/src/mux.rs	1321	-	e251d04442c20c8a	-	absolute	vendor/yamux/README-FRP-RS.md	frp-core/src/mux.rs:1321	402
+frp-core/src/mux.rs	1469	-	d82146cbcbcf67ad	-	shorthand	vendor/yamux/README-FRP-RS.md	:1469	403
+frp-core/src/mux.rs	1473	-	1b6cd0adf8673a4a	-	shorthand	vendor/yamux/README-FRP-RS.md	:1473	403
+frp-core/src/mux.rs	1807	-	89690e809ab41daf	-	absolute	vendor/yamux/README-FRP-RS.md	frp-core/src/mux.rs:1807	405
+frp-core/src/mux.rs	1812	-	a04a221663bbe6e2	-	shorthand	vendor/yamux/README-FRP-RS.md	:1812	405
 frp-core/src/transport/mod.rs	2633	-	ece8f0b0300abc24	-	absolute	frp-core/src/transport/tests.rs	frp-core/src/transport/mod.rs:2633	835
 frp-core/src/transport/websocket.rs	25	-	f9e4dee11859dcee	-	absolute	frp-core/src/mux.rs	frp-core/src/transport/websocket.rs:25	753
 frp-core/src/unsafe_features.rs	10	-	3b685bc8a77dc810	-	absolute	docs/developing.md	frp-core/src/unsafe_features.rs:10	2478
 frp-core/src/unsafe_features.rs	10	-	3b685bc8a77dc810	-	absolute	frp-core/src/config/tests.rs	frp-core/src/unsafe_features.rs:10	13528
-frp-core/src/xtcp_p2p.rs	1206	-	0cd02529945984d1	-	absolute	vendor/yamux/README-FRP-RS.md	frp-core/src/xtcp_p2p.rs:1206	394
-frp-core/src/xtcp_p2p.rs	1212	-	84029c34a2cc41f1	-	shorthand	vendor/yamux/README-FRP-RS.md	:1212	394
-frp-core/src/xtcp_session.rs	1010	-	482776f8ab74b8eb	-	shorthand	vendor/yamux/README-FRP-RS.md	:1010	395
-frp-core/src/xtcp_session.rs	1092	-	825474a24cf16216	-	shorthand	vendor/yamux/README-FRP-RS.md	:1092	396
-frp-core/src/xtcp_session.rs	1096	-	96c9bc990839a776	-	shorthand	vendor/yamux/README-FRP-RS.md	:1096	396
+frp-core/src/xtcp_p2p.rs	1206	-	0cd02529945984d1	-	absolute	vendor/yamux/README-FRP-RS.md	frp-core/src/xtcp_p2p.rs:1206	407
+frp-core/src/xtcp_p2p.rs	1212	-	84029c34a2cc41f1	-	shorthand	vendor/yamux/README-FRP-RS.md	:1212	407
+frp-core/src/xtcp_session.rs	1010	-	482776f8ab74b8eb	-	shorthand	vendor/yamux/README-FRP-RS.md	:1010	408
+frp-core/src/xtcp_session.rs	1092	-	825474a24cf16216	-	shorthand	vendor/yamux/README-FRP-RS.md	:1092	409
+frp-core/src/xtcp_session.rs	1096	-	96c9bc990839a776	-	shorthand	vendor/yamux/README-FRP-RS.md	:1096	409
 frp-core/src/xtcp_session.rs	47	-	948dba0a9cf1976c	-	absolute	frp-core/tests/xtcp_p2p.rs	frp-core/src/xtcp_session.rs:47	19
-frp-core/src/xtcp_session.rs	857	-	bca4050057338ce3	-	absolute	vendor/yamux/README-FRP-RS.md	frp-core/src/xtcp_session.rs:857	395
+frp-core/src/xtcp_session.rs	857	-	bca4050057338ce3	-	absolute	vendor/yamux/README-FRP-RS.md	frp-core/src/xtcp_session.rs:857	408
 frp-server/Cargo.toml	42	-	7fd8440b0bf7bf6c	-	absolute	docs/developing.md	frp-server/Cargo.toml:42	4068
 frp-server/Cargo.toml	43	-	5f892a3adab944b5	-	absolute	docs/developing.md	frp-server/Cargo.toml:43	4067
 frp-server/Cargo.toml	44	-	517eb8fa69c9ff42	-	absolute	docs/developing.md	frp-server/Cargo.toml:44	4065
 frp-server/Cargo.toml	66	-	7beb050a2fe3096c	-	absolute	.github/workflows/ci.yml	frp-server/Cargo.toml:66	4457
 frp-server/Cargo.toml	66	-	7beb050a2fe3096c	-	absolute	docs/developing.md	frp-server/Cargo.toml:66	1082
-frp-server/src/control/bridge.rs	365	-	574cd08384c40fbb	-	absolute	docs/developing.md	frp-server/src/control/bridge.rs:365	470
+frp-server/src/control/bridge.rs	369	-	574cd08384c40fbb	-	absolute	docs/developing.md	frp-server/src/control/bridge.rs:369	470
 frp-server/src/control/bridge/assign.rs	147	-	81789487472f29e5	-	absolute	docs/developing.md	frp-server/src/control/bridge/assign.rs:147	469
 frp-server/src/control/login.rs	1023	-	8aa5c0bc253b0a26	-	absolute	frp-server/src/service.rs	frp-server/src/control/login.rs:1023	1338
 frp-server/src/control/login.rs	302	-	ad991b5380f15db1	-	absolute	frp-server/tests/http_plugin.rs	frp-server/src/control/login.rs:302	297
@@ -625,10 +625,10 @@ scripts/tests/rss-soak-run-dir.sh	57	-	b73144f48f56d3ae	-	absolute	scripts/frp-s
 scripts/tests/rss-soak-run-dir.sh	93	-	4aba9fd2ed383d4a	-	absolute	scripts/frp-stress/baselines/README.md	scripts/tests/rss-soak-run-dir.sh:93	162
 vendor/rustls/README-FRP-RS.md	101	-	da2f3d4cfb7eb930	-	absolute	scripts/repo-health.sh	vendor/rustls/README-FRP-RS.md:101	2467
 vendor/rustls/README-FRP-RS.md	147	-	061ba1967b15cb2c	-	absolute	scripts/repo-health.sh	vendor/rustls/README-FRP-RS.md:147	2470
-vendor/yamux/src/connection.rs	184	-	01846589e610cd4d	-	shorthand	vendor/yamux/README-FRP-RS.md	:184	385
-vendor/yamux/src/connection.rs	241	-	fe141fed83051941	-	absolute	vendor/yamux/README-FRP-RS.md	vendor/yamux/src/connection.rs:241	384
-vendor/yamux/src/connection.rs	640	-	1d0557bbcd66a8dd	-	absolute	vendor/yamux/README-FRP-RS.md	vendor/yamux/src/connection.rs:640	406
-vendor/yamux/src/connection.rs	646	-	03f56bb2a892c08d	-	absolute	vendor/yamux/README-FRP-RS.md	vendor/yamux/src/connection.rs:646	403
-vendor/yamux/src/connection/stream.rs	416	417	8847dffa3adf3289	7bc51246578e3270	absolute	frp-core/src/mux.rs	vendor/yamux/src/connection/stream.rs:416-417	839
-vendor/yamux/src/frame/io.rs	125	141	408c1be44b6ee5b2	bde8bbf097f3f220	absolute	vendor/yamux/README-FRP-RS.md	vendor/yamux/src/frame/io.rs:125-141	404
-vendor/yamux/src/lib.rs	102	131	a6121a1bfd7e24d6	d10b36aa74a59bcf	absolute	vendor/yamux/README-FRP-RS.md	vendor/yamux/src/lib.rs:102-131	408
+vendor/yamux/src/connection.rs	184	-	01846589e610cd4d	-	shorthand	vendor/yamux/README-FRP-RS.md	:184	398
+vendor/yamux/src/connection.rs	241	-	fe141fed83051941	-	absolute	vendor/yamux/README-FRP-RS.md	vendor/yamux/src/connection.rs:241	397
+vendor/yamux/src/connection.rs	640	-	1d0557bbcd66a8dd	-	absolute	vendor/yamux/README-FRP-RS.md	vendor/yamux/src/connection.rs:640	419
+vendor/yamux/src/connection.rs	646	-	03f56bb2a892c08d	-	absolute	vendor/yamux/README-FRP-RS.md	vendor/yamux/src/connection.rs:646	416
+vendor/yamux/src/connection/stream.rs	453	454	8847dffa3adf3289	7bc51246578e3270	absolute	frp-core/src/mux.rs	vendor/yamux/src/connection/stream.rs:453-454	839
+vendor/yamux/src/frame/io.rs	125	141	408c1be44b6ee5b2	bde8bbf097f3f220	absolute	vendor/yamux/README-FRP-RS.md	vendor/yamux/src/frame/io.rs:125-141	417
+vendor/yamux/src/lib.rs	102	131	a6121a1bfd7e24d6	d10b36aa74a59bcf	absolute	vendor/yamux/README-FRP-RS.md	vendor/yamux/src/lib.rs:102-131	421
