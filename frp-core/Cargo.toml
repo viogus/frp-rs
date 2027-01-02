@@ -76,12 +76,13 @@ opentelemetry-otlp = { version = "0.33", optional = true, default-features = fal
 tracing-opentelemetry = { version = "0.34", optional = true, default-features = false }
 [features]
 default = ["kcp", "quic", "websocket", "oidc", "tls", "compression", "chacha20", "vnet", "tcp-mux", "stun"]
-tcp-mux = ["dep:yamux", "tokio-util/compat"]
-tls = ["dep:rustls", "dep:tokio-rustls", "dep:rustls-platform-verifier", "dep:rcgen"]
+tcp-mux = ["dep:yamux", "tokio-util/compat", "tracing-subscriber/tracing-log"]
+tls = ["dep:rustls", "dep:tokio-rustls", "dep:rustls-platform-verifier"]
+self-signed-tls = ["tls", "dep:rcgen"]
 admin-auth = ["dep:axum"]
 compression = ["dep:snap"]
 chacha20 = ["dep:chacha20poly1305"]
-quic = ["dep:quinn", "tls"]
+quic = ["dep:quinn", "self-signed-tls", "tracing-subscriber/tracing-log"]
 kcp = []
 # WebSocket transport: manual RFC 6455 frame handling only (the
 # tungstenite variant was removed 2026-08-09 — it had no callers).
@@ -96,7 +97,7 @@ vnet = []
 stun = []
 mem-profile = []
 profiling = ["dep:pprof"]
-debug-logs = []
+debug-logs = ["tracing-subscriber/tracing-log"]
 otel = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:tracing-opentelemetry"]
 http-client = ["dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:rustls-platform-verifier", "dep:rustls", "dep:tokio-rustls", "dep:tower-service", "dep:bytes", "dep:http"]
 
@@ -105,6 +106,8 @@ libc.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+toml = { workspace = true, features = ["display"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 tower = "0.5"
 criterion = "0.8"
 proptest = "1.6"

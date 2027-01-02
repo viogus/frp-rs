@@ -1296,23 +1296,6 @@ async fn handle_http_forward(
         "expect:",
     ];
     let mut header_lines: Vec<&str> = headers_str.lines().skip(1).collect();
-    // Body framing is parsed from the original headers — Transfer-Encoding
-    // is stripped below as hop-by-hop and re-added only when chunked.
-    // Round-17 audit E (version-aware): Go's parseTransferEncoding gates
-    // the whole TE read on protoAtLeast(1,1) (transfer.go, Issue 12785) —
-    // an HTTP/1.0 request IGNORES its Transfer-Encoding (the header is
-    // dropped silently, never chunked-framed). The classifier above
-    // already rejected every >=1.1 TE that is not exactly "chunked" with
-    // Go's fixed 501, so only an HTTP/1.0 head can carry a TE line this
-    // deep — its framing resolves Content-Length alone.
-    let framing = if version == "HTTP/1.0" {
-        super::resolve_content_length(headers_str.lines().skip(1))
-            .ok()
-            .flatten()
-            .map(super::BodyFraming::Length)
-    } else {
-        super::parse_request_body_framing(headers_str.lines().skip(1))
-    };
     // Content-Length is resolved per RFC 7230 §3.3.2 ("reject or replace
     // with a single value") under Go fixLength/parseContentLength
     // semantics: duplicate identical values collapse to one line, while
@@ -1326,7 +1309,21 @@ async fn handle_http_forward(
     // gate below drops every Content-Length line on chunked requests and
     // the canonical-line append keys on `framing != Chunked`, so a valid
     // resolution is never forwarded under chunked — matching Go's delete.
-    let content_length = super::resolve_content_length(headers_str.lines().skip(1))?;
+    let content_length = super::resolve_content_length(header_lines.iter().copied())?;
+    // Body framing is parsed from the original headers — Transfer-Encoding
+    // is stripped below as hop-by-hop and re-added only when chunked.
+    // Round-17 audit E (version-aware): Go's parseTransferEncoding gates
+    // the whole TE read on protoAtLeast(1,1) (transfer.go, Issue 12785) —
+    // an HTTP/1.0 request IGNORES its Transfer-Encoding (the header is
+    // dropped silently, never chunked-framed). The classifier above
+    // already rejected every >=1.1 TE that is not exactly "chunked" with
+    // Go's fixed 501, so only an HTTP/1.0 head can carry a TE line this
+    // deep — its framing resolves Content-Length alone.
+    let framing = if version == "HTTP/1.0" {
+        content_length.map(super::BodyFraming::Length)
+    } else {
+        super::parse_request_body_framing(header_lines.iter().copied())
+    };
     header_lines.retain(|line| {
         // Skip the head's trailing blank line(s) too: lines() yields "" for
         // the \r\n\r\n terminator, and forwarding it would terminate the

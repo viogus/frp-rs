@@ -222,6 +222,25 @@ pub fn build_tls_acceptor_with_alpn(
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
+#[cfg(any(not(feature = "self-signed-tls"), test))]
+fn self_signed_tls_disabled_error() -> crate::Error {
+    crate::Error::Transport(TransportError::Other(
+        "self-signed TLS certificate generation is not enabled in this build; configure cert_file and key_file"
+            .into(),
+    ))
+}
+
+#[cfg(not(any(feature = "self-signed-tls", test)))]
+fn generate_self_signed_cert_and_key() -> Result<
+    (
+        rustls::pki_types::CertificateDer<'static>,
+        rustls::pki_types::PrivateKeyDer<'static>,
+    ),
+    crate::Error,
+> {
+    Err(self_signed_tls_disabled_error())
+}
+
 /// Generate a self-signed TLS certificate and build a [`rustls::ServerConfig`].
 ///
 /// Matches Go frp's `newRandomTLSKeyPair()` behavior: when no cert/key files
@@ -230,6 +249,7 @@ pub fn build_tls_acceptor_with_alpn(
 ///
 /// Uses ECDSA P-256 (ring backend) — Go frp uses RSA 2048 but the algorithm
 /// difference is irrelevant for TLS compatibility.
+#[cfg(any(feature = "self-signed-tls", test))]
 fn generate_self_signed_cert_and_key() -> Result<
     (
         rustls::pki_types::CertificateDer<'static>,
@@ -1263,6 +1283,26 @@ mod tests {
         assert!(
             key_only.to_string().contains("both cert_file and key_file"),
             "unexpected error: {key_only}"
+        );
+    }
+
+    #[test]
+    fn test_build_tls_acceptor_or_generate_self_signed_and_disabled_error() {
+        let acceptor = build_tls_acceptor_or_generate("", "", None);
+        assert!(
+            acceptor.is_ok(),
+            "empty cert/key must auto-generate self-signed acceptor when self-signed-tls / cfg(test) is active"
+        );
+        let disabled_err = self_signed_tls_disabled_error();
+        assert!(
+            matches!(disabled_err, crate::Error::Transport(TransportError::Other(_))),
+            "disabled fallback must produce Error::Transport(TransportError::Other), got: {disabled_err:?}"
+        );
+        assert!(
+            disabled_err.to_string().contains(
+                "self-signed TLS certificate generation is not enabled in this build; configure cert_file and key_file"
+            ),
+            "unexpected fallback error message: {disabled_err}"
         );
     }
 

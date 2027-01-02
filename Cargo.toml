@@ -51,11 +51,11 @@ serde_json = "1"
 # frp-core suite.
 yaml-rust2 = { version = "0.13", default-features = false }
 bpaf = "0.9"
-toml = "1.1"
+toml = { version = "1.1", default-features = false, features = ["std", "serde", "parse"] }
 anyhow = { version = "1", default-features = false, features = ["std"] }
 tracing = "0.1"
 thiserror = "2"
-tracing-subscriber = { version = "0.3", features = ["json"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "smallvec", "ansi", "json", "registry"] }
 tracing-appender = "0.2"
 md-5 = { version = "0.11", default-features = false }
 aes = "0.9"
@@ -113,7 +113,7 @@ crossbeam-queue = "0.3"
 # one global read lock. DashMap shards the map across per-bucket locks.
 # Binary impact: ~+50KB.
 dashmap = "6"
-quinn = "0.11"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "platform-verifier"] }
 
 frp-vnet = { path = "frp-vnet" }
 

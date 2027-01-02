@@ -53,7 +53,7 @@ rand.workspace = true
 # with this feature and `web_server.port > 0` configured.
 default = ["tls", "kcp", "quic", "websocket", "oidc", "compression", "chacha20", "tcp-mux", "http2http", "client-plugins"]
 client-plugins = ["tokio/fs"]
-admin = ["dep:axum", "frp-core/admin-auth", "dep:toml", "tokio/fs"]
+admin = ["dep:axum", "frp-core/admin-auth", "dep:toml", "toml/display", "tokio/fs"]
 tls = ["frp-core/tls", "dep:rustls", "dep:tokio-rustls"]
 # HTTP/2 (h2) support for the https2http/https2https plugins (enableHTTP2
 # path). Implies `tls` — h2 only makes sense on a TLS listener. Kept out of

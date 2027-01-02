@@ -290,7 +290,7 @@ impl Service {
                 // entry (removed_control_id), but this sweep's
                 // remove_if deleted that entry first, so the
                 // generation guard fails there and remove_user is
-                // skipped — the plugin `users` map (frp-server/src/plugin/http.rs:129-133,
+                // skipped — the plugin `users` map (frp-server/src/plugin/http.rs:143-147,
                 // "bounded by live controls") would otherwise grow by
                 // one entry per control that exited without a clean
                 // unregister: exactly the path this reaper exists

@@ -1163,7 +1163,7 @@ async fn handle_head_not_allowed() -> StatusCode {
 ///    honoured only when auth is set.
 /// 3. A *blanket* switch of `apply_admin_auth` to `route_layer` is out of scope:
 ///    the helper is shared (`frp-core/src/admin_auth.rs:36`), called from this
-///    file and from `frp-server/src/dashboard.rs:3071/3084/3108`, so it would
+///    file and from `frp-server/src/dashboard.rs:3061/3074/3098`, so it would
 ///    change the frps dashboard too. C is admin-local and leaves the helper and
 ///    the dashboard alone.
 ///

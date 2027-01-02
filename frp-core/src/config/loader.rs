@@ -595,7 +595,7 @@ pub const WEB_SERVER_TLS_ENABLE_INERT_WARNING_NO_TLS: &str = "web_server.tls.ena
 ///
 /// **Two variants, selected by the `tls` feature**, because the certificate
 /// clauses are false in a build with no TLS: `frp-server`'s whole acceptor block
-/// is `#[cfg(feature = "tls")]` (`frp-server/src/service.rs:747`) while this
+/// is `#[cfg(feature = "tls")]` (`frp-server/src/service.rs:749`) while this
 /// warning is not, and `release.yml` ships `frps-micro` / `frps-tiny` (tiny keeps
 /// `tls`; **micro does not**). Measured on a real `frps-micro`
 /// (`/tmp/tls-warn-probe/run-micro.sh`): `tls_enable = true` + only
@@ -624,8 +624,8 @@ pub const WEB_SERVER_TLS_ENABLE_INERT_WARNING_NO_TLS: &str = "web_server.tls.ena
 /// "tls" (command-line)` → `frp-client feature "tls"`); the same command with
 /// `-i frp-server` shows frp-server's only branch as `frps feature "micro"
 /// (command-line)`, with no `tls` feature. That binary gates the acceptor off
-/// (`frp-server/src/service.rs:747` is `#[cfg(feature = "tls")]`, with the
-/// no-acceptor branch at `:779`), so this variant's certificate clauses would
+/// (`frp-server/src/service.rs:749` is `#[cfg(feature = "tls")]`, with the
+/// no-acceptor branch at `:781`), so this variant's certificate clauses would
 /// describe a path it cannot take. Every shipped release lane isolates `-p frps`/`-p frpc`
 /// (`.github/workflows/release.yml:114/117/124/127/180/185/237/242`) while CI checks the
 /// workspace `tiny`/`micro` graph (`.github/workflows/ci.yml:4469`/
