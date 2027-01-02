@@ -48,7 +48,7 @@ static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 /// patch). At most one `Vec` per in-flight data frame is retained: ~1 MiB per
 /// connection at frp-rs' 64 KiB default split, ~1 MiB at its 64 KiB cap.
 /// The pool is a cache only — a full pool just allocates fresh.
-const BODY_POOL_CAP: usize = 16;
+pub(crate) const BODY_POOL_CAP: usize = 16;
 
 /// frp-rs patch: cap of the per-stream RST queue (bounded FIFO). A cap-hit
 /// SYN queues a 12-byte RST; at cap the OLDEST pending RST is dropped — a
@@ -123,13 +123,14 @@ impl<T: AsyncRead + Unpin> Connection<T> {
         cfg: Config,
         mode: Mode,
     ) -> Self {
+        let body_pool_cap = cfg.body_pool_cap().max(1);
         Self {
             inner: ConnectionState::Active(Active::new(
                 read,
                 Box::new(write),
                 cfg,
                 mode,
-                Arc::new(ArrayQueue::new(BODY_POOL_CAP)),
+                Arc::new(ArrayQueue::new(body_pool_cap)),
             )),
         }
     }
@@ -288,6 +289,17 @@ impl<T: AsyncRead + Unpin> Connection<T> {
     }
 }
 
+impl<T> Connection<T> {
+    /// Current number of recycled body buffers held by this connection's pool.
+    #[doc(hidden)]
+    pub fn body_pool_len(&self) -> usize {
+        match &self.inner {
+            ConnectionState::Active(active) => active.body_pool.len(),
+            _ => 0,
+        }
+    }
+}
+
 impl<T> Drop for Connection<T> {
     fn drop(&mut self) {
         match &mut self.inner {
@@ -398,6 +410,13 @@ struct Active<T> {
     /// True while a `Pong`/`GoAway` reply moved out of `pending_read_frame` is
     /// still mid-write inside `writer`, preserving the per-ping read gate.
     reply_in_flight: bool,
+    /// frp-rs patch: whether at least one non-empty `Tag::Data` frame has been
+    /// sent or received since the last outbound keepalive `Ping`.
+    data_io_since_ping: bool,
+    /// frp-rs patch: consecutive outbound keepalive `Ping` ticks with zero
+    /// payload `Tag::Data` I/O (`2` trims `body_pool` to `<= 1`; `>= 3` drains
+    /// `body_pool` completely).
+    quiet_ping_ticks: u8,
 
     rtt: rtt::Rtt,
 
@@ -493,6 +512,8 @@ impl<T: AsyncRead + Unpin> Active<T> {
             outbound_unacked: 0,
             writer_needs_flush: false,
             reply_in_flight: false,
+            data_io_since_ping: false,
+            quiet_ping_ticks: 0,
         }
     }
 
@@ -629,6 +650,18 @@ impl<T: AsyncRead + Unpin> Active<T> {
             let mut polled_receivers = false;
 
             if let Some(frame) = self.rtt.next_ping() {
+                if !std::mem::replace(&mut self.data_io_since_ping, false) {
+                    self.quiet_ping_ticks = self.quiet_ping_ticks.saturating_add(1);
+                    if self.quiet_ping_ticks == 2 {
+                        while self.body_pool.len() > 1 {
+                            let _ = self.body_pool.pop();
+                        }
+                    } else if self.quiet_ping_ticks >= 3 {
+                        while self.body_pool.pop().is_some() {}
+                    }
+                } else {
+                    self.quiet_ping_ticks = 0;
+                }
                 self.writer_needs_flush = true;
                 match self.writer.poll_send_frame(cx, frame.into()) {
                     Poll::Ready(Ok(())) => sent += 1,
@@ -665,7 +698,12 @@ impl<T: AsyncRead + Unpin> Active<T> {
                             frame.header().stream_id(),
                             frame.header()
                         );
-                        Some(frame.into())
+                        let frame: Frame<()> = frame.into();
+                        if frame.header().tag() == Tag::Data && frame.header().len().val() > 0 {
+                            self.data_io_since_ping = true;
+                            self.quiet_ping_ticks = 0;
+                        }
+                        Some(frame)
                     }
                     Poll::Ready(Some((id, Some(StreamCommand::CloseStream { ack })))) => {
                         log::trace!("{}/{}: sending close", self.id, id);
@@ -810,6 +848,11 @@ impl<T: AsyncRead + Unpin> Active<T> {
     /// if one was opened by the remote.
     fn on_frame(&mut self, frame: Frame<()>) -> Result<Action> {
         log::trace!("{}: received: {}", self.id, frame.header());
+
+        if frame.header().tag() == Tag::Data && frame.header().len().val() > 0 {
+            self.data_io_since_ping = true;
+            self.quiet_ping_ticks = 0;
+        }
 
         if frame.header().flags().contains(header::ACK)
             && matches!(frame.header().tag(), Tag::Data | Tag::WindowUpdate)

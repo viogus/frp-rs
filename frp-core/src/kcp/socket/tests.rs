@@ -610,3 +610,75 @@ async fn the_driver_reaps_a_silent_peer_and_keeps_an_answering_one() {
     driver.abort();
     answer_task.abort();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn reclaim_idle_pools_and_maps_drains_after_30s_and_shrinks_oversized_empty_maps() {
+    let local = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let config = KcpConfig {
+        sender_thread: false,
+        ..KcpConfig::default()
+    };
+    let (mut driver, _handle, _accept_rx) = KcpSocket::new(Arc::new(local), config);
+
+    for _ in 0..4 {
+        chunk_pool_push(&driver.chunk_pool, Vec::with_capacity(64 * 1024));
+    }
+    for _ in 0..8 {
+        chunk_pool_push(
+            &driver.datagram_pool,
+            Vec::with_capacity(DRIVER_RECV_BUF_SIZE),
+        );
+    }
+    assert_eq!(driver.chunk_pool.len(), 4);
+    assert_eq!(driver.datagram_pool.len(), 8);
+
+    driver.sessions.reserve(256);
+    driver.conv_index.reserve(256);
+    driver.peer_addr_index.reserve(256);
+    driver.session_created_at.reserve(256);
+    driver.ip_session_create_log.reserve(256);
+    assert!(driver.sessions.capacity() > 64);
+    assert!(driver.conv_index.capacity() > 64);
+    assert!(driver.peer_addr_index.capacity() > 64);
+    assert!(driver.session_created_at.capacity() > 64);
+    assert!(driver.ip_session_create_log.capacity() > 64);
+
+    // At 29_999 ms (< 30_000 ms), pools stay warm while oversized empty maps shrink.
+    driver.reclaim_idle_pools_and_maps(29_999);
+    assert_eq!(driver.chunk_pool.len(), 4);
+    assert_eq!(driver.datagram_pool.len(), 8);
+    assert!(driver.sessions.capacity() <= 64);
+    assert!(driver.conv_index.capacity() <= 64);
+    assert!(driver.peer_addr_index.capacity() <= 64);
+    assert!(driver.session_created_at.capacity() <= 64);
+    assert!(driver.ip_session_create_log.capacity() <= 64);
+
+    // At 30_000 ms (>= 30_000 ms) with no pending UDP or unacked KCP segments,
+    // both pools drain completely.
+    driver.reclaim_idle_pools_and_maps(30_000);
+    assert!(driver.chunk_pool.is_empty());
+    assert!(driver.datagram_pool.is_empty());
+
+    // Activity timestamp update resets the 30s window, and pending_udp blocks draining.
+    chunk_pool_push(&driver.chunk_pool, Vec::with_capacity(64 * 1024));
+    chunk_pool_push(
+        &driver.datagram_pool,
+        Vec::with_capacity(DRIVER_RECV_BUF_SIZE),
+    );
+    driver.last_activity_ms = 10_000;
+    driver.reclaim_idle_pools_and_maps(39_999);
+    assert!(!driver.chunk_pool.is_empty());
+    assert!(!driver.datagram_pool.is_empty());
+
+    driver
+        .pending_udp
+        .push_back(("127.0.0.1:9999".parse().unwrap(), vec![1u8; 32]));
+    driver.reclaim_idle_pools_and_maps(40_000);
+    assert!(!driver.chunk_pool.is_empty());
+    assert!(!driver.datagram_pool.is_empty());
+
+    driver.pending_udp.clear();
+    driver.reclaim_idle_pools_and_maps(40_000);
+    assert!(driver.chunk_pool.is_empty());
+    assert!(driver.datagram_pool.is_empty());
+}
