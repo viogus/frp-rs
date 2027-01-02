@@ -2153,14 +2153,14 @@ fn plain_path_picks_the_fast_relay_only_when_every_term_holds() {
         plain_path(false, false, false, true, false, false, false),
         PlainPath::FastRelay
     );
+    assert_eq!(
+        plain_path(false, false, false, false, false, false, false),
+        PlainPath::FastRelayPreRead
+    );
     for (name, a) in [
         (
             "compression on",
             (false, false, true, true, false, false, false),
-        ),
-        (
-            "pre-read bytes",
-            (false, false, false, false, false, false, false),
         ),
         (
             "header injector",
@@ -2876,4 +2876,154 @@ async fn mixed_sudp_bridge_sub_5s_pings_flush_due_traffic_without_starvation() {
 
     cancel.cancel();
     bridge.await.unwrap();
+}
+
+#[tokio::test]
+async fn pre_read_non_injector_plain_tcp_uses_fast_relay_and_credits_metrics() {
+    use tokio::io::AsyncWriteExt;
+
+    // 1. Decision table assertions for non-empty pre_read (`pre_read_is_empty = false`).
+    assert_eq!(
+        plain_path(false, false, false, false, false, false, false),
+        PlainPath::FastRelayPreRead,
+        "non-empty pre_read without injector/compression/limiter/visitor-wrapping must select FastRelayPreRead"
+    );
+    assert_eq!(
+        plain_path(false, false, false, false, true, false, false),
+        PlainPath::Slow,
+        "has_header_injector == true must stay on PlainPath::Slow"
+    );
+    assert_eq!(
+        plain_path(true, false, false, false, false, false, false),
+        PlainPath::PooledXttpFallback,
+        "xctp_visitor_fallback == true must stay on PlainPath::PooledXttpFallback"
+    );
+    assert_eq!(
+        plain_path(false, true, false, false, false, false, false),
+        PlainPath::RateLimited,
+        "bw_limited == true must stay on PlainPath::RateLimited"
+    );
+    for (label, flags) in [
+        ("comp_key", (false, false, true, false, false, false, false)),
+        (
+            "visitor_encrypted",
+            (false, false, false, false, false, true, false),
+        ),
+        (
+            "visitor_comp",
+            (false, false, false, false, false, false, true),
+        ),
+    ] {
+        assert_eq!(
+            plain_path(flags.0, flags.1, flags.2, flags.3, flags.4, flags.5, flags.6),
+            PlainPath::Slow,
+            "{label} with non-empty pre_read must stay on PlainPath::Slow"
+        );
+    }
+
+    // 2. End-to-end TCP bridge with `bridge_pre_read = b"TLS-CLIENT-HELLO"` on a
+    //    non-injector proxy (`https`): delivers `bridge_pre_read` + streaming
+    //    payload in order and credits `bridge_pre_read.len()` to `metrics`.
+    let state = crate::control::proxy_ops::unregister_generation_tests::test_state();
+    let (mut user_peer, user_srv) = tcp_pair().await;
+    let (mut work_peer, work_srv) = tcp_pair().await;
+
+    let pre_read = b"TLS-CLIENT-HELLO".to_vec();
+    let pre_read_len = pre_read.len();
+    let metrics = Arc::new(frp_core::metrics::ProxyMetrics::new(
+        "https-fast-preread".into(),
+    ));
+    let info = Arc::new(
+        crate::control::proxy_ops::unregister_generation_tests::proxy_info(
+            "https-fast-preread",
+            "https",
+            "run-1",
+            None,
+            1,
+        ),
+    );
+    let req = PendingRequest {
+        proxy_name: "https-fast-preread".into(),
+        user_conn: IoStream::Tcp(user_srv),
+        pre_read: pre_read.clone(),
+        use_encryption: false,
+        use_compression: false,
+        visitor_use_encryption: false,
+        visitor_use_compression: false,
+        visitor_v2: false,
+        visitor_udp_packet_codec: String::new(),
+        created_at: tokio::time::Instant::now(),
+        user_conn_permit: None,
+        proxy_info: Some(info.clone()),
+        request_is_connect: false,
+        retry_count: 0,
+    };
+
+    let bridge = tokio::spawn(run_work_bridge(
+        IoStream::Tcp(work_srv),
+        req,
+        Some(info),
+        [0u8; 16],
+        metrics.clone(),
+        None,
+        state,
+        false,
+    ));
+
+    // Before user_peer sends any post-handshake bytes, work_peer must immediately
+    // receive `bridge_pre_read` (proving write + flush before relay_plain_fast)
+    // and metrics must credit `bridge_pre_read.len()`.
+    let mut got_pre = vec![0u8; pre_read_len];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        work_peer.read_exact(&mut got_pre),
+    )
+    .await
+    .expect("work_peer must receive flushed bridge_pre_read before further client writes")
+    .unwrap();
+    assert_eq!(got_pre, pre_read);
+
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        metrics.bytes_in(),
+        pre_read_len as u64,
+        "bridge_pre_read.len() must be credited to inbound metrics immediately"
+    );
+
+    // Stream bidirectional payload after pre_read and verify exact byte order and metrics.
+    let stream_req = vec![0x4du8; 64 * 1024];
+    let stream_resp = vec![0xd4u8; 32 * 1024];
+    user_peer.write_all(&stream_req).await.unwrap();
+    work_peer.write_all(&stream_resp).await.unwrap();
+
+    let mut got_req = vec![0u8; stream_req.len()];
+    work_peer.read_exact(&mut got_req).await.unwrap();
+    assert_eq!(got_req, stream_req);
+
+    let mut got_resp = vec![0u8; stream_resp.len()];
+    user_peer.read_exact(&mut got_resp).await.unwrap();
+    assert_eq!(got_resp, stream_resp);
+
+    user_peer.shutdown().await.unwrap();
+    work_peer.shutdown().await.unwrap();
+    drop(user_peer);
+    drop(work_peer);
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), bridge)
+        .await
+        .expect("fast-relay pre-read bridge must exit cleanly")
+        .unwrap();
+
+    assert_eq!(
+        metrics.bytes_in(),
+        (pre_read_len + stream_req.len()) as u64,
+        "inbound metrics must equal pre_read.len() + streamed request bytes"
+    );
+    assert_eq!(
+        metrics.bytes_out(),
+        stream_resp.len() as u64,
+        "outbound metrics must equal streamed response bytes"
+    );
 }

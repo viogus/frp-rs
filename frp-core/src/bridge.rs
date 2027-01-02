@@ -15,6 +15,10 @@ use crate::transport::IoStream;
 /// one write per frame.
 const MAX_WORK_TO_USER_BATCH: usize = 256 * 1024;
 
+/// Upper bound (256 KiB) of unflushed output bytes coalesced across
+/// back-to-back synchronously-ready reads when no bandwidth limiter is active.
+const MAX_COALESCE_BYTES: usize = 256 * 1024;
+
 /// Batch threshold (1 MiB) before flushing per-direction bridge byte counters to
 /// `ProxyMetrics`. Unflushed bytes also flush every
 /// [`crate::metrics::METRICS_FLUSH_INTERVAL_SECS`] (coarse monotonic clock),
@@ -275,6 +279,17 @@ impl<W: AsyncWrite + Unpin> WorkWriter<W> {
 /// first. If `had_pre_read` is true, the writer is NOT shut down at the end
 /// so the work→user direction can still receive the backend response.
 async fn bridge_user_to_work<W: AsyncWrite + Unpin>(
+    user_r: impl AsyncReadExt + Unpin,
+    writer: WorkWriter<W>,
+    use_compression: bool,
+    pre_read: Vec<u8>,
+    limiter: Option<&SharedBandwidthLimiter>,
+    metrics: Option<Arc<crate::metrics::ProxyMetrics>>,
+) {
+    bridge_user_to_work_inner(user_r, writer, use_compression, pre_read, limiter, metrics).await;
+}
+
+async fn bridge_user_to_work_inner<W: AsyncWrite + Unpin>(
     mut user_r: impl AsyncReadExt + Unpin,
     mut writer: WorkWriter<W>,
     use_compression: bool,
@@ -357,15 +372,19 @@ async fn bridge_user_to_work<W: AsyncWrite + Unpin>(
         }
     }
 
-    // Flush every read, in both the compressed and plaintext paths (mirroring
-    // bridge_work_to_user's unconditional tail flush). Raw TCP under
-    // TCP_NODELAY sees no change (flush is a no-op there), but on a buffered
-    // transport (TLS/WS/yamux) a flush gated on `n < cap` stranded an
-    // exact-size burst (n == cap): the bytes sat in the buffered writer until
-    // more data or EOF happened to arrive — a deadlock for a request whose
-    // size lands exactly on the read buffer boundary.
+    // Coalesce flushes up to MAX_COALESCE_BYTES across back-to-back
+    // synchronously-ready reads when unthrottled (`limiter.is_none()`).
+    // If no further bytes are immediately ready (`Poll::Pending`), or on EOF /
+    // read error, flush immediately before parking on the real task waker so an
+    // exact-buffer-sized request (`n == cap`) never stalls in a buffered writer.
+    let mut unflushed_bytes: usize = 0;
+    let mut prefetched_read: Option<io::Result<usize>> = None;
     loop {
-        let n = match read_pooled_flushing(&mut user_r, &mut buf, &mut in_counter).await {
+        let read_res = match prefetched_read.take() {
+            Some(res) => res,
+            None => read_pooled_flushing(&mut user_r, &mut buf, &mut in_counter).await,
+        };
+        let n = match read_res {
             Ok(0) => {
                 in_counter.flush();
                 break;
@@ -386,7 +405,7 @@ async fn bridge_user_to_work<W: AsyncWrite + Unpin>(
             }
         };
 
-        if use_compression {
+        let written_bytes = if use_compression {
             if n <= 4096 {
                 small_chunk_streak = small_chunk_streak.saturating_add(1);
             } else {
@@ -409,10 +428,14 @@ async fn bridge_user_to_work<W: AsyncWrite + Unpin>(
             let payload = &buf.as_ref().expect("populated on Ready(Ok)").raw_buf()[..n];
             if compress_chunk_into(&mut compressor, payload, true, &mut comp_buf).is_none() {
                 tracing::warn!("bridge user_to_work: compression failed");
+                if unflushed_bytes > 0 {
+                    let _ = writer.flush_bridge().await;
+                }
                 break;
             }
+            let compressed_len = comp_buf.len();
             if let Some(lim) = limiter {
-                BandwidthLimiter::consume_shared(lim, comp_buf.len()).await;
+                BandwidthLimiter::consume_shared(lim, compressed_len).await;
             }
             if let Err(e) = writer.write_bridge_all(&mut comp_buf).await {
                 tracing::debug!(error = %e, "bridge user_to_work: write error (compressed)");
@@ -422,12 +445,8 @@ async fn bridge_user_to_work<W: AsyncWrite + Unpin>(
             if small_chunk_streak >= 16 && comp_buf.capacity() > 8192 {
                 comp_buf.shrink_to(4096);
             }
-            // Flush unconditionally — see the note above the loop.
-            if let Err(e) = writer.flush_bridge().await {
-                tracing::debug!(error = %e, "bridge user_to_work: flush error");
-                break;
-            }
             in_counter.add(n as u64);
+            compressed_len
         } else {
             let slice = &mut buf.as_mut().expect("populated on Ready(Ok)").as_mut_slice()[..n];
             if let Some(lim) = limiter {
@@ -449,10 +468,53 @@ async fn bridge_user_to_work<W: AsyncWrite + Unpin>(
                 tracing::debug!(error = %e, "bridge user_to_work: write error");
                 break;
             }
-            // Flush unconditionally — see the note above the loop.
+            n
+        };
+
+        if limiter.is_some() {
             if let Err(e) = writer.flush_bridge().await {
                 tracing::debug!(error = %e, "bridge user_to_work: flush error");
                 break;
+            }
+        } else {
+            unflushed_bytes = unflushed_bytes.saturating_add(written_bytes);
+            if unflushed_bytes >= MAX_COALESCE_BYTES {
+                if let Err(e) = writer.flush_bridge().await {
+                    tracing::debug!(error = %e, "bridge user_to_work: flush error");
+                    break;
+                }
+                unflushed_bytes = 0;
+            } else if unflushed_bytes > 0 {
+                match try_read_pooled_ready(&mut user_r, &mut buf) {
+                    std::task::Poll::Ready(Ok(next_n)) if next_n > 0 => {
+                        prefetched_read = Some(Ok(next_n));
+                    }
+                    std::task::Poll::Pending => {
+                        if let Err(e) = writer.flush_bridge().await {
+                            tracing::debug!(error = %e, "bridge user_to_work: flush error");
+                            break;
+                        }
+                        unflushed_bytes = 0;
+                    }
+                    std::task::Poll::Ready(Ok(0)) => {
+                        if let Err(e) = writer.flush_bridge().await {
+                            tracing::debug!(error = %e, "bridge user_to_work: flush error");
+                            break;
+                        }
+                        unflushed_bytes = 0;
+                        prefetched_read = Some(Ok(0));
+                    }
+                    std::task::Poll::Ready(Ok(_)) => unreachable!(),
+                    std::task::Poll::Ready(Err(e)) => {
+                        if let Err(fe) = writer.flush_bridge().await {
+                            tracing::debug!(error = %fe, "bridge user_to_work: flush error");
+                            break;
+                        }
+                        unflushed_bytes = 0;
+                        in_counter.flush();
+                        prefetched_read = Some(Err(e));
+                    }
+                }
             }
         }
     }
@@ -608,6 +670,8 @@ async fn bridge_work_to_user_inner(
     let mut small_wire_streak: u8 = 0;
     let mut small_output_streak: u8 = 0;
     let mut out_counter = BatchedMetricCounter::new(metrics.as_ref(), false);
+    let mut unflushed_bytes: usize = 0;
+    let mut prefetched_read: Option<io::Result<usize>> = None;
     // Gateway error heads (404/504 below) are safe to write only while no
     // FINAL response head has reached the user — Go's vhost ErrorHandler
     // runs solely on a RoundTrip failure and a mid-body error merely aborts
@@ -623,7 +687,10 @@ async fn bridge_work_to_user_inner(
     // legs (no injector) produce none of the three error kinds below — raw
     // sockets error ConnectionReset-class and their clean close is Ok(0).
     'read_loop: loop {
-        let read_res = read_pooled_flushing(&mut work_r, &mut buf, &mut out_counter).await;
+        let read_res = match prefetched_read.take() {
+            Some(res) => res,
+            None => read_pooled_flushing(&mut work_r, &mut buf, &mut out_counter).await,
+        };
         let n = match read_res {
             // Clean EOF. After a complete head — or on any leg without an
             // injector — this is normal end-of-stream (backend closed) and
@@ -762,13 +829,13 @@ async fn bridge_work_to_user_inner(
                         break 'read_loop;
                     }
                     batch_buf.clear();
+                    unflushed_bytes = 0;
                 }
             } else {
-                // Plaintext passthrough: write immediately and ALWAYS flush.
-                // The flush is a no-op on a raw TcpStream; on a buffered
-                // transport (yamux/WS-wrapped user side) it is what pushes the
-                // bytes out — a flush gated on `n < cap` stranded an exact-size
-                // burst (n == cap) until more data happened to arrive.
+                // Plaintext passthrough: write immediately and coalesce flushes up
+                // to MAX_COALESCE_BYTES across back-to-back ready reads when
+                // unthrottled (`limiter.is_none()`), flushing immediately once
+                // the reader returns `Poll::Pending`, EOF, or an error.
                 let plaintext = compressed_input;
                 decoded_total = plaintext.len();
                 if let Some(lim) = limiter {
@@ -778,28 +845,32 @@ async fn bridge_work_to_user_inner(
                     tracing::debug!(error = %e, "bridge work_to_user: write error");
                     break 'read_loop;
                 }
-                if let Err(e) = user_w.flush().await {
-                    tracing::debug!(error = %e, "bridge work_to_user: flush error");
-                    break 'read_loop;
+                if limiter.is_some() {
+                    if let Err(e) = user_w.flush().await {
+                        tracing::debug!(error = %e, "bridge work_to_user: flush error");
+                        break 'read_loop;
+                    }
+                } else {
+                    unflushed_bytes = unflushed_bytes.saturating_add(plaintext.len());
                 }
                 break;
             }
         }
         if !batch_buf.is_empty() {
+            let batch_len = batch_buf.len();
             if let Err(e) = write_all_counting(&mut user_w, batch_buf, &mut out_counter).await {
                 tracing::debug!(error = %e, "bridge work_to_user: write error (batch)");
                 break 'read_loop;
             }
-            // Always flush, as in the plaintext arm: the mid-batch write
-            // above (>= MAX_WORK_TO_USER_BATCH) flushed itself, but the tail
-            // must not wait for more data — a flush gated on `n < cap`
-            // stranded an exact-size final batch in a buffered transport
-            // until the next burst (or EOF) happened to arrive.
-            if let Err(e) = user_w.flush().await {
-                tracing::debug!(error = %e, "bridge work_to_user: flush error (batch)");
-                break 'read_loop;
-            }
             batch_buf.clear();
+            if limiter.is_some() {
+                if let Err(e) = user_w.flush().await {
+                    tracing::debug!(error = %e, "bridge work_to_user: flush error (batch)");
+                    break 'read_loop;
+                }
+            } else {
+                unflushed_bytes = unflushed_bytes.saturating_add(batch_len);
+            }
         }
         if decoded_total > 0 {
             if decoded_total <= 4096 {
@@ -819,6 +890,47 @@ async fn bridge_work_to_user_inner(
             }
         } else if batch_buf.capacity() > cap * 2 {
             batch_buf.shrink_to(cap);
+        }
+
+        if limiter.is_none() {
+            if unflushed_bytes >= MAX_COALESCE_BYTES {
+                if let Err(e) = user_w.flush().await {
+                    tracing::debug!(error = %e, "bridge work_to_user: flush error");
+                    break 'read_loop;
+                }
+                unflushed_bytes = 0;
+            } else if unflushed_bytes > 0 {
+                match try_read_pooled_ready(&mut work_r, &mut buf) {
+                    std::task::Poll::Ready(Ok(next_n)) if next_n > 0 => {
+                        prefetched_read = Some(Ok(next_n));
+                    }
+                    std::task::Poll::Pending => {
+                        if let Err(e) = user_w.flush().await {
+                            tracing::debug!(error = %e, "bridge work_to_user: flush error");
+                            break 'read_loop;
+                        }
+                        unflushed_bytes = 0;
+                    }
+                    std::task::Poll::Ready(Ok(0)) => {
+                        if let Err(e) = user_w.flush().await {
+                            tracing::debug!(error = %e, "bridge work_to_user: flush error");
+                            break 'read_loop;
+                        }
+                        unflushed_bytes = 0;
+                        prefetched_read = Some(Ok(0));
+                    }
+                    std::task::Poll::Ready(Ok(_)) => unreachable!(),
+                    std::task::Poll::Ready(Err(e)) => {
+                        if let Err(fe) = user_w.flush().await {
+                            tracing::debug!(error = %fe, "bridge work_to_user: flush error");
+                            break 'read_loop;
+                        }
+                        unflushed_bytes = 0;
+                        out_counter.flush();
+                        prefetched_read = Some(Err(e));
+                    }
+                }
+            }
         }
     }
 
@@ -1498,6 +1610,35 @@ async fn write_all_counting<W: tokio::io::AsyncWrite + Unpin>(
         counter.add(w as u64);
     }
     Ok(written)
+}
+
+/// Non-blocking readiness probe using a noop waker. Caller MUST flush any
+/// pending output and re-enter [`read_pooled_flushing`] upon `Poll::Pending`
+/// so the real task waker is re-registered on `reader`.
+fn try_read_pooled_ready<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    guard_slot: &mut Option<PoolGuard>,
+) -> std::task::Poll<io::Result<usize>> {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let guard = guard_slot.get_or_insert_with(PoolGuard::acquire);
+    let mut rb = tokio::io::ReadBuf::new(guard.as_mut_slice());
+    match std::pin::Pin::new(reader).poll_read(&mut cx, &mut rb) {
+        std::task::Poll::Ready(Ok(())) => {
+            let n = rb.filled().len();
+            if n == 0 {
+                *guard_slot = None;
+            }
+            std::task::Poll::Ready(Ok(n))
+        }
+        std::task::Poll::Ready(Err(e)) => {
+            *guard_slot = None;
+            std::task::Poll::Ready(Err(e))
+        }
+        std::task::Poll::Pending => {
+            *guard_slot = None;
+            std::task::Poll::Pending
+        }
+    }
 }
 
 async fn read_pooled_flushing<R: tokio::io::AsyncRead + Unpin>(

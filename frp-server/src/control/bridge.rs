@@ -73,8 +73,13 @@ enum PlainPath {
     /// A bandwidth limit is configured.
     RateLimited,
     /// Compression off, no VHost pre-read, no header injector, no visitor-segment
-    /// wrapping: the only shape where `splice(2)` applies.
+    /// wrapping: the only shape where `splice(2)` applies directly.
     FastRelay,
+    /// Non-empty pre-read (e.g. VHost HTTPS SNI, TCPMux passthrough, or HTTP
+    /// CONNECT head) with no compression, no header injector, and no visitor
+    /// wrapping: write + flush `pre_read` first, credit inbound metrics, then
+    /// enter `relay_plain_fast`.
+    FastRelayPreRead,
     /// Everything else: split both sides, let the plain core (de)compress.
     Slow,
 }
@@ -92,13 +97,12 @@ fn plain_path(
         PlainPath::PooledXttpFallback
     } else if bw_limited {
         PlainPath::RateLimited
-    } else if !comp_key
-        && pre_read_is_empty
-        && !has_header_injector
-        && !visitor_encrypted
-        && !visitor_comp
-    {
-        PlainPath::FastRelay
+    } else if !comp_key && !has_header_injector && !visitor_encrypted && !visitor_comp {
+        if pre_read_is_empty {
+            PlainPath::FastRelay
+        } else {
+            PlainPath::FastRelayPreRead
+        }
     } else {
         PlainPath::Slow
     }
@@ -363,7 +367,7 @@ pub fn pooled_xtcp_fallback_bridges() -> u64 {
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 async fn run_work_bridge(
-    work_conn: IoStream,
+    mut work_conn: IoStream,
     req: PendingRequest,
     proxy_info: Option<Arc<crate::proxy::ProxyInfo>>,
     encryption_key: [u8; 16],
@@ -736,6 +740,19 @@ async fn run_work_bridge(
                 // wrapping already split it into wrapped halves). On Linux, try
                 // zero-copy splice for Tcp-to-Tcp; otherwise use
                 // copy_bidirectional.
+                relay_plain_fast(req.user_conn, work_conn, &metrics).await;
+            }
+            PlainPath::FastRelayPreRead => {
+                let pre_len = bridge_pre_read.len() as u64;
+                if let Err(e) = work_conn.write_all(&bridge_pre_read).await {
+                    debug!(error = %e, "fast-path pre_read write failed: {}", e);
+                    return;
+                }
+                if let Err(e) = work_conn.flush().await {
+                    debug!(error = %e, "fast-path pre_read flush failed: {}", e);
+                    return;
+                }
+                metrics.record_traffic(pre_len, 0);
                 relay_plain_fast(req.user_conn, work_conn, &metrics).await;
             }
             PlainPath::Slow => {

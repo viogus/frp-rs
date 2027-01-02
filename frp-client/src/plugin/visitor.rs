@@ -439,6 +439,23 @@ async fn handle_visitor_conn(
     }
 
     // 5. Bridge user_conn ↔ server_stream
+    let use_enc = use_encryption && !secret_key.is_empty();
+    if !use_enc && !use_compression && server_stream.try_tcp().is_some() {
+        let server_tcp = server_stream
+            .into_tcp()
+            .expect("try_tcp confirmed raw TCP above");
+        match frp_core::bridge::relay_tcp_fast(user_conn, server_tcp, None).await {
+            Ok((n1, n2)) => {
+                debug!(
+                    n1,
+                    n2, "visitor plugin: fast TCP bridge done ({n1}B→server, {n2}B→user)"
+                )
+            }
+            Err(e) => debug!(error = %e, "visitor plugin: fast TCP bridge closed: {}", e),
+        }
+        return Ok(());
+    }
+
     let (u_r, u_w) = user_conn.into_split();
     let (s_r, s_w) = match frp_core::transport::split_work_conn_halves(server_stream) {
         Ok(pair) => pair,
@@ -455,7 +472,6 @@ async fn handle_visitor_conn(
     // SnappyStream when the visitor declared use_encryption/use_compression,
     // so the plugin bridge must apply the same wrappers (snappy inner, CFB
     // outer) or the server would decrypt/decompress a plaintext stream.
-    let use_enc = use_encryption && !secret_key.is_empty();
     let enc_key = use_enc.then(|| frp_core::encryption::derive_key(secret_key));
     let s_r: BoxedReadHalf = if use_compression {
         let inner: BoxedReadHalf = if let Some(key) = enc_key {
