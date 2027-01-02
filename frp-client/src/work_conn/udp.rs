@@ -520,65 +520,116 @@ async fn run_udp_session(
     mut cancel_rx: tokio::sync::watch::Receiver<bool>,
     // Buffer-return channel pair: ret_tx rides along with each packet so the
     // writer can hand the content Vec back; ret_rx receives it for reuse as
-    // the next payload buffer (`buf` is the only recv target).
+    // the next payload buffer. Receive scratch itself is borrowed on demand
+    // from `frp_core::buffer_pool::PoolGuard` inside a synchronous `try_recv`
+    // block so idle UDP sessions hold zero packet buffers.
     ret_tx: mpsc::Sender<Vec<u8>>,
     mut ret_rx: mpsc::Receiver<Vec<u8>>,
 ) {
-    let mut buf = vec![0u8; udp_packet_size.max(1)];
+    const MAX_DATAGRAMS_PER_WAKE: usize = 16;
+    enum RecvOutcome {
+        WouldBlock,
+        Fatal(std::io::Error),
+        Ready(Vec<u8>),
+        WaitForSpare(Vec<u8>),
+    }
+
+    let window = udp_packet_size.max(1);
     let mut has_replied = false;
     let mut idle = tokio::time::interval(Duration::from_secs(1));
     idle.tick().await;
-    loop {
+    'session: loop {
         tokio::select! {
             biased;
             changed = cancel_rx.changed() => {
                 if changed.is_err() || *cancel_rx.borrow() { break; }
             }
-            res = socket.recv_from(&mut buf) => {
-                match res {
-                    Ok((n, _src)) => {
-                        if !has_replied {
-                            replied.store(true, Ordering::Release);
-                            has_replied = true;
-                        }
-                        // Refresh the shared liveness timestamp so inbound-heavy
-                        // remotes (rare/no replies) are not reaped. The
-                        // per-packet path is lock-free: one Relaxed atomic
-                        // store into the Arc shared with the session table —
-                        // no shard-lock acquire, no hash lookup.
-                        last_active.store(now_epoch_ms(), Ordering::Relaxed);
-                        // P1: reuse the buffer the writer returned for the
-                        // previous packet (try_recv — no spare is not an
-                        // error). `next_payload` decides and never rejects a
-                        // hand-back, so the bounded wait below is reached only
-                        // when the writer is genuinely one packet behind.
-                        let payload = match ret_rx.try_recv() {
-                            Ok(spare) => next_payload(Some(spare), &buf[..n], udp_packet_size),
-                            // No spare waiting: the writer returns a buffer
-                            // only after wire-encoding the packet that
-                            // carried it, so under a reply burst this miss is
-                            // a race with the writer — wait out a bounded
-                            // scheduling quantum for its return before paying
-                            // a fresh per-datagram alloc.
-                            _ => match tokio::time::timeout(UDP_SPARE_RETURN_WAIT, ret_rx.recv())
-                                .await
-                            {
-                                Ok(Some(spare)) => {
-                                    next_payload(Some(spare), &buf[..n], udp_packet_size)
-                                }
-                                // Fallback: allocate at the window, so the
-                                // buffer this datagram hands back is usable
-                                // through the fast path next time.
-                                _ => next_payload(None, &buf[..n], udp_packet_size),
-                            },
-                        };
-                        if tx.send((remote, payload, ret_tx.clone())).await.is_err() {
-                            break;
-                        }
+            res = socket.readable() => {
+                if let Err(e) = res {
+                    debug!(remote = %remote, error = %e, "UDP session readable error");
+                    break;
+                }
+                for _ in 0..MAX_DATAGRAMS_PER_WAKE {
+                    if *cancel_rx.borrow() {
+                        break 'session;
                     }
-                    Err(e) => {
-                        debug!(remote = %remote, error = %e, "UDP session recv error");
-                        break;
+                    // Strictly synchronous receive block: `PoolGuard` is
+                    // dropped before leaving this expression and never held
+                    // across any `.await`.
+                    let outcome = {
+                        if *frp_core::buffer_pool::BUFFER_SIZE >= window {
+                            let mut guard = frp_core::buffer_pool::PoolGuard::acquire();
+                            match socket.try_recv_from(&mut guard.as_mut_slice()[..window]) {
+                                Ok((n, _src)) => {
+                                    let recv_slice = &guard.raw_buf()[..n];
+                                    match ret_rx.try_recv() {
+                                        Ok(spare) => RecvOutcome::Ready(next_payload(
+                                            Some(spare),
+                                            recv_slice,
+                                            udp_packet_size,
+                                        )),
+                                        Err(_) => RecvOutcome::WaitForSpare(recv_slice.to_vec()),
+                                    }
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                    RecvOutcome::WouldBlock
+                                }
+                                Err(e) => RecvOutcome::Fatal(e),
+                            }
+                        } else {
+                            let mut tmp = vec![0u8; window];
+                            match socket.try_recv_from(&mut tmp) {
+                                Ok((n, _src)) => {
+                                    let recv_slice = &tmp[..n];
+                                    match ret_rx.try_recv() {
+                                        Ok(spare) => RecvOutcome::Ready(next_payload(
+                                            Some(spare),
+                                            recv_slice,
+                                            udp_packet_size,
+                                        )),
+                                        Err(_) => RecvOutcome::WaitForSpare(recv_slice.to_vec()),
+                                    }
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                    RecvOutcome::WouldBlock
+                                }
+                                Err(e) => RecvOutcome::Fatal(e),
+                            }
+                        }
+                    };
+
+                    let payload = match outcome {
+                        RecvOutcome::WouldBlock => break,
+                        RecvOutcome::Fatal(e) => {
+                            debug!(remote = %remote, error = %e, "UDP session recv error");
+                            break 'session;
+                        }
+                        RecvOutcome::Ready(payload) => payload,
+                        RecvOutcome::WaitForSpare(small_copy) => {
+                            // No spare waiting: `PoolGuard` has already been
+                            // dropped above, so wait out at most one bounded
+                            // scheduling quantum for the writer's hand-back.
+                            match tokio::time::timeout(UDP_SPARE_RETURN_WAIT, ret_rx.recv()).await {
+                                Ok(Some(spare)) => {
+                                    next_payload(Some(spare), &small_copy, udp_packet_size)
+                                }
+                                _ => next_payload(None, &small_copy, udp_packet_size),
+                            }
+                        }
+                    };
+
+                    if !has_replied {
+                        replied.store(true, Ordering::Release);
+                        has_replied = true;
+                    }
+                    // Refresh the shared liveness timestamp so inbound-heavy
+                    // remotes (rare/no replies) are not reaped. The
+                    // per-packet path is lock-free: one Relaxed atomic
+                    // store into the Arc shared with the session table —
+                    // no shard-lock acquire, no hash lookup.
+                    last_active.store(now_epoch_ms(), Ordering::Relaxed);
+                    if tx.send((remote, payload, ret_tx.clone())).await.is_err() {
+                        break 'session;
                     }
                 }
             }
@@ -588,6 +639,9 @@ async fn run_udp_session(
                 // remote packets and by us on local replies — read it directly
                 // without locking the shard every second.
                 let idle_for = now_epoch_ms().saturating_sub(last_active.load(Ordering::Relaxed));
+                if idle_for >= 5_000 {
+                    while ret_rx.try_recv().is_ok() {}
+                }
                 if idle_for > UDP_SESSION_IDLE_TIMEOUT_MS {
                     debug!(remote = %remote, "UDP session idle for >30s, closing");
                     break;
@@ -1672,5 +1726,149 @@ mod tests {
         );
         assert!(sessions.contains(&addr_c));
         wait_for_socket_closed(&weak_b, bound_b).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn udp_session_relays_oversized_datagram_and_drains_idle_spare_buffers() {
+        use super::*;
+
+        let jumbo_window = (*frp_core::buffer_pool::BUFFER_SIZE).max(65_536) + 4_464;
+        assert!(jumbo_window > *frp_core::buffer_pool::BUFFER_SIZE);
+
+        let backend = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = backend.local_addr().unwrap();
+        let session_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        session_sock.connect(local_addr).await.unwrap();
+        let bound_addr = session_sock.local_addr().unwrap();
+        let sock = Arc::new(session_sock);
+
+        let sessions = Arc::new(UdpSessionTable::new());
+        let (write_tx, mut write_rx) = mpsc::channel::<UdpReplyItem>(32);
+        let session_alive = Arc::new(AtomicBool::new(true));
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let replied = Arc::new(AtomicBool::new(false));
+        let last_active = Arc::new(AtomicU64::new(now_epoch_ms()));
+        let (ret_tx, ret_rx) = mpsc::channel::<Vec<u8>>(8);
+        let remote: SocketAddr = "203.0.113.40:4001".parse().unwrap();
+
+        let task = tokio::spawn(run_udp_session(
+            sock.clone(),
+            remote,
+            1,
+            replied.clone(),
+            write_tx.clone(),
+            session_alive.clone(),
+            jumbo_window,
+            sessions.clone(),
+            last_active.clone(),
+            cancel_rx.clone(),
+            ret_tx.clone(),
+            ret_rx,
+        ));
+
+        // Send the largest loopback datagram the host kernel permits (60 KiB on
+        // Linux; 8 KiB fallback on macOS where net.inet.udp.maxdgram=9216) while
+        // `udp_packet_size = jumbo_window` (> BUFFER_SIZE) forces the fallback
+        // receive buffer path without truncation.
+        let large_candidate: Vec<u8> = (0..60_000usize).map(|i| (i % 251) as u8).collect();
+        let sent_payload = match backend.send_to(&large_candidate, bound_addr).await {
+            Ok(n) if n == large_candidate.len() => large_candidate,
+            _ => {
+                let fallback: Vec<u8> = (0..8_192usize).map(|i| (i % 251) as u8).collect();
+                let n = backend.send_to(&fallback, bound_addr).await.unwrap();
+                assert_eq!(n, fallback.len());
+                fallback
+            }
+        };
+
+        let (got_remote, payload1, got_ret_tx) = write_rx.recv().await.unwrap();
+        assert_eq!(got_remote, remote);
+        assert_eq!(payload1, sent_payload);
+        assert!(payload1.capacity() >= jumbo_window);
+        assert!(replied.load(Ordering::Acquire));
+
+        // Return two jumbo spare buffers to `ret_rx`, then relay a second
+        // datagram to verify spare reuse and leave two spares sitting in `ret_rx`.
+        got_ret_tx.try_send(payload1).unwrap();
+        got_ret_tx
+            .try_send(Vec::with_capacity(jumbo_window))
+            .unwrap();
+        assert_eq!(ret_tx.capacity(), ret_tx.max_capacity() - 2);
+
+        backend.send_to(b"second-jumbo", bound_addr).await.unwrap();
+        let (_, payload2, got_ret_tx2) = write_rx.recv().await.unwrap();
+        assert_eq!(payload2, b"second-jumbo");
+        assert!(payload2.capacity() >= jumbo_window);
+        got_ret_tx2.try_send(payload2).unwrap();
+        assert_eq!(ret_tx.capacity(), ret_tx.max_capacity() - 2);
+
+        // While active (< 5_000 ms since last_active), idle ticks must keep spares.
+        last_active.store(now_epoch_ms(), Ordering::Relaxed);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            ret_tx.capacity(),
+            ret_tx.max_capacity() - 2,
+            "active UDP session (< 5s idle) must retain spare buffers"
+        );
+
+        // Once inactive for >= 5_000 ms (but < 30s session reap), the 1s idle
+        // tick must drain `ret_rx` so quiet sessions retain 0 B of packet buffers.
+        last_active.store(now_epoch_ms().saturating_sub(6_000), Ordering::Relaxed);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            ret_tx.capacity(),
+            ret_tx.max_capacity(),
+            "quiet UDP session (>= 5s inactive) must drain spare buffers in ret_rx"
+        );
+        assert!(
+            !task.is_finished(),
+            "session at 6s inactivity must stay alive until 30s timeout"
+        );
+
+        // Session must still relay traffic normally after draining idle spares.
+        backend.send_to(b"post-drain", bound_addr).await.unwrap();
+        let (_, payload3, _) = write_rx.recv().await.unwrap();
+        assert_eq!(payload3, b"post-drain");
+
+        let _ = cancel_tx.send(true);
+        task.await.unwrap();
+
+        // Also exercise the `PoolGuard` fast path (`window <= *BUFFER_SIZE`)
+        // across a >16-datagram burst (`MAX_DATAGRAMS_PER_WAKE = 16`).
+        let normal_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        normal_sock.connect(local_addr).await.unwrap();
+        let normal_bound = normal_sock.local_addr().unwrap();
+        let (n_cancel_tx, n_cancel_rx) = tokio::sync::watch::channel(false);
+        let (n_ret_tx, n_ret_rx) = mpsc::channel::<Vec<u8>>(8);
+        let normal_task = tokio::spawn(run_udp_session(
+            Arc::new(normal_sock),
+            remote,
+            2,
+            Arc::new(AtomicBool::new(false)),
+            write_tx.clone(),
+            session_alive,
+            1500,
+            sessions,
+            Arc::new(AtomicU64::new(now_epoch_ms())),
+            n_cancel_rx,
+            n_ret_tx,
+            n_ret_rx,
+        ));
+        for seq in 0u8..20 {
+            backend.send_to(&[seq; 64], normal_bound).await.unwrap();
+        }
+        for seq in 0u8..20 {
+            let (_, got, ret) = write_rx.recv().await.unwrap();
+            assert_eq!(got, vec![seq; 64]);
+            let _ = ret.try_send(got);
+        }
+        let _ = n_cancel_tx.send(true);
+        normal_task.await.unwrap();
     }
 }

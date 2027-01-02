@@ -125,6 +125,9 @@ pub struct Config {
     /// measurement and transport keepalive liveness (`10 s` default; scaled
     /// down when `tcp_mux_keepalive_interval < 10 s`, Go `fatedier/frp` `#5730`).
     ping_interval: Duration,
+    /// frp-rs patch: capacity of the per-connection recycled data-frame body
+    /// pool (`16` default; clamped to `>= 1` when constructing `ArrayQueue`).
+    body_pool_cap: usize,
 }
 
 impl Default for Config {
@@ -138,6 +141,7 @@ impl Default for Config {
             max_stream_receive_window: None,
             window_growth_seed_rtt: Some(WINDOW_GROWTH_SEED_RTT),
             ping_interval: connection::rtt::DEFAULT_PING_INTERVAL,
+            body_pool_cap: connection::BODY_POOL_CAP,
         }
     }
 }
@@ -290,6 +294,20 @@ impl Config {
         self.ping_interval
     }
 
+    /// Set the capacity of the per-connection recycled data-frame body pool
+    /// (frp-rs patch). Defaults to `16`; clamped to `>= 1` when constructing
+    /// the connection's `ArrayQueue`.
+    pub fn set_body_pool_cap(&mut self, cap: usize) -> &mut Self {
+        self.body_pool_cap = cap;
+        self
+    }
+
+    /// Capacity of the per-connection recycled data-frame body pool
+    /// (frp-rs patch).
+    pub fn body_pool_cap(&self) -> usize {
+        self.body_pool_cap
+    }
+
     /// Set the max. number of streams per connection.
     pub fn set_max_num_streams(&mut self, n: usize) -> &mut Self {
         assert_connection_window_fits(
@@ -382,6 +400,7 @@ impl quickcheck::Arbitrary for Config {
                 None
             },
             ping_interval: Duration::from_millis(g.gen_range(1..60_000u64)),
+            body_pool_cap: g.gen_range(1..65usize),
         }
     }
 }

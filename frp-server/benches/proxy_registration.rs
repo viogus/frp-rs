@@ -9,7 +9,6 @@
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion, Throughput};
 // criterion 0.8 deprecated its `black_box` re-export in favour of std's.
 use frp_server::proxy::{ProxyInfo, ProxyManager};
-use std::collections::HashMap;
 use std::hint::black_box;
 
 /// Build a fresh `ProxyInfo` with all fields populated.
@@ -31,7 +30,6 @@ fn make_info(name: &str, run_id: &str, group: Option<&str>) -> ProxyInfo {
         virtual_net: None,
         allow_users: Vec::new(),
         proxy_protocol_version: String::new(),
-        response_headers: HashMap::new(),
         compiled_response_headers: Default::default(),
         custom_domains: Vec::new(),
         route_by_http_user: String::new(),

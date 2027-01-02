@@ -3,9 +3,9 @@
 //! Same data source as the dashboard API (single metrics system).
 
 use prometheus::{Encoder, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry, TextEncoder};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use crate::service::AppState;
 
@@ -90,10 +90,13 @@ static SCRAPE_LOCK: LazyLock<tokio::sync::Mutex<()>> =
 
 const MAX_DEAD_TRAFFIC_SERIES: usize = 10_000;
 
+type DeadSeriesKey = (Arc<str>, Arc<str>);
+
 #[derive(Default)]
 struct DeadSeriesQueue {
-    order: VecDeque<(String, String)>,
-    set: HashSet<(String, String)>,
+    order: VecDeque<(Arc<str>, Arc<str>, u64)>,
+    gens: HashMap<DeadSeriesKey, u64>,
+    next_gen: u64,
 }
 
 static DEAD_TRAFFIC_SERIES: LazyLock<std::sync::Mutex<DeadSeriesQueue>> =
@@ -328,38 +331,60 @@ pub fn render_metrics_text() -> String {
 /// re-registered under the same name, the old baseline suppresses deltas
 /// until the new registration's cumulative bytes overtake the pre-removal
 /// total — undercounting every byte the new registration carries.
-fn record_dead_series_with_cap(name: &str, pt: &str, cap: usize) -> Vec<(String, String)> {
-    let key = (name.to_string(), pt.to_string());
+fn record_dead_series_with_cap(name: &str, pt: &str, cap: usize) -> Vec<DeadSeriesKey> {
     let mut dead = DEAD_TRAFFIC_SERIES
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if dead.set.insert(key.clone()) {
-        dead.order.push_back(key);
-    } else if let Some(pos) = dead.order.iter().position(|entry| entry == &key) {
-        if let Some(existing) = dead.order.remove(pos) {
-            dead.order.push_back(existing);
+    dead.next_gen = dead.next_gen.wrapping_add(1);
+    let gen = dead.next_gen;
+    let probe: DeadSeriesKey = (Arc::from(name), Arc::from(pt));
+    let key: DeadSeriesKey = if let Some(existing_key) = dead
+        .gens
+        .get_key_value(&probe)
+        .map(|(k, _)| (Arc::clone(&k.0), Arc::clone(&k.1)))
+    {
+        dead.gens.insert(
+            (Arc::clone(&existing_key.0), Arc::clone(&existing_key.1)),
+            gen,
+        );
+        existing_key
+    } else {
+        dead.gens
+            .insert((Arc::clone(&probe.0), Arc::clone(&probe.1)), gen);
+        probe
+    };
+    dead.order.push_back((key.0, key.1, gen));
+
+    let mut evicted = Vec::new();
+    while dead.gens.len() > cap {
+        let Some((old_name, old_pt, old_gen)) = dead.order.pop_front() else {
+            break;
+        };
+        let old_key = (old_name, old_pt);
+        if dead.gens.get(&old_key) == Some(&old_gen) {
+            dead.gens.remove(&old_key);
+            evicted.push(old_key);
         }
     }
-    let mut evicted = Vec::new();
-    while dead.order.len() > cap {
-        if let Some(old) = dead.order.pop_front() {
-            dead.set.remove(&old);
-            evicted.push(old);
-        }
+    if dead.order.len() > 2 * cap.max(1) {
+        let DeadSeriesQueue { order, gens, .. } = &mut *dead;
+        order.retain(|(n, t, g)| gens.get(&(Arc::clone(n), Arc::clone(t))) == Some(g));
     }
     evicted
 }
 
-fn evict_overflow_dead_series(evicted: &[(String, String)]) {
+fn evict_overflow_dead_series(evicted: &[DeadSeriesKey]) {
     if evicted.is_empty() {
         return;
     }
     let last = LAST_TRAFFIC.lock().unwrap_or_else(|e| e.into_inner());
     for (old_name, old_pt) in evicted {
-        let active_same = last.get(old_name).is_some_and(|(t, _)| t == old_pt);
+        let active_same = last
+            .get(old_name.as_ref())
+            .is_some_and(|(t, _)| t == old_pt.as_ref());
         if !active_same {
-            let _ = TRAFFIC_IN.remove_label_values(&[old_name, old_pt]);
-            let _ = TRAFFIC_OUT.remove_label_values(&[old_name, old_pt]);
+            let _ = TRAFFIC_IN.remove_label_values(&[old_name.as_ref(), old_pt.as_ref()]);
+            let _ = TRAFFIC_OUT.remove_label_values(&[old_name.as_ref(), old_pt.as_ref()]);
         }
     }
 }
@@ -372,13 +397,8 @@ pub fn proxy_registered(name: &str, pt: &str, replaced_pt: Option<&str>) {
         let mut dead = DEAD_TRAFFIC_SERIES
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if !dead.set.is_empty() {
-            let key = (name.to_string(), pt.to_string());
-            if dead.set.remove(&key) {
-                if let Some(pos) = dead.order.iter().position(|entry| entry == &key) {
-                    dead.order.remove(pos);
-                }
-            }
+        if !dead.gens.is_empty() {
+            dead.gens.remove(&(Arc::from(name), Arc::from(pt)));
         }
     }
     if let Some(old_pt) = replaced_pt.filter(|old| *old != pt) {
@@ -670,19 +690,21 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             dead.order.clear();
-            dead.set.clear();
+            dead.gens.clear();
+            dead.next_gen = 0;
         }
         assert!(record_dead_series_with_cap("p1", "tcp", 2).is_empty());
         assert!(record_dead_series_with_cap("p1", "tcp", 2).is_empty());
         assert!(record_dead_series_with_cap("p2", "tcp", 2).is_empty());
         let evicted = record_dead_series_with_cap("p3", "tcp", 2);
-        assert_eq!(evicted, vec![("p1".to_string(), "tcp".to_string())]);
+        assert_eq!(evicted, vec![(Arc::from("p1"), Arc::from("tcp"))]);
         {
             let mut dead = DEAD_TRAFFIC_SERIES
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             dead.order.clear();
-            dead.set.clear();
+            dead.gens.clear();
+            dead.next_gen = 0;
         }
     }
 
@@ -695,7 +717,8 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             dead.order.clear();
-            dead.set.clear();
+            dead.gens.clear();
+            dead.next_gen = 0;
         }
 
         let live = "t-live-zero-rereg";
@@ -742,7 +765,8 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         dead.order.clear();
-        dead.set.clear();
+        dead.gens.clear();
+        dead.next_gen = 0;
     }
 
     /// #5788: superseding a proxy with a different type must atomically detach
@@ -758,7 +782,8 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             dead.order.clear();
-            dead.set.clear();
+            dead.gens.clear();
+            dead.next_gen = 0;
         }
 
         let pname = "t-type-chg-p1";
@@ -796,11 +821,14 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             assert!(
-                dead.set.contains(&(pname.to_string(), "tcp".to_string())),
+                dead.gens
+                    .contains_key(&(Arc::from(pname), Arc::from("tcp"))),
                 "old (name, tcp) series must be retired to DEAD_TRAFFIC_SERIES"
             );
             assert!(
-                !dead.set.contains(&(pname.to_string(), "udp".to_string())),
+                !dead
+                    .gens
+                    .contains_key(&(Arc::from(pname), Arc::from("udp"))),
                 "new (name, udp) series must NOT be marked dead"
             );
         }
@@ -854,7 +882,9 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             assert!(
-                !dead.set.contains(&(pname.to_string(), "udp".to_string())),
+                !dead
+                    .gens
+                    .contains_key(&(Arc::from(pname), Arc::from("udp"))),
                 "live (name, udp) series must NOT be in DEAD_TRAFFIC_SERIES"
             );
         }
@@ -871,7 +901,8 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         dead.order.clear();
-        dead.set.clear();
+        dead.gens.clear();
+        dead.next_gen = 0;
     }
 
     #[tokio::test]
@@ -883,7 +914,8 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             dead.order.clear();
-            dead.set.clear();
+            dead.gens.clear();
+            dead.next_gen = 0;
         }
 
         let pname = "t-rev-toctou-p1";
@@ -968,6 +1000,140 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         dead.order.clear();
-        dead.set.clear();
+        dead.gens.clear();
+        dead.next_gen = 0;
+    }
+
+    #[tokio::test]
+    async fn dead_traffic_series_compacts_stale_generations_and_preserves_reregistered() {
+        let _guard = PROM_TEST_LOCK.lock().await;
+        register_all();
+        {
+            let mut dead = DEAD_TRAFFIC_SERIES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            dead.order.clear();
+            dead.gens.clear();
+            dead.next_gen = 0;
+        }
+
+        // 1) Churn stale generations past `2 * cap` (`cap = 3` => threshold `6`)
+        //    via `proxy_registered` + repeated refreshes without exceeding `cap`
+        //    distinct series, and verify `order` compacts stale nodes down to
+        //    live `gens`.
+        let cap = 3;
+        assert!(record_dead_series_with_cap("c-p1", "tcp", cap).is_empty());
+        assert!(record_dead_series_with_cap("c-p2", "tcp", cap).is_empty());
+        proxy_registered("c-p1", "tcp", None);
+        assert!(record_dead_series_with_cap("c-p1", "tcp", cap).is_empty());
+        assert!(record_dead_series_with_cap("c-p2", "tcp", cap).is_empty());
+        assert!(record_dead_series_with_cap("c-p2", "tcp", cap).is_empty());
+        {
+            let dead = DEAD_TRAFFIC_SERIES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert_eq!(dead.gens.len(), 2);
+            assert_eq!(
+                dead.order.len(),
+                5,
+                "below 2 * cap, lazy generation nodes avoid O(N) removal"
+            );
+        }
+
+        // Two more refreshes push `order.len()` to 7 (> 2 * 3 = 6), triggering
+        // compaction of all stale generation nodes.
+        assert!(record_dead_series_with_cap("c-p1", "tcp", cap).is_empty());
+        assert!(record_dead_series_with_cap("c-p2", "tcp", cap).is_empty());
+        {
+            let dead = DEAD_TRAFFIC_SERIES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert_eq!(dead.gens.len(), 2);
+            assert_eq!(
+                dead.order.len(),
+                2,
+                "crossing > 2 * cap must compact stale VecDeque entries"
+            );
+            for (n, t, g) in &dead.order {
+                assert_eq!(
+                    dead.gens
+                        .get(&(std::sync::Arc::clone(n), std::sync::Arc::clone(t))),
+                    Some(g),
+                    "compacted queue must retain only current generation entries"
+                );
+            }
+        }
+
+        // 2) Overflow eviction must skip both refreshed and re-registered
+        //    stale generations and never evict active/refreshed series.
+        {
+            let mut dead = DEAD_TRAFFIC_SERIES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            dead.order.clear();
+            dead.gens.clear();
+            dead.next_gen = 0;
+        }
+        TRAFFIC_IN
+            .with_label_values(&["c-rereg-b", "tcp"])
+            .inc_by(77);
+        TRAFFIC_IN
+            .with_label_values(&["c-refresh-a", "tcp"])
+            .inc_by(55);
+        TRAFFIC_IN
+            .with_label_values(&["c-victim-c", "tcp"])
+            .inc_by(33);
+
+        assert!(record_dead_series_with_cap("c-refresh-a", "tcp", cap).is_empty());
+        assert!(record_dead_series_with_cap("c-rereg-b", "tcp", cap).is_empty());
+        assert!(record_dead_series_with_cap("c-victim-c", "tcp", cap).is_empty());
+        // Refresh `c-refresh-a` so its initial node at front is stale and
+        // `c-victim-c` becomes the oldest live dead series once `c-rereg-b`
+        // re-registers.
+        assert!(record_dead_series_with_cap("c-refresh-a", "tcp", cap).is_empty());
+        proxy_registered("c-rereg-b", "tcp", None);
+
+        // Live dead series are `{c-victim-c, c-refresh-a}` (2 < cap=3), so
+        // adding `c-fresh-d` brings live count to 3 without eviction.
+        assert!(record_dead_series_with_cap("c-fresh-d", "tcp", cap).is_empty());
+        // Adding `c-fresh-e` overflows cap=3 and must evict ONLY `c-victim-c`.
+        let evicted = record_dead_series_with_cap("c-fresh-e", "tcp", cap);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(
+            (evicted[0].0.as_ref(), evicted[0].1.as_ref()),
+            ("c-victim-c", "tcp")
+        );
+        evict_overflow_dead_series(&evicted);
+
+        let text = render_metrics_text();
+        assert!(
+            text.contains("frp_server_traffic_in{name=\"c-rereg-b\",type=\"tcp\"} 77"),
+            "re-registered series must survive dead-series overflow:\n{text}"
+        );
+        assert!(
+            text.contains("frp_server_traffic_in{name=\"c-refresh-a\",type=\"tcp\"} 55"),
+            "refreshed dead series must not be evicted by its stale generation:\n{text}"
+        );
+        assert!(
+            !text.contains("frp_server_traffic_in{name=\"c-victim-c\",type=\"tcp\"}"),
+            "oldest live dead series must be evicted:\n{text}"
+        );
+
+        for name in [
+            "c-rereg-b",
+            "c-refresh-a",
+            "c-victim-c",
+            "c-fresh-d",
+            "c-fresh-e",
+        ] {
+            let _ = TRAFFIC_IN.remove_label_values(&[name, "tcp"]);
+            let _ = TRAFFIC_OUT.remove_label_values(&[name, "tcp"]);
+        }
+        let mut dead = DEAD_TRAFFIC_SERIES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        dead.order.clear();
+        dead.gens.clear();
+        dead.next_gen = 0;
     }
 }

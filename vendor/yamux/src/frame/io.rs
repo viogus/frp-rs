@@ -341,6 +341,9 @@ enum ReadState {
     },
 }
 
+/// Minimum data-frame body length (bytes) eligible for `body_pool` reuse.
+pub(crate) const MIN_POOLED_BODY_LEN: usize = 4096;
+
 impl<R: AsyncRead + Unpin> Stream for Reader<R> {
     type Item = Result<Frame<()>, FrameDecodeError>;
 
@@ -390,7 +393,6 @@ impl<R: AsyncRead + Unpin> Stream for Reader<R> {
                         // the chunk is fully consumed. Empty bodies stay out
                         // of the pool (they are dropped by `Chunks::push`
                         // anyway).
-                        const MIN_POOLED_BODY_LEN: usize = 4096;
                         let buffer = if body_len == 0 {
                             Vec::new()
                         } else if body_len < MIN_POOLED_BODY_LEN {

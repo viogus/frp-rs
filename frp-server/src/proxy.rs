@@ -159,8 +159,6 @@ pub struct ProxyInfo {
     /// provider-segment codec when the visitor segment uses a different
     /// packet encoding.
     pub udp_packet_codec: String,
-    /// Response headers to inject into HTTP responses.
-    pub response_headers: std::collections::HashMap<String, String>,
     /// Pre-compiled response headers shared across HTTP bridges via `Arc`.
     pub compiled_response_headers: Arc<PrecompiledResponseHeaders>,
     /// Custom domains for HTTP vhost routing.
@@ -1285,7 +1283,6 @@ mod tests {
             virtual_net: None,
             allow_users: Vec::new(),
             proxy_protocol_version: String::new(),
-            response_headers: std::collections::HashMap::new(),
             compiled_response_headers: Arc::default(),
             custom_domains: Vec::new(),
             route_by_http_user: String::new(),
@@ -1625,7 +1622,6 @@ mod tests {
             allow_users: Vec::new(),
             proxy_protocol_version: String::new(),
             udp_packet_codec: String::new(),
-            response_headers: HashMap::new(),
             compiled_response_headers: Arc::default(),
             custom_domains: Vec::new(),
             route_by_http_user: String::new(),

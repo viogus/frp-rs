@@ -1475,7 +1475,7 @@ async fn injector_204_chunked_malformed_junk_ends_stream_permanently() {
 /// driven directly here: a flag-set stream whose backend closes with
 /// no head must surface `Err(UnexpectedEof)`, which frp-core answers
 /// with Go's vhost ErrorHandler 404 page
-/// (frp-core/src/bridge.rs:625-651) — never a clean end-of-stream.
+/// (frp-core/src/bridge.rs:663-689) — never a clean end-of-stream.
 /// The pre-fix guard returned `Ok(())` (fail-open), so this is RED on
 /// that code.
 #[tokio::test]
@@ -2264,7 +2264,6 @@ async fn mixed_sudp_bridge_counts_connection_and_active_guard_once() {
         virtual_net: None,
         allow_users: Vec::new(),
         proxy_protocol_version: String::new(),
-        response_headers: std::collections::HashMap::new(),
         compiled_response_headers: Default::default(),
         custom_domains: Vec::new(),
         route_by_http_user: String::new(),
@@ -2540,7 +2539,6 @@ async fn mixed_sudp_bridge_flushes_low_rate_traffic_within_5s_and_on_cancel() {
         virtual_net: None,
         allow_users: Vec::new(),
         proxy_protocol_version: String::new(),
-        response_headers: std::collections::HashMap::new(),
         compiled_response_headers: Default::default(),
         custom_domains: Vec::new(),
         route_by_http_user: String::new(),
@@ -2739,7 +2737,6 @@ async fn mixed_sudp_bridge_sub_5s_pings_flush_due_traffic_without_starvation() {
         virtual_net: None,
         allow_users: Vec::new(),
         proxy_protocol_version: String::new(),
-        response_headers: std::collections::HashMap::new(),
         compiled_response_headers: Default::default(),
         custom_domains: Vec::new(),
         route_by_http_user: String::new(),

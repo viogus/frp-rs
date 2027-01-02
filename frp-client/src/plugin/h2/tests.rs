@@ -1888,3 +1888,91 @@ async fn h2_invalid_request_content_length_answers_400_without_connecting_backen
     assert_eq!(resp.status(), http::StatusCode::BAD_REQUEST);
     assert_eq!(accept_count.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn backend_pool_evicts_expired_and_peer_closed_conns_without_take() {
+    let Some(listener) = bind_or_skip().await else {
+        return;
+    };
+    let addr = listener.local_addr().unwrap();
+
+    let base_tasks = tokio::runtime::Handle::current()
+        .metrics()
+        .num_alive_tasks();
+    let pool = super::BackendPool::new();
+    assert_eq!(
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks(),
+        base_tasks + 1,
+        "BackendPool::new() on an active runtime must spawn its 30s background reaper"
+    );
+
+    // Conn 1: peer closes while idle in pool; 30s reaper tick must evict it
+    // via `!is_healthy()` before its 60s TTL expires, without calling `take()`.
+    let (client_peer_closed, server_peer_closed) =
+        tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+    let client_peer_closed = client_peer_closed.unwrap();
+    let (server_peer_closed, _) = server_peer_closed.unwrap();
+    pool.put(super::BackendConn::Plain(client_peer_closed));
+    drop(server_peer_closed);
+    // Allow loopback TCP FIN delivery to reach the local socket readiness state.
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+
+    // Conn 2: peer stays open; must survive the 30s tick (< 60s TTL) and then
+    // close on the peer side once 60s TTL + next 30s reaper tick fires, even
+    // though `take()` is never called.
+    let (client_ttl, server_ttl) =
+        tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+    let client_ttl = client_ttl.unwrap();
+    let (mut server_ttl, _) = server_ttl.unwrap();
+    pool.put(super::BackendConn::Plain(client_ttl));
+
+    // Advance 31s: first 30s reaper tick runs; peer-closed conn is dropped,
+    // while healthy 31s-old conn (`<= 60s` POOL_IDLE_TIMEOUT) stays pooled.
+    tokio::time::advance(std::time::Duration::from_secs(31)).await;
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        pool.idle.lock().unwrap().len(),
+        1,
+        "30s reaper must evict peer-closed conn while keeping healthy unexpired conn"
+    );
+
+    // Advance another 60s (91s total > 60s TTL, past 90s reaper tick) without
+    // ever calling `take()`: reaper drops the expired socket so the backend peer
+    // observes TCP EOF (0-byte read).
+    tokio::time::advance(std::time::Duration::from_secs(60)).await;
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        pool.idle.lock().unwrap().is_empty(),
+        "90s reaper tick must evict >60s idle conn without take()"
+    );
+    let mut probe = [0u8; 1];
+    let n = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        server_ttl.read(&mut probe),
+    )
+    .await
+    .expect("backend peer must observe socket close after reaper eviction")
+    .expect("peer read after FIN");
+    assert_eq!(n, 0, "evicted idle connection must close on the peer side");
+
+    // Dropping BackendPool must abort the reaper task immediately.
+    drop(pool);
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks(),
+        base_tasks,
+        "Drop for BackendPool must abort its background reaper task"
+    );
+}

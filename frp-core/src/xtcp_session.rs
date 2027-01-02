@@ -502,6 +502,7 @@ fn xtcp_tunnel_yamux_config() -> yamux::Config {
     yamux_cfg.set_max_stream_receive_window(Some(6 * 1024 * 1024));
     yamux_cfg.set_max_num_streams(MAX_TUNNEL_STREAMS);
     yamux_cfg.set_split_send_size(crate::mux::mux_split_size(*crate::buffer_pool::BUFFER_SIZE));
+    yamux_cfg.set_body_pool_cap(crate::mux::default_mux_body_pool_cap());
     yamux_cfg.set_window_growth_seed_rtt(Some(std::time::Duration::from_millis(250)));
     yamux_cfg
 }
@@ -1513,6 +1514,11 @@ mod tests {
             cfg.initial_stream_receive_window(),
             512 * 1024,
             "XTCP yamux tunnel sessions must configure a 512 KiB initial stream receive window"
+        );
+        assert_eq!(
+            cfg.body_pool_cap(),
+            crate::mux::default_mux_body_pool_cap(),
+            "XTCP yamux tunnel sessions must use the tier body_pool_cap"
         );
     }
 }

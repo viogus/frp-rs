@@ -1124,6 +1124,7 @@ pub async fn xtcp_p2p_connect_yamux(
     yamux_cfg.set_max_connection_receive_window(Some(6 * 1024 * 1024 * 64));
     yamux_cfg.set_max_num_streams(256);
     yamux_cfg.set_split_send_size(crate::mux::mux_split_size(*crate::buffer_pool::BUFFER_SIZE));
+    yamux_cfg.set_body_pool_cap(crate::mux::default_mux_body_pool_cap());
     yamux_cfg.set_window_growth_seed_rtt(Some(std::time::Duration::from_millis(250)));
 
     let mode = if yamux_client {

@@ -54,6 +54,14 @@ use crate::encryption::{SnappyCompressor, SnappyDecompressor};
 /// correctness does not depend on the two sizes agreeing.
 #[cfg(feature = "compression")]
 const READ_CHUNK_SIZE: usize = 32 * 1024;
+#[cfg(feature = "compression")]
+const SMALL_WRITE_MAX_BYTES: usize = 4096;
+#[cfg(feature = "compression")]
+const SMALL_WRITE_SHRINK_STREAK: u8 = 16;
+#[cfg(feature = "compression")]
+const OVERSIZED_SCRATCH_CAP: usize = 8192;
+#[cfg(feature = "compression")]
+const SHRUNK_SCRATCH_CAP: usize = 4096;
 
 #[cfg(feature = "compression")]
 fn io_err(msg: String) -> io::Error {
@@ -193,6 +201,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for SnappyStreamReader<R> {
                         if this.out_buf.is_empty() && this.out_buf.capacity() > 8 * 1024 {
                             this.out_buf = Vec::new();
                         }
+                        this.decompressor.shrink_if_idle();
                         return Poll::Pending;
                     }
                     other => return other,
@@ -210,8 +219,10 @@ impl<R: AsyncRead + Unpin> AsyncRead for SnappyStreamReader<R> {
                 // complete frames before shutdown, so validate_partial_eof()
                 // is a no-op on a well-formed stream.
                 if let Err(e) = this.decompressor.validate_partial_eof() {
+                    this.decompressor.shrink_if_idle();
                     return Poll::Ready(Err(io_err(e)));
                 }
+                this.decompressor.shrink_if_idle();
                 return Poll::Ready(Ok(()));
             }
             this.out_buf.clear();
@@ -274,9 +285,11 @@ impl<R: AsyncRead + Unpin> AsyncRead for SnappyStreamReader<R> {
 #[cfg(feature = "compression")]
 pub struct SnappyStreamWriter<W: AsyncWrite + Unpin> {
     inner: W,
-    compressor: SnappyCompressor,
+    compressor: Option<SnappyCompressor>,
     /// Compressed-output scratch (allocation reused across writes).
     comp_buf: Vec<u8>,
+    /// Consecutive small (`<= 4096 B`) writes for `comp_buf` hysteresis shrink.
+    small_write_streak: u8,
     /// Compressed bytes left over from a partial write, pending retry.
     pending: Option<Vec<u8>>,
     pending_pos: usize,
@@ -290,8 +303,9 @@ impl<W: AsyncWrite + Unpin> SnappyStreamWriter<W> {
     pub fn new(inner: W) -> Self {
         Self {
             inner,
-            compressor: SnappyCompressor::new(),
+            compressor: None,
             comp_buf: Vec::new(),
+            small_write_streak: 0,
             pending: None,
             pending_pos: 0,
             pending_orig_len: 0,
@@ -351,12 +365,37 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for SnappyStreamWriter<W> {
             Poll::Pending => return Poll::Pending,
         }
 
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+
+        if buf.len() <= SMALL_WRITE_MAX_BYTES {
+            this.small_write_streak = this.small_write_streak.saturating_add(1);
+        } else {
+            this.small_write_streak = 0;
+        }
+        if this.small_write_streak >= SMALL_WRITE_SHRINK_STREAK
+            && this.comp_buf.capacity() > OVERSIZED_SCRATCH_CAP
+        {
+            this.comp_buf.clear();
+            this.comp_buf.shrink_to(SHRUNK_SCRATCH_CAP);
+        }
+
         this.compressor
+            .get_or_insert_with(SnappyCompressor::new)
             .compress(buf, &mut this.comp_buf)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
         match Pin::new(&mut this.inner).poll_write(cx, &this.comp_buf) {
-            Poll::Ready(Ok(n)) if n >= this.comp_buf.len() => Poll::Ready(Ok(buf.len())),
+            Poll::Ready(Ok(n)) if n >= this.comp_buf.len() => {
+                this.comp_buf.clear();
+                if this.small_write_streak >= SMALL_WRITE_SHRINK_STREAK
+                    && this.comp_buf.capacity() > OVERSIZED_SCRATCH_CAP
+                {
+                    this.comp_buf.shrink_to(SHRUNK_SCRATCH_CAP);
+                }
+                Poll::Ready(Ok(buf.len()))
+            }
             Poll::Ready(Ok(n)) => {
                 // Partial write: hand the un-written remainder to the pending
                 // buffer (rare backpressure path — one alloc via take).
@@ -675,6 +714,111 @@ mod tests {
             Poll::Ready(Ok(n)) => assert_eq!(n, buf.len()),
             other => panic!("expected Ok({}), got {other:?}", buf.len()),
         }
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "compression")]
+    async fn snappy_writer_defers_compressor_until_first_non_empty_write() {
+        let (client, server) = tokio::io::duplex(256 * 1024);
+        let mut w = SnappyStreamWriter::new(client);
+        assert!(
+            w.compressor.is_none(),
+            "new SnappyStreamWriter must not allocate compressor eagerly"
+        );
+
+        let waker = futures_util::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(
+            Pin::new(&mut w).poll_write(&mut cx, &[]),
+            Poll::Ready(Ok(0))
+        ));
+        assert!(
+            w.compressor.is_none(),
+            "0-byte poll_write must leave compressor unallocated"
+        );
+
+        let reader_task = tokio::spawn(async move {
+            let mut r = SnappyStreamReader::new(server);
+            let mut out = Vec::new();
+            r.read_to_end(&mut out).await.unwrap();
+            out
+        });
+
+        let payload: Vec<u8> = (0..16_384u32).map(|i| (i % 251) as u8).collect();
+        w.write_all(&payload).await.unwrap();
+        assert!(
+            w.compressor.is_some(),
+            "first non-empty write must initialize compressor"
+        );
+        w.flush().await.unwrap();
+        w.shutdown().await.unwrap();
+        drop(w);
+
+        let decoded = reader_task.await.unwrap();
+        assert_eq!(decoded, payload);
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "compression")]
+    async fn snappy_writer_comp_buf_hysteresis_shrinks_after_16_small_writes() {
+        let (client, server) = tokio::io::duplex(512 * 1024);
+        let mut w = SnappyStreamWriter::new(client);
+
+        let reader_task = tokio::spawn(async move {
+            let mut r = SnappyStreamReader::new(server);
+            let mut out = Vec::new();
+            r.read_to_end(&mut out).await.unwrap();
+            out
+        });
+
+        // Two incompressible 32 KiB writes grow both `comp_buf` and the
+        // FrameEncoder's swapped sink buffer past 8192 B.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let big: Vec<u8> = (0..32_768)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        let small: Vec<u8> = (0..512u32).map(|i| (i % 251) as u8).collect();
+        let mut expected = Vec::with_capacity(big.len() * 2 + small.len() * 16);
+
+        for _ in 0..2 {
+            w.write_all(&big).await.unwrap();
+            w.flush().await.unwrap();
+            expected.extend_from_slice(&big);
+        }
+        assert!(
+            w.comp_buf.capacity() > 8192,
+            "comp_buf capacity must exceed 8192 after 32 KiB writes (got {})",
+            w.comp_buf.capacity()
+        );
+
+        for i in 1..=15 {
+            w.write_all(&small).await.unwrap();
+            w.flush().await.unwrap();
+            expected.extend_from_slice(&small);
+            assert!(
+                w.comp_buf.capacity() > 8192,
+                "comp_buf capacity > 8192 must survive small write {i}/15 (got {})",
+                w.comp_buf.capacity()
+            );
+        }
+
+        w.write_all(&small).await.unwrap();
+        w.flush().await.unwrap();
+        expected.extend_from_slice(&small);
+        assert!(
+            w.comp_buf.capacity() <= 8192,
+            "comp_buf capacity must shrink <= 8192 on 16th small write (got {})",
+            w.comp_buf.capacity()
+        );
+
+        w.shutdown().await.unwrap();
+        drop(w);
+        assert_eq!(reader_task.await.unwrap(), expected);
     }
 
     /// passthrough stub (no `compression` feature) must behave as plain copy.

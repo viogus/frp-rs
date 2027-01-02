@@ -50,6 +50,14 @@ pub(crate) const CHUNK_POOL_CAP: usize = 16;
 /// bursts queued on `frp-kcp-send` without falling through to cross-thread malloc/free.
 pub(crate) const DATAGRAM_POOL_CAP: usize = 256;
 
+/// Socket-wide inactivity window (ms) after which an idle KCP driver drains
+/// `chunk_pool` and `datagram_pool`.
+const IDLE_POOL_RECLAIM_MS: u32 = 30_000;
+
+/// Capacity ceiling above which empty session/index maps are shrunk back via
+/// `shrink_to_fit()`.
+const EMPTY_MAP_SHRINK_THRESHOLD: usize = 64;
+
 /// Pop a reusable write chunk from the pool, or allocate one with
 /// `min_capacity` when the pool is empty (first write, or the pool drained
 /// by a burst of in-flight writes). The pool is bounded by CHUNK_POOL_CAP.
@@ -65,6 +73,13 @@ pub(crate) fn chunk_pool_pop(pool: &ArrayQueue<Vec<u8>>, min_capacity: usize) ->
 /// are dropped instead of pinned in the pool.
 const CHUNK_POOL_MAX_BUF_CAP: usize = 128 * 1024;
 
+/// Minimum stream write-chunk capacity eligible for `chunk_pool` reuse (4 KiB,
+/// matching `yamux`'s pooled body threshold). Smaller writes (12 B Yamux
+/// `Ping`/`Pong` keepalives, heartbeats) allocate an exact-sized `Vec` directly
+/// and drop on completion so they neither pull a 64 KiB buffer out of
+/// `chunk_pool` nor pollute `chunk_pool` with tiny allocations.
+pub(crate) const MIN_POOLED_CHUNK_CAP: usize = 4096;
+
 /// Return a consumed write chunk to the pool. Clears the payload (keeping
 /// the allocation so the next writer reuses it) and drops the chunk when
 /// oversized or when the pool is at its cap (`push` returns it as `Err`).
@@ -74,6 +89,15 @@ pub(crate) fn chunk_pool_push(pool: &ArrayQueue<Vec<u8>>, mut chunk: Vec<u8>) {
     }
     chunk.clear();
     let _ = pool.push(chunk);
+}
+
+/// Return a consumed stream write chunk (`>= MIN_POOLED_CHUNK_CAP`) to
+/// `chunk_pool`. Tiny control/keepalive writes are dropped instead of pooled.
+pub(crate) fn write_chunk_pool_push(pool: &ArrayQueue<Vec<u8>>, chunk: Vec<u8>) {
+    if chunk.capacity() < MIN_POOLED_CHUNK_CAP {
+        return;
+    }
+    chunk_pool_push(pool, chunk);
 }
 
 /// Hard limit on total KCP sessions. Prevents an attacker from exhausting
@@ -309,6 +333,21 @@ pub(crate) struct KcpSocket {
     /// worker. See [`super::send_thread`].
     sender: Option<&'static Worker>,
     start: Instant,
+    /// Monotonic timestamp (ms since `start`) of the last payload-scale inbound
+    /// or outbound activity observed on this socket.
+    last_activity_ms: u32,
+    /// Inactivity window (ms) before draining `chunk_pool` and `datagram_pool`.
+    idle_pool_reclaim_ms: u32,
+    /// Liveness probe interval (ms) passed to `KcpSession` probe checks.
+    probe_idle_ms: u32,
+    /// Start of the current outbound payload-activity window (ms since `start`).
+    tx_window_start_ms: u32,
+    /// Outbound stream payload bytes queued inside the current activity window.
+    tx_window_bytes: u32,
+    /// Start of the current inbound payload-activity window (ms since `start`).
+    rx_window_start_ms: u32,
+    /// Inbound wire bytes received inside the current activity window.
+    rx_window_bytes: u32,
     /// UDP packets that could not be sent immediately because the socket
     /// send buffer was full (try_send_to). Drained on the next tick — keeps
     /// the driver from blocking on `send_to().await` (head-of-line stall
@@ -387,6 +426,13 @@ impl KcpSocket {
             datagram_pool: datagram_pool.clone(),
             sender,
             start: Instant::now(),
+            last_activity_ms: 0,
+            idle_pool_reclaim_ms: IDLE_POOL_RECLAIM_MS,
+            probe_idle_ms: PROBE_IDLE_MS,
+            tx_window_start_ms: 0,
+            tx_window_bytes: 0,
+            rx_window_start_ms: 0,
+            rx_window_bytes: 0,
             pending_udp: VecDeque::new(),
             to_remove: Vec::with_capacity(16),
             expired: Vec::with_capacity(16),
@@ -406,6 +452,44 @@ impl KcpSocket {
             datagram_pool,
         };
         (this, handle, accept_rx)
+    }
+
+    fn payload_activity_floor(&self) -> u32 {
+        self.config.mtu.min(MIN_POOLED_CHUNK_CAP) as u32
+    }
+
+    fn note_outbound_bytes(&mut self, now_ms: u32, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        if now_ms.wrapping_sub(self.tx_window_start_ms) > ACTIVE_WINDOW_MS {
+            self.tx_window_start_ms = now_ms;
+            self.tx_window_bytes = 0;
+        }
+        let add = u32::try_from(bytes).unwrap_or(u32::MAX);
+        self.tx_window_bytes = self.tx_window_bytes.saturating_add(add);
+        if self.tx_window_bytes >= self.payload_activity_floor() {
+            self.last_activity_ms = now_ms;
+            self.tx_window_start_ms = now_ms;
+            self.tx_window_bytes = 0;
+        }
+    }
+
+    fn note_inbound_bytes(&mut self, now_ms: u32, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        if now_ms.wrapping_sub(self.rx_window_start_ms) > ACTIVE_WINDOW_MS {
+            self.rx_window_start_ms = now_ms;
+            self.rx_window_bytes = 0;
+        }
+        let add = u32::try_from(bytes).unwrap_or(u32::MAX);
+        self.rx_window_bytes = self.rx_window_bytes.saturating_add(add);
+        if self.rx_window_bytes >= self.payload_activity_floor() {
+            self.last_activity_ms = now_ms;
+            self.rx_window_start_ms = now_ms;
+            self.rx_window_bytes = 0;
+        }
     }
 
     /// Force a flush of one session (control-plane write or explicit flush).
@@ -451,10 +535,12 @@ impl KcpSocket {
 
     /// Queue a batch of bridge writes and issue one flush per touched session.
     async fn handle_data_burst(&mut self, queue: &mut Vec<(u32, Vec<u8>)>) {
+        let mut burst_bytes = 0usize;
         self.burst_touched.clear();
         self.burst_full.clear();
         for (c, data) in queue.drain(..) {
             let len = data.len();
+            burst_bytes = burst_bytes.saturating_add(len);
             let addr = self.conv_index.get(&c).copied();
             let result = match addr.and_then(|a| self.sessions.get_mut(&(c, a))) {
                 Some(session) => session.send_carry(&data),
@@ -480,8 +566,12 @@ impl KcpSocket {
                     tracing::error!(conv = c, len, error = %e, "KCP SOCKET: write failed");
                 }
             }
-            chunk_pool_push(&self.chunk_pool, data);
+            write_chunk_pool_push(&self.chunk_pool, data);
             self.release_write_slot();
+        }
+        if burst_bytes > 0 {
+            let now_ms = self.start.elapsed().as_millis() as u32;
+            self.note_outbound_bytes(now_ms, burst_bytes);
         }
         // A write that filled a whole segment may go out now; a short write
         // waits for the next one — except at the end of a burst, where a reply
@@ -554,6 +644,7 @@ impl KcpSocket {
             && (u16::from_le_bytes([data[4], data[5]]) == 0xf1
                 || u16::from_le_bytes([data[4], data[5]]) == 0xf2);
         tracing::trace!(conv = key.0, peer = %src, len = data.len(), is_fec, "KCP SOCKET: recv {} bytes conv={} fec={}", data.len(), key.0, is_fec);
+        let mut accepted_known_session = false;
         if let Some(session) = self.sessions.get_mut(&key) {
             if let Err(e) = session.input(data) {
                 tracing::debug!(conv = key.0, peer = %src, error = %e, "KCP input error");
@@ -562,6 +653,7 @@ impl KcpSocket {
                 // stamp for the accepted-session reaper
                 // (M11) before delivering the data.
                 session.note_inbound(now_ms, data.len());
+                accepted_known_session = true;
                 // Deliver received data to the stream
                 // immediately instead of waiting for the
                 // next 10ms tick (Go kcp-go reads on
@@ -570,6 +662,9 @@ impl KcpSocket {
                     tracing::debug!(conv = key.0, peer = %src, error = %e, "KCP recv push error");
                     self.to_remove.push(key);
                 }
+            }
+            if accepted_known_session {
+                self.note_inbound_bytes(now_ms, data.len());
             }
         } else {
             // FEC fallback: parity shards and data shards whose conv
@@ -727,6 +822,7 @@ impl KcpSocket {
                 self.conv_index.insert(key.0, key.1);
                 self.peer_addr_index.insert(key.1, key.0);
                 self.sessions.insert(key, session);
+                self.last_activity_ms = now_ms;
                 // Seed the newcomer at the load-appropriate window instead of
                 // letting it run the configured cap until the next tick (which
                 // would briefly advertise and buffer 4x the old bound).
@@ -795,6 +891,7 @@ impl KcpSocket {
             self.conv_index.insert(conv, addr);
             self.peer_addr_index.insert(addr, conv);
             self.sessions.insert((conv, addr), session);
+            self.last_activity_ms = self.start.elapsed().as_millis() as u32;
         }
 
         let mut tick = interval(Duration::from_millis(10));
@@ -824,6 +921,12 @@ impl KcpSocket {
             tokio::select! {
                 _ = tick.tick() => {
                     let now_ms = self.start.elapsed().as_millis() as u32;
+                    if self.sessions.values().any(|s| {
+                        s.wait_snd() > 1
+                            && now_ms.wrapping_sub(s.last_inbound_ms()) <= ACTIVE_WINDOW_MS
+                    }) {
+                        self.last_activity_ms = now_ms;
+                    }
                     // Resize the window by load: one busy session is paced by
                     // its window, several are paced by the driver.
                     // `.1` is the advertised receive bound and the cap for both
@@ -841,7 +944,7 @@ impl KcpSocket {
                         // instead (`should_probe`) and count the unanswered
                         // requests; the answer arrives through the normal
                         // receive path and clears the count.
-                        if session.probe_expired(now_ms) {
+                        if session.probe_expired_with_interval(now_ms, self.probe_idle_ms) {
                             tracing::warn!(
                                 conv = key.0,
                                 peer = %key.1,
@@ -850,7 +953,7 @@ impl KcpSocket {
                             self.to_remove.push(*key);
                             continue;
                         }
-                        if session.should_probe(now_ms) {
+                        if session.should_probe_with_interval(now_ms, self.probe_idle_ms) {
                             session.request_probe(now_ms);
                         }
                         // A paused stream must not strand its last bytes: any
@@ -937,6 +1040,7 @@ impl KcpSocket {
                         }
                         !log.is_empty()
                     });
+                    self.reclaim_idle_pools_and_maps(now_ms);
                     // Dial-path self-exit (HIGH leak fix): once the last
                     // stream is dropped and no more registrations can
                     // arrive, the driver has no work left — looping on
@@ -1071,6 +1175,7 @@ impl KcpSocket {
                     self.peer_addr_index.insert(addr, conv);
                     self.sessions.insert(key, session);
                     let now_ms = self.start.elapsed().as_millis() as u32;
+                    self.last_activity_ms = now_ms;
                     let window = desired_window(self.busy_sessions(now_ms), self.config.wnd_size.1);
                     self.sync_windows(window);
                 }
@@ -1112,6 +1217,47 @@ impl KcpSocket {
             }
         }
         self.drain_to_remove();
+    }
+
+    /// Reclaim pooled chunk/datagram buffers after 30 s of socket inactivity
+    /// (once all pending UDP packets and KCP send queues have drained) and
+    /// shrink empty session/index maps whose capacity grew past 64 entries.
+    pub(crate) fn reclaim_idle_pools_and_maps(&mut self, now_ms: u32) {
+        let idle_ms = now_ms.wrapping_sub(self.last_activity_ms);
+        if idle_ms >= self.idle_pool_reclaim_ms {
+            if self.pending_udp.is_empty()
+                && (!self.chunk_pool.is_empty() || !self.datagram_pool.is_empty())
+                && !self.sessions.values().any(|s| s.wait_snd() > 0)
+            {
+                while self.chunk_pool.pop().is_some() {}
+                while self.datagram_pool.pop().is_some() {}
+            }
+            if idle_ms > self.idle_pool_reclaim_ms.saturating_mul(2) {
+                self.last_activity_ms = now_ms.wrapping_sub(self.idle_pool_reclaim_ms);
+            }
+        }
+
+        if self.sessions.is_empty() && self.sessions.capacity() > EMPTY_MAP_SHRINK_THRESHOLD {
+            self.sessions.shrink_to_fit();
+        }
+        if self.conv_index.is_empty() && self.conv_index.capacity() > EMPTY_MAP_SHRINK_THRESHOLD {
+            self.conv_index.shrink_to_fit();
+        }
+        if self.peer_addr_index.is_empty()
+            && self.peer_addr_index.capacity() > EMPTY_MAP_SHRINK_THRESHOLD
+        {
+            self.peer_addr_index.shrink_to_fit();
+        }
+        if self.session_created_at.is_empty()
+            && self.session_created_at.capacity() > EMPTY_MAP_SHRINK_THRESHOLD
+        {
+            self.session_created_at.shrink_to_fit();
+        }
+        if self.ip_session_create_log.is_empty()
+            && self.ip_session_create_log.capacity() > EMPTY_MAP_SHRINK_THRESHOLD
+        {
+            self.ip_session_create_log.shrink_to_fit();
+        }
     }
 
     /// Remove the sessions queued on `to_remove` (marking them dead first

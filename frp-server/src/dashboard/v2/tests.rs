@@ -65,7 +65,6 @@ fn proxy_info(name: &str, proxy_type: &str) -> crate::proxy::ProxyInfo {
         virtual_net: None,
         allow_users: Vec::new(),
         proxy_protocol_version: String::new(),
-        response_headers: HashMap::new(),
         compiled_response_headers: Default::default(),
         custom_domains: Vec::new(),
         route_by_http_user: String::new(),

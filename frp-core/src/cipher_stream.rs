@@ -362,9 +362,48 @@ struct CipherWriterState {
     /// write path. Moved out (via `mem::take`) only on the rare partial-write
     /// branch, then regrown on the next call.
     scratch: Vec<u8>,
+    /// Consecutive small (`<= 4096 B`) writes observed for `scratch` hysteresis shrink.
+    small_write_streak: u8,
 }
 
+const SMALL_CFB_WRITE_MAX_BYTES: usize = 4096;
+const SMALL_CFB_WRITE_SHRINK_STREAK: u8 = 16;
+const OVERSIZED_CFB_SCRATCH_CAP: usize = 8192;
+const SHRUNK_CFB_SCRATCH_CAP: usize = 4096;
+
 impl CipherWriterState {
+    #[inline]
+    fn record_write_len_and_prepare_scratch(&mut self, len: usize) {
+        if len > 0 {
+            if len <= SMALL_CFB_WRITE_MAX_BYTES {
+                self.small_write_streak = self.small_write_streak.saturating_add(1);
+            } else {
+                self.small_write_streak = 0;
+            }
+        }
+        self.scratch.clear();
+        if self.small_write_streak >= SMALL_CFB_WRITE_SHRINK_STREAK
+            && self.scratch.capacity() > OVERSIZED_CFB_SCRATCH_CAP
+        {
+            self.scratch.shrink_to(SHRUNK_CFB_SCRATCH_CAP);
+        }
+    }
+
+    #[inline]
+    fn recycle_drained_encrypted_buf(&mut self) {
+        self.scratch = self
+            .encrypted_buf
+            .take()
+            .expect("encrypted_buf is Some — checked by caller");
+        self.scratch.clear();
+        if self.small_write_streak >= SMALL_CFB_WRITE_SHRINK_STREAK
+            && self.scratch.capacity() > OVERSIZED_CFB_SCRATCH_CAP
+        {
+            self.scratch.shrink_to(SHRUNK_CFB_SCRATCH_CAP);
+        }
+        self.encrypted_write_pos = 0;
+    }
+
     /// `io::Result` rather than an infallible constructor (audit B2): the
     /// IV must come from the OS CSPRNG, and a failure there must surface as
     /// a per-connection error instead of aborting the process under
@@ -384,6 +423,7 @@ impl CipherWriterState {
             encrypted_buf: None,
             encrypted_write_pos: 0,
             scratch: Vec::new(),
+            small_write_streak: 0,
         })
     }
 
@@ -475,7 +515,7 @@ impl CipherWriterState {
             this.iv_sent = true;
             this.cfb = Some(CfbState::new(&this.key, &this.write_iv));
             // Encrypt into reusable scratch buffer — avoids buf.to_vec() allocation.
-            this.scratch.clear();
+            this.record_write_len_and_prepare_scratch(buf.len());
             this.scratch.extend_from_slice(buf);
             this.cfb
                 .as_mut()
@@ -484,6 +524,7 @@ impl CipherWriterState {
             let mut output = Vec::with_capacity(16 + this.scratch.len());
             output.extend_from_slice(&this.write_iv);
             output.extend_from_slice(&this.scratch);
+            this.scratch.clear();
             match Pin::new(&mut *inner).poll_write(cx, &output) {
                 Poll::Ready(Ok(n)) if n >= output.len() => {
                     return Poll::Ready(Ok(buf.len()));
@@ -525,13 +566,7 @@ impl CipherWriterState {
                     this.encrypted_write_pos += n;
                     if this.encrypted_write_pos >= pending.len() {
                         let written = pending.len(); // CFB does not expand; == original buf.len()
-                                                     // Return buffer to scratch to reuse allocation on next write.
-                        this.scratch = this
-                            .encrypted_buf
-                            .take()
-                            .expect("encrypted_buf is Some — checked above");
-                        this.scratch.clear();
-                        this.encrypted_write_pos = 0;
+                        this.recycle_drained_encrypted_buf();
                         return Poll::Ready(Ok(written));
                     } else {
                         cx.waker().wake_by_ref();
@@ -543,18 +578,18 @@ impl CipherWriterState {
             }
         }
 
+        this.record_write_len_and_prepare_scratch(buf.len());
         let cfb = this
             .cfb
             .as_mut()
             .expect("IV must be sent before encrypting");
-        this.scratch.clear();
-        if buf.len() <= 1024 && this.scratch.capacity() > 8192 {
-            this.scratch.shrink_to(1024);
-        }
         this.scratch.extend_from_slice(buf);
         cfb.encrypt(&mut this.scratch);
         match Pin::new(&mut *inner).poll_write(cx, &this.scratch) {
-            Poll::Ready(Ok(n)) if n >= this.scratch.len() => Poll::Ready(Ok(buf.len())),
+            Poll::Ready(Ok(n)) if n >= this.scratch.len() => {
+                this.scratch.clear();
+                Poll::Ready(Ok(buf.len()))
+            }
             Poll::Ready(Ok(0)) => {
                 Poll::Ready(Err(io::Error::new(io::ErrorKind::WriteZero, "write zero")))
             }
@@ -631,12 +666,7 @@ impl CipherWriterState {
                     this.encrypted_write_pos += n;
                     if this.encrypted_write_pos >= pending.len() {
                         // Return buffer to scratch to reuse allocation.
-                        this.scratch = this
-                            .encrypted_buf
-                            .take()
-                            .expect("encrypted_buf is Some — checked above");
-                        this.scratch.clear();
-                        this.encrypted_write_pos = 0;
+                        this.recycle_drained_encrypted_buf();
                     } else {
                         cx.waker().wake_by_ref();
                         return Poll::Pending;
@@ -1559,5 +1589,61 @@ mod tests {
             );
             assert_eq!(fast_dec.used, ref_dec.used, "used mismatch for len={len}");
         }
+    }
+
+    #[tokio::test]
+    async fn scratch_hysteresis_keeps_capacity_on_single_small_write_and_shrinks_after_streak() {
+        let (client, server) = duplex(512 * 1024);
+        let mut writer = CipherWriter::new(client, TEST_KEY).expect("rng");
+        let mut reader = CipherReader::new(server, TEST_KEY);
+
+        let reader_task = tokio::spawn(async move {
+            let mut out = Vec::new();
+            reader.read_to_end(&mut out).await.unwrap();
+            out
+        });
+
+        let big = vec![0x5Au8; 32 * 1024];
+        let small = vec![0xA5u8; 512];
+        let mut expected = Vec::with_capacity(big.len() + 16 * small.len());
+
+        // Ensure iv_sent is already true or test straight from first write:
+        // write a 32 KiB chunk so scratch grows > 8192.
+        writer.flush().await.unwrap();
+        writer.write_all(&big).await.unwrap();
+        writer.flush().await.unwrap();
+        expected.extend_from_slice(&big);
+        assert!(
+            writer.state.scratch.capacity() > 8192,
+            "32 KiB write must grow scratch capacity > 8192 (got {})",
+            writer.state.scratch.capacity()
+        );
+
+        for i in 1..=15 {
+            writer.write_all(&small).await.unwrap();
+            writer.flush().await.unwrap();
+            expected.extend_from_slice(&small);
+            assert!(
+                writer.state.scratch.capacity() > 8192,
+                "scratch capacity > 8192 must survive small write {i}/15 (got {})",
+                writer.state.scratch.capacity()
+            );
+        }
+
+        // 16th consecutive <= 4096 B write triggers hysteresis shrink.
+        writer.write_all(&small).await.unwrap();
+        writer.flush().await.unwrap();
+        expected.extend_from_slice(&small);
+        assert!(
+            writer.state.scratch.capacity() <= 8192,
+            "scratch capacity must shrink <= 8192 on 16th small write (got {})",
+            writer.state.scratch.capacity()
+        );
+
+        writer.shutdown().await.unwrap();
+        drop(writer);
+
+        let got = reader_task.await.unwrap();
+        assert_eq!(got, expected);
     }
 }

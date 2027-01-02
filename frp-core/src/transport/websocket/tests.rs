@@ -1848,3 +1848,58 @@ async fn ws_oversized_poll_write_and_vectored_clamp_to_max_frame_payload() {
     assert_eq!(&back[payload.len()..], payload.as_slice());
     srv_task.await.unwrap();
 }
+
+#[tokio::test]
+async fn scratch_hysteresis_keeps_capacity_on_single_small_write_and_shrinks_after_streak() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (client_raw, server_raw) = tokio::io::duplex(512 * 1024);
+    let mut ws = WsByteStream::from_raw(Box::new(client_raw), true);
+    let mut server = WsByteStream::from_raw(Box::new(server_raw), false);
+
+    let reader_task = tokio::spawn(async move {
+        let mut out = Vec::new();
+        server.read_to_end(&mut out).await.unwrap();
+        out
+    });
+
+    let big = vec![0x3Cu8; 32 * 1024];
+    let small = vec![0xC3u8; 512];
+    let mut expected = Vec::with_capacity(big.len() + 16 * small.len());
+
+    ws.write_all(&big).await.unwrap();
+    ws.flush().await.unwrap();
+    expected.extend_from_slice(&big);
+    assert!(
+        ws.write_buf.capacity() > 8192,
+        "32 KiB write must grow write_buf capacity > 8192 (got {})",
+        ws.write_buf.capacity()
+    );
+
+    for i in 1..=15 {
+        ws.write_all(&small).await.unwrap();
+        ws.flush().await.unwrap();
+        expected.extend_from_slice(&small);
+        assert!(
+            ws.write_buf.capacity() > 8192,
+            "write_buf capacity > 8192 must survive small write {i}/15 (got {})",
+            ws.write_buf.capacity()
+        );
+    }
+
+    // 16th consecutive <= 4096 B write/flush triggers hysteresis shrink.
+    ws.write_all(&small).await.unwrap();
+    ws.flush().await.unwrap();
+    expected.extend_from_slice(&small);
+    assert!(
+        ws.write_buf.capacity() <= 8192,
+        "write_buf capacity must shrink <= 8192 on 16th small write (got {})",
+        ws.write_buf.capacity()
+    );
+
+    ws.shutdown().await.unwrap();
+
+    let got = reader_task.await.unwrap();
+    drop(ws);
+    assert_eq!(got, expected);
+}

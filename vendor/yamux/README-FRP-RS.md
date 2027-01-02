@@ -253,10 +253,17 @@ was the last per-chunk allocation in the frp-rs bridge data path.
 
 ### What changed
 
-- `Connection::new` creates a connection-scoped
-  `crossbeam_queue::ArrayQueue<Vec<u8>>` (cap 16, ≤ ~256 KiB per
-  connection with the 16 KiB default) and threads it into `frame::Io`
-  and every `Stream` (`src/connection.rs`, `src/connection/stream.rs`).
+- `Connection::new` / `Connection::new_split` creates a connection-scoped
+  `crossbeam_queue::ArrayQueue<Vec<u8>>` sized from `Config::body_pool_cap`
+  (`Config::set_body_pool_cap`, default cap `16`, clamped to `>= 1`) and
+  threads it into `frame::Io` and every `Stream` (`src/lib.rs`,
+  `src/connection.rs`, `src/connection/stream.rs`).
+- Idle connections progressively reclaim pooled slabs across quiet outbound
+  keepalive `Ping` ticks (`data_io_since_ping` / `quiet_ping_ticks` in
+  `src/connection.rs`): only pooled-size `Tag::Data` frames
+  (`>= MIN_POOLED_BODY_LEN`, 4 KiB) mark an interval active, while quiet
+  intervals trim `body_pool` to `<= 1` buffer on quiet tick `2` and drain it
+  to `0` on quiet tick `3` even when persistent streams remain open.
 - `Stream::poll_write` pops a buffer from the pool and copies the chunk
   into it instead of allocating (`src/connection/stream.rs`); a full
   pool just allocates fresh — the pool is a cache, not a guarantee.
@@ -381,31 +388,31 @@ this audit records that gap rather than closing over it.
 ### Busy loop after shutdown: no reachable path
 
 The port's one terminal state, `ConnectionState::Closed`, returns
-`Poll::Ready(None)` (`vendor/yamux/src/connection.rs:240`) or
-`Poll::Ready(Err(ConnectionError::Closed))` (`:183`) — a caller that keeps
+`Poll::Ready(None)` (`vendor/yamux/src/connection.rs:241`) or
+`Poll::Ready(Err(ConnectionError::Closed))` (`:184`) — a caller that keeps
 polling a closed connection would indeed spin. There are **four** live poll
 sites under `tcp-mux`, and all four treat that as terminal:
 
-- the server acceptor (`frp-core/src/mux.rs:1259` is its `select!`; terminal at
-  `:1398`/`:1402`) — `break` on `Some(Err(e))`/`None`, with a persistent
+- the server acceptor (`frp-core/src/mux.rs:1321` is its `select!`; terminal at
+  `:1469`/`:1473`) — `break` on `Some(Err(e))`/`None`, with a persistent
   `keepalive_timer.tick()` branch;
-- the client driver (`frp-core/src/mux.rs:1696`/`:1701`) — same, inside a
+- the client driver (`frp-core/src/mux.rs:1807`/`:1812`) — same, inside a
   `select!` whose other branch is a synchronous single poll (never parks);
-- the XTCP P2P driver (`frp-core/src/xtcp_p2p.rs:1205`/`:1211`) — tick-bounded;
-- the XTCP tunnel driver (`frp-core/src/xtcp_session.rs:856`/`:1009`, terminal at
-  `:1091`/`:1095`) — timeout-bounded.
+- the XTCP P2P driver (`frp-core/src/xtcp_p2p.rs:1206`/`:1212`) — tick-bounded;
+- the XTCP tunnel driver (`frp-core/src/xtcp_session.rs:857`/`:1010`, terminal at
+  `:1092`/`:1096`) — timeout-bounded.
 
 So a `Ready`-forever terminal state has no caller that can keep polling it.
 
 ### Blocked write: enforced **above** the port, not inside it
 
 `Active::poll` drives writes through `Active::poll_writes`
-(`vendor/yamux/src/connection.rs:612`) using `Writer::poll_finish_current` /
+(`vendor/yamux/src/connection.rs:646`) using `Writer::poll_finish_current` /
 `poll_send_frame` / `poll_flush_io` (`vendor/yamux/src/frame/io.rs:125-141`)
 and, when the transport is not writable, falls through to `return Poll::Pending`
-(`vendor/yamux/src/connection.rs:606`) after the socket registered its waker. The crate itself still has **no
+(`vendor/yamux/src/connection.rs:640`) after the socket registered its waker. The crate itself still has **no
 write deadline** — `grep -rn "write_timeout\|WriteTimeout\|write deadline"
-vendor/yamux/src/` is empty and `Config` (`vendor/yamux/src/lib.rs:102-128`) has
+vendor/yamux/src/` is empty and `Config` (`vendor/yamux/src/lib.rs:102-131`) has
 no timeout field — and it is deliberately runtime-agnostic, so a timer cannot
 live there without a new dependency.
 
@@ -554,16 +561,16 @@ nothing about this crate's test targets.
 | File | Changed lines | What |
 |------|---------------|------|
 | `Cargo.toml` | 23 (`+23/-0`) | `crossbeam-queue = "0.3"` (body-pool patch); restored `[dev-dependencies.quickcheck]` + empty `[workspace]` (vendoring repair); the unused `[dependencies.tokio]` is removed (write-path split no longer needs it) |
-| `src/connection.rs` | 495 (`+394/-101`) | per-stream RST on inbound cap; exact outbound-ACK counter; threads the body pool into `Active`/`frame::Writer`; `new_split` + driver-owned `Writer` with burst flush (`poll_writes`, `writer_needs_flush`, `reply_in_flight`); wires `Rtt::with_ping_interval(cfg.ping_interval)` and inbound `Stream::send_initial_window_update` |
+| `src/connection.rs` | 556 (`+455/-101`) | per-stream RST on inbound cap; exact outbound-ACK counter; configurable `body_pool_cap` + quiet-ping-tick `body_pool` drain (`>= MIN_POOLED_BODY_LEN` `Data` activity gate, `<= 1` on tick 2, `0` on tick 3) + hidden pool-length observers; `new_split` + driver-owned `Writer` with burst flush (`poll_writes`, `writer_needs_flush`, `reply_in_flight`); wires `Rtt::with_ping_interval(cfg.ping_interval)` and inbound `Stream::send_initial_window_update` |
 | `src/connection/rtt.rs` | 202 (`+183/-19`) | `DEFAULT_PING_INTERVAL`, `Rtt::with_ping_interval`, phase-locked `next_ping_deadline` grid with `>= ping_interval` delay re-anchoring in `next_ping`, `Arbitrary` update, and unit tests (`#5730`) |
 | `src/connection/stream/flow_control.rs` | 384 (`+347/-37`) | receive-window cap clamp; seed-RTT growth gate (`window_growth_gate_open`); `initial_stream_receive_window` baseline + `pending_initial_window_update` initial delta without false BDP doubling (`#5685`) |
-| `src/lib.rs` | 433 (`+416/-17`) | `initial_stream_receive_window`, `max_stream_receive_window`, `window_growth_seed_rtt` (`WINDOW_GROWTH_SEED_RTT` default seed), and `ping_interval` fields + accessors + cross-field window assertions (`DEFAULT_CREDIT = 256 KiB` preserved); `web_time::Duration` import; `#[cfg(test)] impl Arbitrary for Config` repair + config invariant tests |
-| `src/frame/io.rs` | 366 (`+278/-88`) | `Io` split into `Reader`/`Writer`; pooled read/write bodies (`body_len >= 4096` threshold, `vec![0u8; len]` + `ZERO_CHUNK` slab fill under `opt-level = "z"`), `split_send_size` field, body return at `WriteState::Body` completion; `poll_finish_current`/`poll_send_frame`/`poll_flush_io` |
+| `src/lib.rs` | 452 (`+435/-17`) | `initial_stream_receive_window`, `max_stream_receive_window`, `window_growth_seed_rtt` (`WINDOW_GROWTH_SEED_RTT` default seed), `ping_interval`, and `body_pool_cap` (`set_body_pool_cap` / `body_pool_cap`) fields + accessors + cross-field window assertions (`DEFAULT_CREDIT = 256 KiB` preserved); `web_time::Duration` import; `#[cfg(test)] impl Arbitrary for Config` repair + config invariant tests |
+| `src/frame/io.rs` | 368 (`+280/-88`) | `Io` split into `Reader`/`Writer`; `pub(crate) const MIN_POOLED_BODY_LEN = 4096` + pooled read/write bodies (`vec![0u8; len]` + `ZERO_CHUNK` slab fill under `opt-level = "z"`), `split_send_size` field, body return at `WriteState::Body` completion; `poll_finish_current`/`poll_send_frame`/`poll_flush_io` |
 | `src/chunks.rs` | 86 (`+79/-7`) | coalesce small (`<= 4096 B`) incoming chunks up to `16 KiB` per tail `Chunk`; shrink drained `VecDeque` capacity > 64 back to 16; unit tests |
 | `src/connection/stream.rs` | 91 (`+89/-2`) | body-pool field + `poll_write` reuse + immediate `poll_read` consumed-chunk return (`capacity >= 4096`); `send_initial_window_update` + `Shared::has_pending_initial_window_update` (`#5685`); test call site gains the pool (repair #2 above) |
 | `src/connection/closing.rs` | 106 (`+53/-53`) | takes ownership of the `frame::Writer` transferred from `Active` and drains it (`poll_drain`) |
 | `src/frame/header.rs` | 4 (`+4/-0`) | `#[allow(dead_code)]` on `internal_error()` |
-| `src/frame.rs` | 6 (`+5/-1`) | same, on `Frame::internal_error()` |
+| `src/frame.rs` | 8 (`+6/-2`) | `pub(crate) mod io` + `#[allow(dead_code)]` on `Frame::internal_error()` |
 | `Cargo.lock` | — | present in the tarball, not vendored (regenerated by the standalone check) |
 | `LICENSE-APACHE`, `LICENSE-MIT` | added | license files, copied verbatim from upstream |
 | `README-FRP-RS.md` | added | this file |

@@ -624,9 +624,10 @@ struct FileMemoEntry {
     hash: Option<[u8; 32]>,
 }
 
-static FILE_HASH_MEMO: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, FileMemoEntry>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+const MAX_FILE_HASH_MEMO: usize = 64;
+
+static FILE_HASH_MEMO: std::sync::Mutex<VecDeque<(std::path::PathBuf, FileMemoEntry)>> =
+    std::sync::Mutex::new(VecDeque::new());
 
 /// SHA-256 of a file's contents, or `None` when the file cannot be read.
 ///
@@ -722,19 +723,25 @@ fn file_hash(path: &str) -> Option<[u8; 32]> {
         },
         None => true,
     };
+    let path_ref = std::path::Path::new(path);
     // Lookup under a short lock only: the memo must not be held across the
     // blocking read + SHA-256 below (that would serialize concurrent dials
     // on unrelated paths and do blocking I/O under the mutex).
-    let memo_hit = {
-        let memo = FILE_HASH_MEMO.lock().unwrap_or_else(|e| e.into_inner());
-        if settled {
-            match memo.get(std::path::Path::new(path)) {
-                Some(entry) if entry.stat == stat => Some(entry.hash),
-                _ => None,
-            }
+    let memo_hit = if settled {
+        let mut memo = FILE_HASH_MEMO.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = memo
+            .iter()
+            .position(|(p, entry)| p == path_ref && entry.stat == stat)
+        {
+            let item = memo.remove(pos).expect("index came from position()");
+            let hash = item.1.hash;
+            memo.push_back(item);
+            Some(hash)
         } else {
             None
         }
+    } else {
+        None
     };
     if let Some(hash) = memo_hit {
         return hash;
@@ -750,10 +757,18 @@ fn file_hash(path: &str) -> Option<[u8; 32]> {
     // Re-insert outside the read (last-writer-wins): a concurrent dial may
     // have inserted a fresher entry meanwhile; a duplicate read on a race
     // is harmless — both computed the same content hash.
-    FILE_HASH_MEMO
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(std::path::PathBuf::from(path), FileMemoEntry { stat, hash });
+    {
+        let mut memo = FILE_HASH_MEMO.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = memo.iter().position(|(p, _)| p == path_ref) {
+            memo.remove(pos);
+        }
+        if settled {
+            while memo.len() >= MAX_FILE_HASH_MEMO {
+                memo.pop_front();
+            }
+            memo.push_back((std::path::PathBuf::from(path), FileMemoEntry { stat, hash }));
+        }
+    }
     hash
 }
 
@@ -1752,5 +1767,121 @@ mod connector_cache_tests {
             file_stat_with_cache(&cache, &p, t0, ttl, |_| stamp1);
         }
         assert_eq!(cache.lock().unwrap().len(), MAX_FILE_STAT_CACHE);
+    }
+
+    #[test]
+    fn file_hash_memo_caps_at_64_entries() {
+        let _build_serial = super::CONNECTOR_BUILD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        FILE_HASH_MEMO
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+
+        let dir = tempfile::tempdir().unwrap();
+        let settled_mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let p0 = dir.path().join("memo-lru-0.pem");
+        let p1 = dir.path().join("memo-lru-1.pem");
+        for (p, cn) in [(&p0, "lru-zero"), (&p1, "lru-one")] {
+            std::fs::write(p, dummy_ca_pem(cn)).unwrap();
+            let f = std::fs::File::options().write(true).open(p).unwrap();
+            f.set_modified(settled_mtime).unwrap();
+        }
+        let p0_str = p0.to_str().unwrap();
+        let p1_str = p1.to_str().unwrap();
+
+        // Populate 64 entries: [p0, p1, missing-2 .. missing-63].
+        assert!(file_hash(p0_str).is_some());
+        assert!(file_hash(p1_str).is_some());
+        for i in 2..64 {
+            assert!(file_hash(&format!("/nonexistent/tls-hash-memo-cap-{i}.pem")).is_none());
+        }
+        assert_eq!(
+            FILE_HASH_MEMO
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            64
+        );
+
+        // Touch p0 so p0 becomes MRU and p1 becomes the oldest LRU victim.
+        let reads_before_hit = file_read_count();
+        assert!(file_hash(p0_str).is_some());
+        assert_eq!(file_read_count(), reads_before_hit, "p0 must hit memo");
+
+        // An unsettled file (mtime < 100 ms old) must NOT be inserted into
+        // FILE_HASH_MEMO and must NOT evict the oldest settled entry (p1).
+        let unsettled_path = dir.path().join("memo-unsettled.pem");
+        std::fs::write(&unsettled_path, dummy_ca_pem("lru-unsettled")).unwrap();
+        {
+            let f = std::fs::File::options()
+                .write(true)
+                .open(&unsettled_path)
+                .unwrap();
+            f.set_modified(std::time::SystemTime::now()).unwrap();
+        }
+        let unsettled_str = unsettled_path.to_str().unwrap();
+        assert!(file_hash(unsettled_str).is_some());
+        {
+            let memo = FILE_HASH_MEMO.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                !memo.iter().any(|(p, _)| p == unsettled_path.as_path()),
+                "unsettled (< 100 ms mtime) file must not be inserted into FILE_HASH_MEMO"
+            );
+            assert_eq!(
+                memo.len(),
+                64,
+                "FILE_HASH_MEMO length must remain 64 after unsettled file read"
+            );
+            assert_eq!(
+                memo.front().map(|(p, _)| p.as_path()),
+                Some(p1.as_path()),
+                "unsettled file read must not evict oldest settled entry p1"
+            );
+        }
+
+        // Insert 65th distinct path: p1 (LRU) must be evicted while p0 survives,
+        // and inserting up to 80 distinct paths must never exceed 64 entries.
+        for i in 64..80 {
+            let p = format!("/nonexistent/tls-hash-memo-cap-{i}.pem");
+            assert!(file_hash(&p).is_none());
+            let len = FILE_HASH_MEMO
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len();
+            assert!(
+                len <= 64,
+                "FILE_HASH_MEMO exceeded 64-entry cap at i={i}: len={len}"
+            );
+            if i == 64 {
+                let before_p0 = file_read_count();
+                assert!(file_hash(p0_str).is_some());
+                assert_eq!(
+                    file_read_count(),
+                    before_p0,
+                    "recently touched p0 must survive 65th insert"
+                );
+                let before_p1 = file_read_count();
+                assert!(file_hash(p1_str).is_some());
+                assert_eq!(
+                    file_read_count(),
+                    before_p1 + 1,
+                    "oldest untouched p1 must be evicted at 65th insert"
+                );
+            }
+        }
+        assert_eq!(
+            FILE_HASH_MEMO
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            64
+        );
+        FILE_HASH_MEMO
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 }

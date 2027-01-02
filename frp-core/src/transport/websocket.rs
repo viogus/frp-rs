@@ -35,6 +35,14 @@ const MAX_WS_VECT_SLICES: usize = 15;
 /// flooding empty/control frames cannot starve other tasks.
 const MAX_NO_PROGRESS_FRAMES_PER_POLL: u32 = 1024;
 
+/// Hysteresis shrink parameters for `WsByteStream::write_buf`: shrink buffers
+/// larger than 8 KiB down to 4160 B (4096 B payload + framing headroom) only
+/// after 16 consecutive small (`<= 4096 B`) frame writes/flushes.
+const SMALL_WS_WRITE_MAX_BYTES: usize = 4096;
+const SMALL_WS_WRITE_SHRINK_STREAK: u8 = 16;
+const OVERSIZED_WS_WRITE_BUF_CAP: usize = 8192;
+const SHRUNK_WS_WRITE_BUF_CAP: usize = 4096 + 64;
+
 /// A WebSocket-to-byte-stream adapter that implements AsyncRead/AsyncWrite.
 /// Converts between WebSocket messages and a byte stream suitable
 /// for use with the V1 protocol functions.
@@ -44,6 +52,8 @@ pub struct WsByteStream {
     write_buf: Vec<u8>,
     write_pos: usize,
     needs_flush: bool,
+    /// Consecutive small (`<= 4096 B`) writes observed for `write_buf` hysteresis shrink.
+    small_write_streak: u8,
     /// Payload length of the frame currently held in `write_buf` (i.e. the
     /// frame being drained after a partial write). The AsyncWrite contract
     /// mandates that the caller re-polls with that same data until `poll_write`
@@ -409,6 +419,7 @@ impl WsByteStream {
             write_buf: Vec::new(),
             write_pos: 0,
             needs_flush: false,
+            small_write_streak: 0,
             pending_frame_payload_len: 0,
             drain_completed: false,
             close_sent: false,
@@ -836,6 +847,7 @@ impl WsByteStream {
             write_buf,
             write_pos,
             needs_flush,
+            small_write_streak,
             pending_frame_payload_len,
             drain_completed,
             client_mode,
@@ -864,6 +876,7 @@ impl WsByteStream {
                             write_buf,
                             *client_mode,
                             raw.is_write_vectored(),
+                            *small_write_streak,
                         );
                         Poll::Ready(Ok((*pending_frame_payload_len).min(total_input)))
                     } else {
@@ -887,6 +900,12 @@ impl WsByteStream {
         let payload_len: usize = slices.iter().map(|s| s.len()).sum();
         if payload_len == 0 {
             return Poll::Ready(Ok(0));
+        }
+
+        if payload_len <= SMALL_WS_WRITE_MAX_BYTES {
+            *small_write_streak = small_write_streak.saturating_add(1);
+        } else {
+            *small_write_streak = 0;
         }
 
         if !*client_mode && raw.is_write_vectored() {
@@ -977,7 +996,12 @@ impl WsByteStream {
         *pending_frame_payload_len = payload_len;
         match Pin::new(raw.as_mut()).poll_write(cx, write_buf) {
             Poll::Ready(Ok(n)) if n >= write_buf.len() => {
-                Self::release_drained_write_buf(write_buf, *client_mode, raw.is_write_vectored());
+                Self::release_drained_write_buf(
+                    write_buf,
+                    *client_mode,
+                    raw.is_write_vectored(),
+                    *small_write_streak,
+                );
                 Poll::Ready(Ok(payload_len))
             }
             Poll::Ready(Ok(n)) => {
@@ -996,14 +1020,25 @@ impl WsByteStream {
     }
 
     #[inline]
-    fn release_drained_write_buf(write_buf: &mut Vec<u8>, client_mode: bool, raw_vectored: bool) {
+    fn release_drained_write_buf(
+        write_buf: &mut Vec<u8>,
+        client_mode: bool,
+        raw_vectored: bool,
+        small_write_streak: u8,
+    ) {
         if !client_mode && raw_vectored {
             *write_buf = Vec::new();
         } else {
             write_buf.clear();
-            let max_cap = MAX_WS_FRAME_PAYLOAD as usize + 1024;
-            if write_buf.capacity() > max_cap {
-                write_buf.shrink_to(MAX_WS_FRAME_PAYLOAD as usize + 64);
+            if small_write_streak >= SMALL_WS_WRITE_SHRINK_STREAK
+                && write_buf.capacity() > OVERSIZED_WS_WRITE_BUF_CAP
+            {
+                write_buf.shrink_to(SHRUNK_WS_WRITE_BUF_CAP);
+            } else {
+                let max_cap = MAX_WS_FRAME_PAYLOAD as usize + 1024;
+                if write_buf.capacity() > max_cap {
+                    write_buf.shrink_to(MAX_WS_FRAME_PAYLOAD as usize + 64);
+                }
             }
         }
     }
@@ -1058,6 +1093,7 @@ impl AsyncWrite for WsByteStream {
             write_buf,
             write_pos,
             needs_flush,
+            small_write_streak,
             drain_completed,
             client_mode,
             ..
@@ -1085,6 +1121,7 @@ impl AsyncWrite for WsByteStream {
                         write_buf,
                         *client_mode,
                         raw.is_write_vectored(),
+                        *small_write_streak,
                     );
                     *drain_completed = true;
                 }
@@ -1105,6 +1142,7 @@ impl AsyncWrite for WsByteStream {
             write_buf,
             write_pos,
             needs_flush,
+            small_write_streak,
             close_sent,
             pending_control_write,
             pending_control_pos,
@@ -1123,6 +1161,7 @@ impl AsyncWrite for WsByteStream {
                         write_buf,
                         *client_mode,
                         raw.is_write_vectored(),
+                        *small_write_streak,
                     );
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::WriteZero,
@@ -1138,6 +1177,7 @@ impl AsyncWrite for WsByteStream {
                             write_buf,
                             *client_mode,
                             raw.is_write_vectored(),
+                            *small_write_streak,
                         );
                     } else {
                         cx.waker().wake_by_ref();
