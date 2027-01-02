@@ -107,6 +107,20 @@ struct PluginResponse {
 /// - a path without a leading '/' gets one (so host:port + handler never
 ///   becomes host:porthandler or host:port//handler);
 /// - a missing scheme defaults to http://.
+fn has_http_scheme(s: &str) -> bool {
+    s.get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+}
+
+fn has_https_scheme(s: &str) -> bool {
+    s.get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+fn has_http_or_https_scheme(s: &str) -> bool {
+    has_http_scheme(s) || has_https_scheme(s)
+}
+
 fn join_plugin_base(addr: &str, path: &str) -> String {
     let addr = addr.trim_end_matches('/');
     let base = if path.is_empty() {
@@ -116,7 +130,7 @@ fn join_plugin_base(addr: &str, path: &str) -> String {
     } else {
         format!("{addr}/{path}")
     };
-    if base.starts_with("http://") || base.starts_with("https://") {
+    if has_http_or_https_scheme(&base) {
         base
     } else {
         format!("http://{base}")
@@ -189,7 +203,7 @@ impl HttpPluginManager {
                 // as-is and never fire, matching Go's fixed op set).
                 cfg.ops = cfg.ops.iter().map(|o| go_op_name(o)).collect();
                 let base = join_plugin_base(&cfg.addr, &cfg.path);
-                let client = if base.starts_with("https://") && !cfg.tls_verify {
+                let client = if has_https_scheme(&base) && !cfg.tls_verify {
                     // Go compat: tlsVerify=false → InsecureSkipVerify.
                     plugin_http_client_builder()
                         .tls_skip_verify(true)
@@ -920,5 +934,112 @@ mod tests {
             Ok(None),
             "unchange:true with explicit null content must return Ok(None)"
         );
+    }
+
+    #[test]
+    fn join_plugin_base_preserves_uppercase_http_and_https_schemes() {
+        assert_eq!(
+            join_plugin_base("HTTP://127.0.0.1:9000/", "/handler"),
+            "HTTP://127.0.0.1:9000/handler"
+        );
+        assert_eq!(
+            join_plugin_base("HTTPS://example.com:8443", "hook"),
+            "HTTPS://example.com:8443/hook"
+        );
+        assert_eq!(
+            join_plugin_base("Http://127.0.0.1:9000", "/handler"),
+            "Http://127.0.0.1:9000/handler"
+        );
+        assert_eq!(
+            join_plugin_base("Https://example.com:8443/", "hook"),
+            "Https://example.com:8443/hook"
+        );
+    }
+
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn uppercase_https_plugin_honors_tls_verify_false() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let cert_der = CertificateDer::from(cert.der().to_vec());
+        let key_der = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key.serialize_der()));
+
+        let provider = std::sync::Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+        let server_cfg = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server_cfg));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let mut buf = Vec::with_capacity(1024);
+            let mut tmp = [0u8; 1024];
+            let header_end = loop {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                match tls.read(&mut tmp).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                }
+            };
+            let headers = String::from_utf8_lossy(&buf[..header_end]);
+            let content_len = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, val) = line.split_once(':')?;
+                    name.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| val.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + content_len {
+                match tls.read(&mut tmp).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                }
+            }
+            let body = r#"{"reject":false,"unchange":true}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            tls.write_all(resp.as_bytes()).await.unwrap();
+            tls.flush().await.unwrap();
+            let _ = tls.shutdown().await;
+        });
+
+        let manager = HttpPluginManager::new(vec![frp_core::config::HttpPluginConfig {
+            name: "upper-https-hook".into(),
+            addr: format!("HTTPS://127.0.0.1:{port}"),
+            path: "/handler".into(),
+            ops: vec!["Login".into()],
+            timeout_seconds: Some(5),
+            timeout: 5,
+            enable_control: true,
+            tls_verify: false,
+        }]);
+
+        let res = manager
+            .notify("login", serde_json::json!({"user": "alice"}))
+            .await;
+        assert_eq!(
+            res,
+            Ok(None),
+            "HTTPS:// plugin with tls_verify=false must skip TLS cert verification and succeed"
+        );
+        srv.await.unwrap();
     }
 }

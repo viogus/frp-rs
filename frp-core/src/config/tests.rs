@@ -17313,3 +17313,96 @@ timeoutSeconds = -1
         "expected Go validation error after complete(), got: {err}"
     );
 }
+
+#[test]
+fn utf8_bom_accepted_across_toml_json_yaml_ini_and_includes() {
+    let srv = load_server_config_from_str("\u{feff}bindPort = 7000\n")
+        .expect("single leading UTF-8 BOM on server TOML str must parse");
+    assert_eq!(srv.bind_port, 7000);
+
+    let cli = load_client_config_from_str("\u{feff}serverPort = 7000\n")
+        .expect("single leading UTF-8 BOM on client TOML str must parse");
+    assert_eq!(cli.server_port, 7000);
+
+    let dir = tempfile::tempdir().unwrap();
+
+    let toml_path = dir.path().join("frpc.toml");
+    std::fs::write(
+        &toml_path,
+        "\u{feff}serverAddr = \"127.0.0.1\"\nserverPort = 7001\n",
+    )
+    .unwrap();
+    let cfg = load_client_config(toml_path.to_str().unwrap(), true)
+        .expect("BOM-prefixed .toml file must parse");
+    assert_eq!(cfg.server_port, 7001);
+
+    let json_path = dir.path().join("frpc.json");
+    std::fs::write(
+        &json_path,
+        "\u{feff}{\"serverAddr\": \"127.0.0.1\", \"serverPort\": 7002}\n",
+    )
+    .unwrap();
+    let cfg = load_client_config(json_path.to_str().unwrap(), true)
+        .expect("BOM-prefixed .json file must parse");
+    assert_eq!(cfg.server_port, 7002);
+
+    let yaml_path = dir.path().join("frpc.yaml");
+    std::fs::write(
+        &yaml_path,
+        "\u{feff}serverAddr: 127.0.0.1\nserverPort: 7003\n",
+    )
+    .unwrap();
+    let cfg = load_client_config(yaml_path.to_str().unwrap(), true)
+        .expect("BOM-prefixed .yaml file must parse");
+    assert_eq!(cfg.server_port, 7003);
+
+    let ini_path = dir.path().join("frpc.ini");
+    std::fs::write(
+        &ini_path,
+        "\u{feff}[common]\nserver_addr = 127.0.0.1\nserver_port = 7004\n",
+    )
+    .unwrap();
+    let cfg = load_client_config(ini_path.to_str().unwrap(), true)
+        .expect("BOM-prefixed .ini file must parse");
+    assert_eq!(cfg.server_port, 7004);
+
+    let inc_path = dir.path().join("included.toml");
+    std::fs::write(
+        &inc_path,
+        "\u{feff}[[proxies]]\nname = \"bom-inc-tcp\"\ntype = \"tcp\"\nlocalIP = \"127.0.0.1\"\nlocalPort = 8080\nremotePort = 18080\n",
+    )
+    .unwrap();
+    let main_with_inc = dir.path().join("frpc_with_inc.toml");
+    std::fs::write(
+        &main_with_inc,
+        "\u{feff}serverAddr = \"127.0.0.1\"\nserverPort = 7005\nincludes = [\"included.toml\"]\n",
+    )
+    .unwrap();
+    let cfg = load_client_config(main_with_inc.to_str().unwrap(), true)
+        .expect("BOM-prefixed main + included .toml files must parse");
+    assert_eq!(cfg.server_port, 7005);
+    assert_eq!(cfg.proxies.len(), 1);
+    assert_eq!(cfg.proxies[0].name, "bom-inc-tcp");
+
+    // Double leading BOM must still be rejected rather than stripped greedily.
+    assert!(
+        load_server_config_from_str("\u{feff}\u{feff}bindPort = 7000\n").is_err(),
+        "double UTF-8 BOM on server TOML str must be rejected"
+    );
+    assert!(
+        load_client_config_from_str("\u{feff}\u{feff}serverPort = 7000\n").is_err(),
+        "double UTF-8 BOM on client TOML str must be rejected"
+    );
+    let double_bom_toml = dir.path().join("double_bom.toml");
+    std::fs::write(&double_bom_toml, "\u{feff}\u{feff}serverPort = 7000\n").unwrap();
+    assert!(
+        load_client_config(double_bom_toml.to_str().unwrap(), true).is_err(),
+        "double UTF-8 BOM on TOML file must be rejected"
+    );
+    let double_bom_json = dir.path().join("double_bom.json");
+    std::fs::write(&double_bom_json, "\u{feff}\u{feff}{\"serverPort\": 7000}\n").unwrap();
+    assert!(
+        load_client_config(double_bom_json.to_str().unwrap(), true).is_err(),
+        "double UTF-8 BOM on JSON file must be rejected"
+    );
+}

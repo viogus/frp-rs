@@ -150,6 +150,10 @@ pub fn count_ports(ranges: &[PortsRange]) -> u16 {
 pub fn load_server_config_from_str(
     content: &str,
 ) -> Result<ServerConfig, Box<dyn std::error::Error>> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    if content.starts_with('\u{feff}') {
+        return Err("TOML parse error: unexpected duplicate UTF-8 BOM".into());
+    }
     let mut value: toml::Value =
         toml::from_str(content).map_err(|e| format!("TOML parse error: {e}"))?;
     expand_env_vars(&mut value);
@@ -181,6 +185,10 @@ pub fn load_server_config_from_str(
 pub fn load_client_config_from_str(
     content: &str,
 ) -> Result<ClientConfig, Box<dyn std::error::Error>> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    if content.starts_with('\u{feff}') {
+        return Err("TOML parse error: unexpected duplicate UTF-8 BOM".into());
+    }
     let mut value: toml::Value =
         toml::from_str(content).map_err(|e| format!("TOML parse error: {e}"))?;
     expand_env_vars(&mut value);

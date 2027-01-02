@@ -26,8 +26,14 @@ pub(super) fn parse_to_toml_value(
     content: &str,
     format: ConfigFormat,
 ) -> Result<toml::Value, Box<dyn std::error::Error>> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     match format {
-        ConfigFormat::Toml => Ok(toml::from_str(content)?),
+        ConfigFormat::Toml => {
+            if content.starts_with('\u{feff}') {
+                return Err("TOML parse error: unexpected duplicate UTF-8 BOM".into());
+            }
+            Ok(toml::from_str(content)?)
+        }
         ConfigFormat::Ini => ini_to_toml(content),
         ConfigFormat::Json => {
             let json_val: serde_json::Value = serde_json::from_str(content)?;
@@ -174,9 +180,8 @@ fn json_to_toml(v: serde_json::Value) -> toml::Value {
 /// (``<<``) error: …` for a merge key whose value is not a mapping or a sequence
 /// of mappings.
 fn yaml_to_toml(content: &str) -> Result<toml::Value, Box<dyn std::error::Error>> {
-    // `yaml-rust2`'s scanner does not strip a byte-order mark (its own TODO);
-    // the previous reader did, and config files are UTF-8.
-    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    // A single leading UTF-8 byte-order mark is stripped at entry to
+    // `parse_to_toml_value` across all config formats.
     // Tabs are checked before parsing because `yaml-rust2` accepts several
     // forms that Go frp (and the previous reader) reject; see the function.
     if let Some((line, column)) = yaml_indentation_tab(content) {
