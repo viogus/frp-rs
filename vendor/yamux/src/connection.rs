@@ -298,6 +298,19 @@ impl<T> Connection<T> {
             _ => 0,
         }
     }
+
+    /// Shareable observer returning the live length of this connection's body
+    /// pool even after `Connection` moves into a background driver task.
+    #[doc(hidden)]
+    pub fn body_pool_len_fn(&self) -> Arc<dyn Fn() -> usize + Send + Sync> {
+        match &self.inner {
+            ConnectionState::Active(active) => {
+                let pool = active.body_pool.clone();
+                Arc::new(move || pool.len())
+            }
+            _ => Arc::new(|| 0),
+        }
+    }
 }
 
 impl<T> Drop for Connection<T> {

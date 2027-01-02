@@ -1164,6 +1164,31 @@ where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    server_mux_from_halves_with_yamux_cfg(
+        read,
+        write,
+        mux_cfg,
+        yamux_config(mux_cfg),
+        accept_deadline,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+#[cfg(feature = "tcp-mux")]
+async fn server_mux_from_halves_with_yamux_cfg<R, W>(
+    read: R,
+    write: W,
+    mux_cfg: &TcpMuxConfig,
+    yamux_cfg: Config,
+    accept_deadline: tokio::time::Instant,
+    #[cfg(test)] pool_observer: Option<&mut Option<Arc<dyn Fn() -> usize + Send + Sync>>>,
+) -> Result<(YamuxStream, IncomingStreams), crate::Error>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     if matches!(mux_cfg.pre_login_gate, Some((0, _))) {
         return Err(crate::Error::Protocol(
             "yamux: pre-login stream limit is 0".into(),
@@ -1172,7 +1197,7 @@ where
 
     let activity = Arc::new(ActivityState::default());
     let stall = Arc::new(WriteStall::default());
-    let yamux_cfg = yamux_config(mux_cfg);
+    let ping_interval = yamux_cfg.ping_interval();
     let (read_reclaim_tx, mut read_reclaim_rx) = oneshot::channel::<R>();
     let read = ActivityRead {
         inner: DrainOnCloseRead {
@@ -1187,6 +1212,10 @@ where
     };
     let mut conn =
         Connection::new_split(read.compat(), VectoredWrite(write), yamux_cfg, Mode::Server);
+    #[cfg(test)]
+    if let Some(slot) = pool_observer {
+        *slot = Some(conn.body_pool_len_fn());
+    }
 
     // Accept the first stream — this is the control channel. Bounded by
     // the caller's accept deadline: without it, a client that completes
@@ -1257,6 +1286,19 @@ where
         .unwrap_or(keepalive_now);
     let mut keepalive_timer = tokio::time::interval_at(keepalive_start, keepalive);
     keepalive_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let ping_timer_active = !ping_interval.is_zero()
+        && (keepalive_overflowed || ping_interval < keepalive)
+        && keepalive_now.checked_add(ping_interval).is_some();
+    let ping_period = if ping_interval.is_zero() {
+        Duration::from_secs(10)
+    } else {
+        ping_interval
+    };
+    let ping_start = keepalive_now
+        .checked_add(ping_period)
+        .unwrap_or(keepalive_now);
+    let mut ping_timer = tokio::time::interval_at(ping_start, ping_period);
+    ping_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tokio::task::spawn(async move {
         let _force_close_keeper = _force_close_keeper;
         let mut accepted_streams: usize = 1;
@@ -1351,7 +1393,16 @@ where
                         debug!("yamux server: shutdown signal, stopping acceptor");
                         break;
                     }
-                    continue;
+                    match poll_fn(|cx| Poll::Ready(conn.poll_next_inbound(cx))).await {
+                        Poll::Ready(r) => r,
+                        Poll::Pending => continue,
+                    }
+                }
+                _ = ping_timer.tick(), if ping_timer_active => {
+                    match poll_fn(|cx| Poll::Ready(conn.poll_next_inbound(cx))).await {
+                        Poll::Ready(r) => r,
+                        Poll::Pending => continue,
+                    }
                 }
             };
 
@@ -1533,9 +1584,32 @@ where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    client_mux_from_halves_with_yamux_cfg(
+        read,
+        write,
+        mux_cfg,
+        yamux_config(mux_cfg),
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+#[cfg(feature = "tcp-mux")]
+async fn client_mux_from_halves_with_yamux_cfg<R, W>(
+    read: R,
+    write: W,
+    mux_cfg: &TcpMuxConfig,
+    yamux_cfg: Config,
+    #[cfg(test)] pool_observer: Option<&mut Option<Arc<dyn Fn() -> usize + Send + Sync>>>,
+) -> Result<(YamuxStream, YamuxSession), crate::Error>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let activity = Arc::new(ActivityState::default());
     let stall = Arc::new(WriteStall::default());
-    let yamux_cfg = yamux_config(mux_cfg);
+    let ping_interval = yamux_cfg.ping_interval();
     let read = ActivityRead {
         inner: read,
         state: activity.clone(),
@@ -1546,6 +1620,10 @@ where
     };
     let mut conn =
         Connection::new_split(read.compat(), VectoredWrite(write), yamux_cfg, Mode::Client);
+    #[cfg(test)]
+    if let Some(slot) = pool_observer {
+        *slot = Some(conn.body_pool_len_fn());
+    }
 
     // Open the first stream — this is the control channel.
     let control = poll_fn(|cx| conn.poll_new_outbound(cx))
@@ -1628,6 +1706,19 @@ where
             .unwrap_or(keepalive_now);
         let mut keepalive_timer = tokio::time::interval_at(keepalive_start, keepalive);
         keepalive_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let ping_timer_active = !ping_interval.is_zero()
+            && (keepalive_overflowed || ping_interval < keepalive)
+            && keepalive_now.checked_add(ping_interval).is_some();
+        let ping_period = if ping_interval.is_zero() {
+            Duration::from_secs(10)
+        } else {
+            ping_interval
+        };
+        let ping_start = keepalive_now
+            .checked_add(ping_period)
+            .unwrap_or(keepalive_now);
+        let mut ping_timer = tokio::time::interval_at(ping_start, ping_period);
+        ping_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 biased;
@@ -1775,6 +1866,28 @@ where
                             bg_alive.store(false, Ordering::Release);
                             break;
                         }
+                    }
+                }
+                // Periodic Yamux RTT/keepalive ping driver when `ping_interval < keepalive`
+                // (e.g. `10 s` ping interval under the `30 s` default keepalive or
+                // when `keepalive_overflowed` disabled `keepalive_timer`). Leaves
+                // `activity` and `consecutive_idle` untouched for `keepalive_timer`.
+                _ = ping_timer.tick(), if ping_timer_active => {
+                    match poll_fn(|cx| Poll::Ready(conn.poll_next_inbound(cx))).await {
+                        Poll::Ready(Some(Ok(_))) => {
+                            debug!("yamux client: inbound stream received on ping poll");
+                        }
+                        Poll::Ready(Some(Err(e))) => {
+                            warn!(error = %e, "yamux client: ping poll error: {e}");
+                            bg_alive.store(false, Ordering::Release);
+                            break;
+                        }
+                        Poll::Ready(None) => {
+                            debug!("yamux client: ping poll connection closed");
+                            bg_alive.store(false, Ordering::Release);
+                            break;
+                        }
+                        Poll::Pending => {}
                     }
                 }
                 // Exit when the last YamuxSession is dropped (shutdown_tx
@@ -3674,5 +3787,192 @@ mod tests {
         })
         .await
         .expect("idle_connection_drains_body_pool test timed out");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn production_mux_drivers_wake_on_ping_interval_and_drain_body_pool_before_keepalive() {
+        struct WritePingCounter<W> {
+            inner: W,
+            buf: Vec<u8>,
+            ping_requests: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl<W> WritePingCounter<W> {
+            fn scan_frames(&mut self) {
+                while self.buf.len() >= 12 {
+                    let tag = self.buf[1];
+                    let flags = u16::from_be_bytes([self.buf[2], self.buf[3]]);
+                    let len =
+                        u32::from_be_bytes([self.buf[8], self.buf[9], self.buf[10], self.buf[11]])
+                            as usize;
+                    let body_len = if tag == 0 { len } else { 0 };
+                    if self.buf.len() < 12 + body_len {
+                        break;
+                    }
+                    if tag == 2 && flags == 1 {
+                        self.ping_requests
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    self.buf.drain(..12 + body_len);
+                }
+            }
+        }
+
+        impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WritePingCounter<W> {
+            fn poll_write(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                data: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                let res = std::pin::Pin::new(&mut self.inner).poll_write(cx, data);
+                if let Poll::Ready(Ok(n)) = res {
+                    self.buf.extend_from_slice(&data[..n]);
+                    self.scan_frames();
+                }
+                res
+            }
+
+            fn poll_flush(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        for keepalive_interval in [Duration::from_secs(60), Duration::MAX] {
+            let (raw_client, raw_server) = tokio::io::duplex(512 * 1024);
+            let (client_read, client_write) = tokio::io::split(raw_client);
+            let (server_read, server_write) = tokio::io::split(raw_server);
+
+            let client_pings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let server_pings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let client_write = WritePingCounter {
+                inner: client_write,
+                buf: Vec::new(),
+                ping_requests: client_pings.clone(),
+            };
+            let server_write = WritePingCounter {
+                inner: server_write,
+                buf: Vec::new(),
+                ping_requests: server_pings.clone(),
+            };
+
+            let mux_cfg = TcpMuxConfig {
+                keepalive_interval,
+                idle_dead_timeout: idle_dead_timeout_from_secs(0),
+                ..Default::default()
+            };
+            let mut client_yamux_cfg = yamux_config(&mux_cfg);
+            client_yamux_cfg.set_ping_interval(Duration::from_millis(25));
+            client_yamux_cfg.set_body_pool_cap(8);
+            let mut server_yamux_cfg = yamux_config(&mux_cfg);
+            server_yamux_cfg.set_ping_interval(Duration::from_millis(25));
+            server_yamux_cfg.set_body_pool_cap(8);
+
+            let mut client_pool_obs = None;
+            let (mut cli_ctl, session) = client_mux_from_halves_with_yamux_cfg(
+                client_read,
+                client_write,
+                &mux_cfg,
+                client_yamux_cfg,
+                Some(&mut client_pool_obs),
+            )
+            .await
+            .expect("client_mux_from_halves");
+            // Queue 4 × 64 KiB frames on stream #1 before yielding so both
+            // production driver pools populate with recycled 64 KiB buffers.
+            let burst = vec![0xA5u8; 4 * 64 * 1024];
+            tokio::io::AsyncWriteExt::write_all(&mut cli_ctl, &burst)
+                .await
+                .expect("write 256 KiB burst on control stream");
+            tokio::io::AsyncWriteExt::flush(&mut cli_ctl)
+                .await
+                .expect("flush control stream");
+
+            let mut server_pool_obs = None;
+            let (mut srv_ctl, mut incoming) = server_mux_from_halves_with_yamux_cfg(
+                server_read,
+                server_write,
+                &mux_cfg,
+                server_yamux_cfg,
+                tokio::time::Instant::now() + Duration::from_secs(5),
+                Some(&mut server_pool_obs),
+            )
+            .await
+            .expect("server_mux_from_halves");
+            incoming.mark_logged_in();
+
+            let mut received = vec![0u8; 4 * 64 * 1024];
+            tokio::io::AsyncReadExt::read_exact(&mut srv_ctl, &mut received)
+                .await
+                .expect("read 256 KiB burst on server control stream");
+            assert!(received.iter().all(|&b| b == 0xA5));
+
+            let client_pool_len = client_pool_obs.expect("client pool observer");
+            let server_pool_len = server_pool_obs.expect("server pool observer");
+            tokio::task::yield_now().await;
+            assert!(
+                client_pool_len() >= 1,
+                "client body_pool must hold recycled buffers right after burst"
+            );
+            assert!(
+                server_pool_len() >= 1,
+                "server body_pool must hold recycled buffers right after burst"
+            );
+
+            // Sleep across >= 5 ping intervals (200 ms << 60 s keepalive_interval)
+            // while holding the control stream open with zero data I/O.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+
+            let c_pings = client_pings.load(std::sync::atomic::Ordering::Relaxed);
+            let s_pings = server_pings.load(std::sync::atomic::Ordering::Relaxed);
+            assert!(
+                c_pings >= 4,
+                "client driver must wake on ping_interval ({keepalive_interval:?} keepalive), got {c_pings} pings"
+            );
+            assert!(
+                s_pings >= 4,
+                "server driver must wake on ping_interval ({keepalive_interval:?} keepalive), got {s_pings} pings"
+            );
+            assert_eq!(
+                client_pool_len(),
+                0,
+                "client driver must drain body_pool across quiet ping_interval ticks ({keepalive_interval:?} keepalive)"
+            );
+            assert_eq!(
+                server_pool_len(),
+                0,
+                "server driver must drain body_pool across quiet ping_interval ticks ({keepalive_interval:?} keepalive)"
+            );
+            assert!(!session.is_closed());
+
+            let mut work = tokio::time::timeout(Duration::from_secs(1), session.open_stream())
+                .await
+                .expect("open_stream timeout")
+                .expect("open work stream");
+            tokio::io::AsyncWriteExt::write_all(&mut work, b"ping-ok")
+                .await
+                .expect("write work");
+            tokio::io::AsyncWriteExt::flush(&mut work)
+                .await
+                .expect("flush work");
+            let mut srv_work = tokio::time::timeout(Duration::from_secs(1), incoming.recv())
+                .await
+                .expect("incoming recv timeout")
+                .expect("accept work stream");
+            let mut out = [0u8; 7];
+            tokio::io::AsyncReadExt::read_exact(&mut srv_work, &mut out)
+                .await
+                .expect("read work");
+            assert_eq!(&out, b"ping-ok");
+        }
     }
 }
