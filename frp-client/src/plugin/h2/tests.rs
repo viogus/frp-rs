@@ -1,6 +1,6 @@
 use super::{
     build_http1_request_head, cap_chunk, header_value, parse_hex, parse_response_head,
-    serve_h2_connection, serve_h2_connection_shared, Backend, H2PluginShared,
+    serve_h2_connection, serve_h2_connection_shared, Backend, H2ConnConfig, H2PluginShared,
 };
 use std::collections::HashMap;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -135,9 +135,28 @@ fn real_ip() -> std::net::IpAddr {
     "198.51.100.23".parse().unwrap()
 }
 
+fn build_head_for_test<B>(
+    request: &http::Request<B>,
+    host_rewrite: &str,
+    request_headers: &HashMap<String, String>,
+    real_peer: std::net::IpAddr,
+    body_end_stream: bool,
+) -> Vec<u8> {
+    let cfg = H2ConnConfig::new(
+        String::new(),
+        host_rewrite.to_string(),
+        request_headers.clone(),
+        Backend::Plain {
+            host: String::new(),
+            port: 0,
+        },
+    );
+    build_http1_request_head(request, &cfg, real_peer, body_end_stream)
+}
+
 #[test]
 fn h2_head_appends_real_peer_when_no_client_xff() {
-    let head = head_lines(&build_http1_request_head(
+    let head = head_lines(&build_head_for_test(
         &build_req(None),
         "",
         &HashMap::new(),
@@ -153,7 +172,7 @@ fn h2_head_appends_real_peer_when_no_client_xff() {
 
 #[test]
 fn h2_head_preserves_client_chain_and_appends_real_peer() {
-    let head = head_lines(&build_http1_request_head(
+    let head = head_lines(&build_head_for_test(
         &build_req(Some(&["203.0.113.9", "10.0.0.4"])),
         "",
         &HashMap::new(),
@@ -172,7 +191,7 @@ fn h2_head_preserves_client_chain_and_appends_real_peer() {
 fn h2_head_configured_xff_replaces_chain_and_peer() {
     let mut headers = HashMap::new();
     headers.insert("X-Forwarded-For".to_string(), "192.0.2.1".to_string());
-    let head = head_lines(&build_http1_request_head(
+    let head = head_lines(&build_head_for_test(
         &build_req(Some(&["203.0.113.9"])),
         "",
         &headers,
@@ -203,7 +222,7 @@ fn h2_head_configured_xff_replaces_chain_and_peer() {
 /// two and dropped the row.
 #[test]
 fn h2_head_empty_client_xff_row_kept_in_chain() {
-    let head = head_lines(&build_http1_request_head(
+    let head = head_lines(&build_head_for_test(
         &build_req(Some(&[""])),
         "",
         &HashMap::new(),
@@ -224,7 +243,7 @@ fn h2_head_empty_client_xff_row_kept_in_chain() {
 /// emitted verbatim (`X-Forwarded-For:  192.0.2.1 , ...`).
 #[test]
 fn h2_head_padded_client_xff_row_outer_trimmed() {
-    let head = head_lines(&build_http1_request_head(
+    let head = head_lines(&build_head_for_test(
         &build_req(Some(&[" 192.0.2.1 "])),
         "",
         &HashMap::new(),
@@ -254,7 +273,7 @@ fn req_with(method: &str, headers: &[(&str, &str)]) -> http::Request<bytes::Byte
 }
 
 fn head_of(request: &http::Request<bytes::Bytes>, body_end_stream: bool) -> String {
-    head_lines(&build_http1_request_head(
+    head_lines(&build_head_for_test(
         request,
         "",
         &HashMap::new(),
@@ -1975,4 +1994,103 @@ async fn backend_pool_evicts_expired_and_peer_closed_conns_without_take() {
         base_tasks,
         "Drop for BackendPool must abort its background reaper task"
     );
+}
+
+#[test]
+fn precompiled_headers_and_direct_xff_preserve_empty_row_and_padding_semantics() {
+    let peer: std::net::IpAddr = "203.0.113.7".parse().unwrap();
+
+    // 1. Empty inbound `x-forwarded-for: ` row produces `X-Forwarded-For: , 203.0.113.7`.
+    let mut configured = HashMap::new();
+    configured.insert(
+        "X-Custom-Override".to_string(),
+        "  overridden-val  ".to_string(),
+    );
+    configured.insert("Host".to_string(), "ignored-host.example".to_string());
+    configured.insert("Connection".to_string(), "keep-alive".to_string());
+    configured.insert("Transfer-Encoding".to_string(), "chunked".to_string());
+    configured.insert("X-Evil-Crlf".to_string(), "bad\r\nvalue".to_string());
+
+    let shared = H2PluginShared::new(
+        "127.0.0.1:8080".to_string(),
+        "rewritten.example:8080".to_string(),
+        configured,
+        Backend::Plain {
+            host: "127.0.0.1".to_string(),
+            port: 8080,
+        },
+    );
+    assert!(shared
+        .cfg
+        .override_names_lower
+        .contains("x-custom-override"));
+    assert!(shared.cfg.override_names_lower.contains("x-evil-crlf"));
+    assert!(!shared.cfg.configured_xff);
+    assert_eq!(
+        shared.cfg.injectable_headers,
+        vec![(
+            "X-Custom-Override".to_string(),
+            b"overridden-val".to_vec()
+        )],
+        "Host, hop-by-hop, and CRLF values must be filtered at precompile time and values pre-trimmed"
+    );
+
+    let req_empty_xff = http::Request::builder()
+        .method("GET")
+        .uri("https://orig.example/api?q=1")
+        .header("x-forwarded-for", "")
+        .header("x-custom-override", "inbound-old")
+        .header("x-evil-crlf", "inbound-also-replaced")
+        .header("x-keep", "  kept  ")
+        .header("host", "inbound-host.example")
+        .header("keep-alive", "timeout=5")
+        .body(bytes::Bytes::new())
+        .unwrap();
+    let head_empty = head_lines(&build_http1_request_head(
+        &req_empty_xff,
+        &shared.cfg,
+        peer,
+        true,
+    ));
+    assert!(
+        head_empty.contains("X-Forwarded-For: , 203.0.113.7\r\n"),
+        "empty inbound XFF row must produce `, 203.0.113.7`, head:\n{head_empty}"
+    );
+    assert!(
+        head_empty.contains("Host: rewritten.example:8080\r\n"),
+        "host_rewrite must win over inbound and configured Host, head:\n{head_empty}"
+    );
+    assert!(
+        head_empty.contains("X-Custom-Override: overridden-val\r\n")
+            && !head_empty.contains("inbound-old"),
+        "case-insensitive request_headers override must replace inbound row, head:\n{head_empty}"
+    );
+    assert!(
+        !head_empty.contains("inbound-also-replaced") && !head_empty.contains("X-Evil-Crlf"),
+        "CRLF configured override must suppress inbound row without injecting CRLF, head:\n{head_empty}"
+    );
+    assert!(
+        head_empty.contains("x-keep: kept\r\n") && !head_empty.contains("keep-alive"),
+        "inbound non-overridden headers stay trimmed and hop-by-hop headers stay dropped, head:\n{head_empty}"
+    );
+
+    // 2. Multi-row + padded rows produce `192.0.2.1 , 198.51.100.2, 203.0.113.7`.
+    let req_multi_xff = http::Request::builder()
+        .method("GET")
+        .uri("https://orig.example/multi")
+        .header("x-forwarded-for", " 192.0.2.1 ")
+        .header("x-forwarded-for", "198.51.100.2")
+        .body(bytes::Bytes::new())
+        .unwrap();
+    let head_multi = head_lines(&build_http1_request_head(
+        &req_multi_xff,
+        &shared.cfg,
+        peer,
+        true,
+    ));
+    assert!(
+        head_multi.contains("X-Forwarded-For: 192.0.2.1 , 198.51.100.2, 203.0.113.7\r\n"),
+        "multi-row + padded XFF must outer-trim while keeping inner spacing, head:\n{head_multi}"
+    );
+    assert_eq!(head_multi.matches("X-Forwarded-For").count(), 1);
 }

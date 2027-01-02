@@ -195,7 +195,7 @@ fn all_message_variants() -> Vec<FrpMessage> {
         }),
     ];
     // The three `Vnet*` variants carry `#[cfg(feature = "vnet")]`
-    // (frp-core/src/msg.rs:694-699), so this extend is the base binding's
+    // (frp-core/src/msg.rs:695-700), so this extend is the base binding's
     // only mutation and disappears without the feature. Rebuilding into a
     // `mut` local inside the gate keeps `mut` present exactly where it is
     // used, instead of leaving an unused `mut` that `-D warnings` rejects.

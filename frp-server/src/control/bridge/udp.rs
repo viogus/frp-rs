@@ -8,6 +8,25 @@ use super::*;
 /// `WouldBlock`); bursts amortize per-packet flush syscalls / cipher blocks.
 const UDP_FLUSH_BATCH_MAX: usize = 16;
 
+/// Clear `burst_wire_buf` after sending a coalesced UDP burst and shrink
+/// oversized post-spike capacity (`> 16 KiB`) back to `4 KiB` after 16
+/// consecutive small bursts (`<= 4 KiB`).
+fn finish_burst_wire_buf(burst_wire_buf: &mut Vec<u8>, small_burst_streak: &mut u8) {
+    let burst_len = burst_wire_buf.len();
+    burst_wire_buf.clear();
+    if burst_len <= 4096 {
+        *small_burst_streak = small_burst_streak.saturating_add(1);
+        if *small_burst_streak >= 16 {
+            if burst_wire_buf.capacity() > 16 * 1024 {
+                burst_wire_buf.shrink_to(4096);
+            }
+            *small_burst_streak = 0;
+        }
+    } else {
+        *small_burst_streak = 0;
+    }
+}
+
 /// Read one UDP work-conn frame into the caller-owned `scratch` buffer.
 ///
 /// Stack-pinned inside `run_udp_work_conn`'s reader loop (zero `Box::pin`
@@ -300,14 +319,17 @@ pub(super) async fn run_udp_work_conn(
         } else {
             Vec::with_capacity(udp_packet_size)
         };
-        // Reused wire buffer for the V2 binary codec (8B header + 2B type ID +
-        // encoded packet) and for the V1/V2 JSON serializer.
+        // Reused per-frame serialization scratch buffer (8B/9B frame header +
+        // encoded packet) and contiguous burst buffer written once per burst.
         let mut wire_scratch: Vec<u8> = Vec::with_capacity(udp_packet_size + 64);
-        // Only coalesce bursts on unthrottled buffered/encrypted V2 transports:
-        // when `writer_lim` is active, flushing per packet prevents already-
-        // written packets from stalling behind the next packet's limiter sleep
-        // and keeps cancellation responsive; V1 does not flush per packet.
-        let batch_flush = !no_flush && v2 && writer_lim.is_none();
+        let mut burst_wire_buf: Vec<u8> = Vec::with_capacity(udp_packet_size + 64);
+        let mut small_burst_streak: u8 = 0;
+        // Coalesce ready datagram bursts (`<= UDP_FLUSH_BATCH_MAX`) into one
+        // contiguous `burst_wire_buf` write on unthrottled transports; when
+        // `writer_lim` is active, writing/flushing per packet prevents already-
+        // received packets from stalling behind the next packet's limiter sleep
+        // and keeps cancellation responsive.
+        let coalesce_burst = writer_lim.is_none();
         'writer: loop {
             let received = tokio::select! {
                 biased;
@@ -326,9 +348,11 @@ pub(super) async fn run_udp_work_conn(
                     break;
                 }
             };
-            // Write this datagram plus up to `UDP_FLUSH_BATCH_MAX - 1`
-            // immediately-queued datagrams, then flush `w_w` ONCE at the end
-            // of the burst (when `!no_flush`).
+            // Encode this datagram plus up to `UDP_FLUSH_BATCH_MAX - 1`
+            // immediately-queued datagrams contiguously into `burst_wire_buf`,
+            // then issue ONE `w_w.write_all(&burst_wire_buf)` (+ ONE `flush()`
+            // when `!no_flush && v2`) for the entire burst.
+            burst_wire_buf.clear();
             let mut written_in_burst = 0usize;
             let mut fatal_recv_err: Option<std::io::Error> = None;
             loop {
@@ -337,9 +361,8 @@ pub(super) async fn run_udp_work_conn(
                 }
                 let result = if v2 && udp_codec_opt.is_some() {
                     // V2 binary codec fast path: encode directly from `&buf[..n]`
-                    // into `wire_scratch` with 8B V2 frame header headroom —
-                    // zero intermediate `spare` copy and zero `write_v2_frame_raw`
-                    // merge alloc/copy.
+                    // into `wire_scratch` with 8B V2 frame header headroom, then
+                    // append the framed bytes into `burst_wire_buf`.
                     wire_scratch.clear();
                     wire_scratch.resize(V2_FRAME_HEADER_LEN, 0);
                     wire_scratch.extend_from_slice(&msg::V2_TYPE_UDP_PACKET_BINARY.to_be_bytes());
@@ -354,7 +377,7 @@ pub(super) async fn run_udp_work_conn(
                         )),
                         Ok(()) => {
                             write_v2_frame_in_place(
-                                &mut w_w,
+                                &mut burst_wire_buf,
                                 V2_FRAME_TYPE_MESSAGE,
                                 0,
                                 &mut wire_scratch,
@@ -387,7 +410,7 @@ pub(super) async fn run_udp_work_conn(
                     });
                     let r = if v2 {
                         write_msg_v2_with_udp_codec(
-                            &mut w_w,
+                            &mut burst_wire_buf,
                             &pkt,
                             udp_codec_opt,
                             true, // flushed once at burst end below
@@ -397,12 +420,12 @@ pub(super) async fn run_udp_work_conn(
                     } else {
                         // Same scratch on the V1 path: `write_v1_frame`
                         // allocates one Vec per frame, this reuses the
-                        // loop's buffer (wire bytes identical — the
-                        // scratch is cleared per call; audit §3 item 1).
-                        write_v1_frame_scratch(&mut w_w, &pkt, &mut wire_scratch).await
+                        // loop's buffer and appends straight into
+                        // `burst_wire_buf`.
+                        write_v1_frame_scratch(&mut burst_wire_buf, &pkt, &mut wire_scratch).await
                     };
                     // Return the invariant values to their locals for the
-                    // next packet before checking the write result.
+                    // next packet before checking the encode result.
                     if let FrpMessage::UDPPacket(p) = pkt {
                         local_addr = p.local_addr;
                         spare = p.content;
@@ -410,12 +433,18 @@ pub(super) async fn run_udp_work_conn(
                     r
                 };
                 if let Err(e) = result {
+                    if !burst_wire_buf.is_empty() {
+                        let _ = w_w.write_all(&burst_wire_buf).await;
+                        if !no_flush && v2 {
+                            let _ = w_w.flush().await;
+                        }
+                    }
                     debug!(proxy_name = %writer_name, error = %e,
                         "UDP work conn write failed for '{}': {}", writer_name, e);
                     break 'writer;
                 }
                 written_in_burst += 1;
-                if !batch_flush || written_in_burst >= UDP_FLUSH_BATCH_MAX {
+                if !coalesce_burst || written_in_burst >= UDP_FLUSH_BATCH_MAX {
                     break;
                 }
                 match sock.try_recv_from(&mut buf) {
@@ -437,6 +466,11 @@ pub(super) async fn run_udp_work_conn(
                     }
                 }
             }
+            if let Err(e) = w_w.write_all(&burst_wire_buf).await {
+                debug!(proxy_name = %writer_name, error = %e,
+                    "UDP work conn write failed for '{}': {}", writer_name, e);
+                break 'writer;
+            }
             if !no_flush && v2 {
                 if let Err(e) = w_w.flush().await {
                     debug!(proxy_name = %writer_name, error = %e,
@@ -444,6 +478,7 @@ pub(super) async fn run_udp_work_conn(
                     break;
                 }
             }
+            finish_burst_wire_buf(&mut burst_wire_buf, &mut small_burst_streak);
             if let Some(e) = fatal_recv_err {
                 debug!(proxy_name = %writer_name, error = %e,
                     "UDP recv_from error for '{}': {}", writer_name, e);
@@ -647,4 +682,174 @@ fn udp_dest_socket_addr(remote: &msg::UdpAddr) -> Option<std::net::SocketAddr> {
     }
     let ip: std::net::IpAddr = remote.ip.parse().ok()?;
     Some(std::net::SocketAddr::new(ip, remote.port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingWorkStream {
+        inner: tokio::io::DuplexStream,
+        write_calls: Arc<AtomicUsize>,
+        flush_calls: Arc<AtomicUsize>,
+    }
+
+    impl AsyncRead for CountingWorkStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl tokio::io::AsyncWrite for CountingWorkStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.write_calls.fetch_add(1, Ordering::SeqCst);
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            self.flush_calls.fetch_add(1, Ordering::SeqCst);
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_writer_coalesces_ready_burst_into_single_write() {
+        for codec in ["", frp_core::udp_binary::UDP_PACKET_CODEC_BINARY] {
+            let sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let sock_addr = sock.local_addr().unwrap();
+            let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let sender_addr = sender.local_addr().unwrap();
+
+            // Pre-queue a 4-datagram burst in the kernel UDP receive queue
+            // before spawning `run_udp_work_conn` so `recv_from` + 3
+            // `try_recv_from` calls drain all 4 datagrams in a single burst.
+            let payloads: [&[u8]; 4] = [
+                b"burst-pkt-0",
+                b"burst-pkt-1",
+                b"burst-pkt-2",
+                b"burst-pkt-3",
+            ];
+            for payload in payloads {
+                sender.send_to(payload, sock_addr).await.unwrap();
+            }
+            sock.readable().await.unwrap();
+
+            let (work_io, mut peer_io) = tokio::io::duplex(64 * 1024);
+            let write_calls = Arc::new(AtomicUsize::new(0));
+            let flush_calls = Arc::new(AtomicUsize::new(0));
+            let work_conn = IoStream::SshChannel(Box::new(CountingWorkStream {
+                inner: work_io,
+                write_calls: Arc::clone(&write_calls),
+                flush_calls: Arc::clone(&flush_calls),
+            }));
+            let local_addr = msg::UdpAddr {
+                ip: "192.0.2.55".to_string(),
+                port: 7700,
+                zone: String::new(),
+            };
+            let cancel = tokio_util::sync::CancellationToken::new();
+
+            let bridge = tokio::spawn(run_udp_work_conn(
+                work_conn,
+                sock,
+                "udp-coalesce-test".to_string(),
+                Some(local_addr.clone()),
+                false,
+                [0u8; 16],
+                true,
+                1500,
+                None,
+                cancel.clone(),
+                codec.to_string(),
+                UDP_WORK_CONN_READ_TIMEOUT,
+                None,
+            ));
+
+            let codec_opt = if codec.is_empty() { None } else { Some(codec) };
+            let mut decode_scratch = Vec::new();
+            for expected_payload in payloads {
+                let msg = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    frp_core::protocol::read_msg_v2_with_udp_codec(
+                        &mut peer_io,
+                        codec_opt,
+                        &mut decode_scratch,
+                    ),
+                )
+                .await
+                .expect("timed out reading coalesced UDP frame")
+                .expect("decode coalesced UDP frame");
+                match msg {
+                    FrpMessage::UDPPacket(pkt) => {
+                        assert_eq!(pkt.content, expected_payload, "codec={codec:?}");
+                        assert_eq!(
+                            pkt.local_addr.as_ref(),
+                            Some(&local_addr),
+                            "codec={codec:?}"
+                        );
+                        let remote = pkt.remote_addr.expect("remote_addr present");
+                        assert_eq!(remote.ip, sender_addr.ip().to_string(), "codec={codec:?}");
+                        assert_eq!(remote.port, sender_addr.port(), "codec={codec:?}");
+                    }
+                    other => panic!("expected UDPPacket, got 0x{:02x}", other.v1_type_byte()),
+                }
+            }
+
+            assert_eq!(
+                write_calls.load(Ordering::SeqCst),
+                1,
+                "4-packet ready UDP burst (codec={codec:?}) must coalesce into 1 poll_write"
+            );
+            assert_eq!(
+                flush_calls.load(Ordering::SeqCst),
+                1,
+                "4-packet ready UDP burst (codec={codec:?}) must flush once"
+            );
+
+            cancel.cancel();
+            tokio::time::timeout(std::time::Duration::from_secs(1), bridge)
+                .await
+                .expect("UDP bridge exited on cancel")
+                .unwrap();
+        }
+
+        // Verify 16-small-burst hysteresis shrink (`len <= 4096` for 16 bursts
+        // when `capacity() > 16 * 1024`).
+        let mut burst_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+        let mut streak: u8 = 0;
+        burst_buf.resize(8 * 1024, b'x');
+        finish_burst_wire_buf(&mut burst_buf, &mut streak);
+        assert_eq!(streak, 0);
+        assert!(burst_buf.capacity() > 16 * 1024);
+        for expected_streak in 1..16u8 {
+            burst_buf.resize(512, b's');
+            finish_burst_wire_buf(&mut burst_buf, &mut streak);
+            assert_eq!(streak, expected_streak);
+            assert!(burst_buf.capacity() > 16 * 1024);
+        }
+        burst_buf.resize(512, b's');
+        finish_burst_wire_buf(&mut burst_buf, &mut streak);
+        assert_eq!(streak, 0);
+        assert!(
+            burst_buf.capacity() <= 16 * 1024,
+            "16th consecutive small burst must shrink oversized burst_wire_buf, got cap={}",
+            burst_buf.capacity()
+        );
+    }
 }
