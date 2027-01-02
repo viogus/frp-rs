@@ -136,9 +136,6 @@ pub async fn start_visitor_plugin(
 
     let task = tokio::spawn(async move {
         debug!(local_addr = %local_addr, "visitor plugin listening on {}", local_addr);
-        // Throttle accept-error warnings: under persistent EMFILE the loop
-        // fails ~10/s (100ms pause below), which would flood the logs.
-        let mut last_accept_warn: Option<std::time::Instant> = None;
         let mut tasks = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
@@ -193,12 +190,19 @@ pub async fn start_visitor_plugin(
                         Err(e) => {
                             // Warn at most once per second while the accept
                             // failure persists (the first failure warns too).
-                            if last_accept_warn
-                                .map(|t| t.elapsed() >= Duration::from_secs(1))
-                                .unwrap_or(true)
-                            {
-                                warn!(error = %e, "visitor plugin: accept error: {}", e);
-                                last_accept_warn = Some(std::time::Instant::now());
+                            static VISITOR_PLUGIN_ACCEPT_WARN_LIMITER:
+                                frp_core::transport::AcceptWarnLimiter =
+                                frp_core::transport::AcceptWarnLimiter::new(1);
+                            match VISITOR_PLUGIN_ACCEPT_WARN_LIMITER.allow_now() {
+                                Some(0) => warn!(error = %e, "visitor plugin: accept error: {}", e),
+                                Some(suppressed) => warn!(
+                                    error = %e,
+                                    suppressed,
+                                    "visitor plugin: accept error ({} suppressed since previous warning): {}",
+                                    suppressed,
+                                    e
+                                ),
+                                None => {}
                             }
                             // Transient accept errors (EMFILE/ENFILE fd
                             // exhaustion, etc.) must not kill the listener:

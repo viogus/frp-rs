@@ -18,12 +18,6 @@ use frp_core::admin_auth::apply_admin_auth;
 use frp_core::metrics::MetricsSnapshot;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-// `AtomicU64` is used only by the tls-gated handshake-warn throttle below;
-// `Ordering` is used by the ungated pool/metrics loads, so it must stay
-// unconditional (splitting the import is the honest fix — an
-// `#[allow(unused_imports)]` would hide a future genuinely-unused item).
-#[cfg(feature = "tls")]
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -146,10 +140,12 @@ impl TlsListener {
 #[cfg(feature = "tls")]
 const TLS_HANDSHAKE_WARN_MIN_INTERVAL: Duration = Duration::from_secs(10);
 #[cfg(feature = "tls")]
-static LAST_TLS_HANDSHAKE_WARN: AtomicU64 = AtomicU64::new(0);
+static TLS_HANDSHAKE_WARN_LIMITER: frp_core::transport::AcceptWarnLimiter =
+    frp_core::transport::AcceptWarnLimiter::new(TLS_HANDSHAKE_WARN_MIN_INTERVAL.as_secs());
 
 #[cfg(feature = "tls")]
-static LAST_TLS_ACCEPT_WARN: AtomicU64 = AtomicU64::new(0);
+static TLS_ACCEPT_WARN_LIMITER: frp_core::transport::AcceptWarnLimiter =
+    frp_core::transport::AcceptWarnLimiter::new(TLS_HANDSHAKE_WARN_MIN_INTERVAL.as_secs());
 
 /// Warn about a TLS listener accept failure at most once per
 /// [`TLS_HANDSHAKE_WARN_MIN_INTERVAL`].
@@ -160,22 +156,17 @@ static LAST_TLS_ACCEPT_WARN: AtomicU64 = AtomicU64::new(0);
 /// "the dashboard listener is not serving".
 #[cfg(feature = "tls")]
 fn warn_tls_accept_rate_limited(error: &std::io::Error) {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let last = LAST_TLS_ACCEPT_WARN.load(Ordering::Relaxed);
-    if last != 0 && now.saturating_sub(last) < TLS_HANDSHAKE_WARN_MIN_INTERVAL.as_secs() {
-        return;
+    match TLS_ACCEPT_WARN_LIMITER.allow_now() {
+        Some(0) => tracing::warn!(error = %error, "TLS listener accept error: {}", error),
+        Some(suppressed) => tracing::warn!(
+            error = %error,
+            suppressed,
+            "TLS listener accept error ({} suppressed since previous warning): {}",
+            suppressed,
+            error
+        ),
+        None => {}
     }
-    if LAST_TLS_ACCEPT_WARN
-        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-        .is_err()
-    {
-        // Another accept failure already logged within this window.
-        return;
-    }
-    tracing::warn!(error = %error, "TLS listener accept error: {}", error);
 }
 
 /// Warn about a failed TLS handshake at most once per
@@ -183,22 +174,21 @@ fn warn_tls_accept_rate_limited(error: &std::io::Error) {
 /// logged, the rest are suppressed.
 #[cfg(feature = "tls")]
 fn warn_tls_handshake_rate_limited(addr: std::net::SocketAddr, error: &std::io::Error) {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let last = LAST_TLS_HANDSHAKE_WARN.load(Ordering::Relaxed);
-    if last != 0 && now.saturating_sub(last) < TLS_HANDSHAKE_WARN_MIN_INTERVAL.as_secs() {
-        return;
+    match TLS_HANDSHAKE_WARN_LIMITER.allow_now() {
+        Some(0) => {
+            tracing::warn!(addr = %addr, error = %error, "TLS handshake error from {}: {}", addr, error)
+        }
+        Some(suppressed) => tracing::warn!(
+            addr = %addr,
+            error = %error,
+            suppressed,
+            "TLS handshake error from {} ({} suppressed since previous warning): {}",
+            addr,
+            suppressed,
+            error
+        ),
+        None => {}
     }
-    if LAST_TLS_HANDSHAKE_WARN
-        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-        .is_err()
-    {
-        // Another connection already logged within this window.
-        return;
-    }
-    tracing::warn!(addr = %addr, error = %error, "TLS handshake error from {}: {}", addr, error);
 }
 
 #[cfg(feature = "tls")]

@@ -2907,5 +2907,97 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PreReadStream<S> {
     }
 }
 
+/// Lock-free monotonic rate limiter for transient accept and handshake error warnings.
+///
+/// Emits the first warning in each `min_interval_secs` window (`Some(suppressed)`)
+/// and counts suppressed duplicates (`None`) until the next window opens, backed
+/// by a shared monotonic `Instant` epoch immune to wall-clock jumps.
+pub struct AcceptWarnLimiter {
+    min_interval_secs: u64,
+    last_warn_secs: std::sync::atomic::AtomicU64,
+    suppressed: std::sync::atomic::AtomicU64,
+}
+
+impl AcceptWarnLimiter {
+    pub const fn new(min_interval_secs: u64) -> Self {
+        Self {
+            min_interval_secs,
+            last_warn_secs: std::sync::atomic::AtomicU64::new(0),
+            suppressed: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub fn allow_at(&self, offset_secs: u64) -> Option<u64> {
+        let tick = offset_secs.saturating_add(1);
+        let last = self
+            .last_warn_secs
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if last != 0 && tick.saturating_sub(last) < self.min_interval_secs {
+            self.suppressed
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
+        if self
+            .last_warn_secs
+            .compare_exchange(
+                last,
+                tick,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            Some(
+                self.suppressed
+                    .swap(0, std::sync::atomic::Ordering::Relaxed),
+            )
+        } else {
+            self.suppressed
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            None
+        }
+    }
+
+    pub fn allow_now(&self) -> Option<u64> {
+        static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let offset_secs = EPOCH
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_secs();
+        self.allow_at(offset_secs)
+    }
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod accept_warn_limiter_tests {
+    use super::AcceptWarnLimiter;
+
+    #[test]
+    fn configurable_interval_throttles_burst_and_returns_suppressed_count() {
+        let limiter_10s = AcceptWarnLimiter::new(10);
+        assert_eq!(limiter_10s.allow_at(0), Some(0));
+        for t in 0..10u64 {
+            assert_eq!(limiter_10s.allow_at(t), None);
+        }
+        assert_eq!(limiter_10s.allow_at(10), Some(10));
+        // Subsequent window with no suppressed events resets to Some(0).
+        assert_eq!(limiter_10s.allow_at(20), Some(0));
+        assert_eq!(limiter_10s.allow_at(29), None);
+        assert_eq!(limiter_10s.allow_at(30), Some(1));
+
+        let limiter_1s = AcceptWarnLimiter::new(1);
+        assert_eq!(limiter_1s.allow_at(0), Some(0));
+        assert_eq!(limiter_1s.allow_at(0), None);
+        assert_eq!(limiter_1s.allow_at(0), None);
+        assert_eq!(limiter_1s.allow_at(1), Some(2));
+        // Subsequent window with no suppressed events resets to Some(0).
+        assert_eq!(limiter_1s.allow_at(2), Some(0));
+
+        let live = AcceptWarnLimiter::new(10);
+        assert_eq!(live.allow_now(), Some(0));
+        assert_eq!(live.allow_now(), None);
+    }
+}

@@ -41,7 +41,7 @@ impl Service {
                     Ok(listener) => {
                         let _ = ws_bind_tx.send(());
                         info!(addr = %ws_addr2, "WebSocket listener ready on {}", ws_addr2);
-                        loop {
+                        'ws_accept: loop {
                             tokio::select! {
                                 result = listener.accept() => {
                                     match result {
@@ -60,7 +60,11 @@ impl Service {
                                 if let Some(wait) = rate_wait {
                                     warn!(addr = %addr, wait_ms = wait.as_millis(), "accept rate limit reached, delaying WebSocket {}ms", wait.as_millis());
                                     drop(permit);
-                                    tokio::time::sleep(wait).await;
+                                    tokio::select! {
+                                        biased;
+                                        _ = ws_state.shutdown_token.cancelled() => break 'ws_accept,
+                                        _ = tokio::time::sleep(wait) => {}
+                                    }
                                     continue;
                                 }
                                 // Disable Nagle for low-latency small-message RTT
@@ -291,13 +295,28 @@ impl Service {
                                 }));
                                         }
                                         Err(e) => {
-                                            tracing::warn!(error = %e, "WS accept error, retrying...");
-                                            tokio::time::sleep(Duration::from_millis(100)).await;
+                                            static WS_ACCEPT_WARN_LIMITER: frp_core::transport::AcceptWarnLimiter =
+                                                frp_core::transport::AcceptWarnLimiter::new(10);
+                                            match WS_ACCEPT_WARN_LIMITER.allow_now() {
+                                                Some(0) => tracing::warn!(error = %e, "WS accept error, retrying..."),
+                                                Some(suppressed) => tracing::warn!(
+                                                    error = %e,
+                                                    suppressed,
+                                                    "WS accept error ({} suppressed since previous warning), retrying...",
+                                                    suppressed
+                                                ),
+                                                None => {}
+                                            }
+                                            tokio::select! {
+                                                biased;
+                                                _ = ws_state.shutdown_token.cancelled() => break 'ws_accept,
+                                                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                                            }
                                             continue;
                                         }
                                     }
                                 }
-                                _ = ws_state.shutdown_token.cancelled() => break,
+                                _ = ws_state.shutdown_token.cancelled() => break 'ws_accept,
                             }
                         }
                     }
@@ -373,7 +392,11 @@ impl Service {
                                         if let Some(wait) = rate_wait {
                                             warn!(addr = %addr, wait_ms = wait.as_millis(), "accept rate limit reached, delaying KCP {}ms", wait.as_millis());
                                             drop(permit);
-                                            tokio::time::sleep(wait).await;
+                                            tokio::select! {
+                                                biased;
+                                                _ = kcp_state.shutdown_token.cancelled() => break 'kcp_accept,
+                                                _ = tokio::time::sleep(wait) => {}
+                                            }
                                             continue;
                                         }
                                         tracing::debug!("KCP ACCEPT: got stream, spawning handler");
@@ -803,8 +826,23 @@ impl Service {
                                 }));
                             }
                             Err(e) => {
-                                tracing::warn!(error = %e, "KCP accept error, retrying...");
-                                tokio::time::sleep(Duration::from_millis(100)).await;
+                                static KCP_ACCEPT_WARN_LIMITER: frp_core::transport::AcceptWarnLimiter =
+                                    frp_core::transport::AcceptWarnLimiter::new(10);
+                                match KCP_ACCEPT_WARN_LIMITER.allow_now() {
+                                    Some(0) => tracing::warn!(error = %e, "KCP accept error, retrying..."),
+                                    Some(suppressed) => tracing::warn!(
+                                        error = %e,
+                                        suppressed,
+                                        "KCP accept error ({} suppressed since previous warning), retrying...",
+                                        suppressed
+                                    ),
+                                    None => {}
+                                }
+                                tokio::select! {
+                                    biased;
+                                    _ = kcp_state.shutdown_token.cancelled() => break 'kcp_accept,
+                                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                                }
                                 continue;
                             }
                         }
@@ -919,7 +957,15 @@ impl Service {
                                         if let Some(wait) = rate_wait {
                                             warn!(addr = %quic_addr, wait_ms = wait.as_millis(), "accept rate limit reached, delaying QUIC {}ms", wait.as_millis());
                                             drop(permit);
-                                            tokio::time::sleep(wait).await;
+                                            tokio::select! {
+                                                biased;
+                                                _ = quic_state.shutdown_token.cancelled() => {
+                                                    tracing::debug!("QUIC accept loop: shutdown requested (during accept rate-limit wait)");
+                                                    listener.close(b"server shutdown");
+                                                    break 'quic_accept;
+                                                }
+                                                _ = tokio::time::sleep(wait) => {}
+                                            }
                                             continue;
                                         }
                                         let state = quic_state.clone();
@@ -967,8 +1013,27 @@ impl Service {
                                         }));
                                     }
                             Err(e) => {
-                                tracing::warn!(error = %e, "QUIC accept error, retrying...");
-                                tokio::time::sleep(Duration::from_millis(100)).await;
+                                static QUIC_ACCEPT_WARN_LIMITER: frp_core::transport::AcceptWarnLimiter =
+                                    frp_core::transport::AcceptWarnLimiter::new(10);
+                                match QUIC_ACCEPT_WARN_LIMITER.allow_now() {
+                                    Some(0) => tracing::warn!(error = %e, "QUIC accept error, retrying..."),
+                                    Some(suppressed) => tracing::warn!(
+                                        error = %e,
+                                        suppressed,
+                                        "QUIC accept error ({} suppressed since previous warning), retrying...",
+                                        suppressed
+                                    ),
+                                    None => {}
+                                }
+                                tokio::select! {
+                                    biased;
+                                    _ = quic_state.shutdown_token.cancelled() => {
+                                        tracing::debug!("QUIC accept loop: shutdown requested (during accept backoff)");
+                                        listener.close(b"server shutdown");
+                                        break 'quic_accept;
+                                    }
+                                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                                }
                                 continue;
                             }
                         }
