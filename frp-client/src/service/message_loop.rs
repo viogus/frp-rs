@@ -330,7 +330,18 @@ impl Service {
                             self.handle_nat_hole_resp_arm(resp, ctx, &writer).await;
                         }
                         Ok(FrpMessage::NewProxyResp(resp)) => {
-                            self.handle_new_proxy_resp_arm(resp, &mut last_start_err).await;
+                            if let Some(wire_name) = self
+                                .handle_new_proxy_resp_arm(resp, &mut last_start_err)
+                                .await
+                            {
+                                #[cfg(feature = "vnet")]
+                                self.ensure_vnet_tun_started_after_recovery(
+                                    &wire_name, &writer, ctx.v2,
+                                )
+                                .await;
+                                #[cfg(not(feature = "vnet"))]
+                                let _ = wire_name;
+                            }
                         }
                         #[cfg(feature = "vnet")]
                         Ok(FrpMessage::VnetRouteAdvertise(adv)) => {
@@ -740,19 +751,17 @@ impl Service {
     /// Apply one server `NewProxyResp` to `proxy_info_map`: a non-empty error
     /// moves a `WaitStart` proxy to `StartErr` and anchors its retry clock in
     /// `last_start_err`; success accepts `WaitStart` or `StartErr` as
-    /// `Running`.
+    /// `Running`, clears `last_start_err`, fills fallback `0.0.0.0:{remote_port}`
+    /// when `remote_addr` is omitted, and returns the recovered wire proxy name
+    /// after releasing the `proxy_info_map` write lock.
     ///
     /// Extracted from the `run_message_loop` `NewProxyResp` arm by the P2 S3b
-    /// seam (group A). The arm is terminal and carries no `continue`, so its
-    /// body is the de-indented original apart from rustfmt reflow. It takes no
-    /// ctx at all: the arm reads only `self.proxy_info_map` and the loop-local
-    /// `last_start_err` (never a `SessionCtx` field). Directly exercised by
-    /// this module's `#[cfg(test)] mod tests`.
+    /// seam (group A). Directly exercised by this module's `#[cfg(test)] mod tests`.
     async fn handle_new_proxy_resp_arm(
         &self,
         resp: msg::NewProxyResp,
         last_start_err: &mut HashMap<String, Instant>,
-    ) {
+    ) -> Option<String> {
         if let Some(err) = resp.error.as_ref().filter(|e| !e.is_empty()) {
             warn!(proxy_name = %resp.proxy_name, error = %err, "Proxy '{}' registration error: {}", resp.proxy_name, err);
             // Update phase if proxy was being retried (WaitStart -> StartErr).
@@ -768,8 +777,21 @@ impl Service {
                     last_start_err.insert(resp.proxy_name.clone(), Instant::now());
                 }
             }
+            None
         } else {
-            // Successful registration from retry path.
+            // Read fallback remote_port from self.cfg BEFORE acquiring
+            // self.proxy_info_map.write() so the two locks are never nested.
+            let fallback_remote = if resp.remote_addr.is_none() {
+                let cfg = self.cfg.read().await;
+                cfg.proxies
+                    .iter()
+                    .find(|p| wire_proxy_name(&cfg.user, &p.name) == resp.proxy_name)
+                    .filter(|p| p.remote_port > 0)
+                    .map(|p| format!("0.0.0.0:{}", p.remote_port))
+            } else {
+                None
+            };
+            // Successful registration from retry or late-response path.
             // Accept it from WaitStart (normal) or
             // StartErr (a healthy response that just
             // missed the 30s retry deadline must not
@@ -783,12 +805,92 @@ impl Service {
                 {
                     if let Some(ref remote) = resp.remote_addr {
                         info.remote_addr.clone_from(remote);
+                    } else if info.remote_addr.is_empty() {
+                        if let Some(fallback) = fallback_remote {
+                            info.remote_addr = fallback;
+                        }
                     }
                     info.err.clear();
                     info.phase = ProxyPhase::Running;
+                    last_start_err.remove(&resp.proxy_name);
                     info!(proxy_name = %resp.proxy_name, "Proxy '{}' re-registered", resp.proxy_name);
+                    drop(map);
+                    return Some(resp.proxy_name);
                 }
             }
+            None
+        }
+    }
+
+    /// Open, spawn, and advertise a vnet proxy's TUN after a late or retried
+    /// `NewProxyResp` transitions it into `Running` outside the initial
+    /// registration phase. Invoked only after `proxy_info_map` has been
+    /// released; skips proxies that are not TUN-backed or already own an active
+    /// TUN channel or pre-registered TUN device.
+    #[cfg(feature = "vnet")]
+    async fn ensure_vnet_tun_started_after_recovery(
+        &self,
+        wire_name: &str,
+        writer: &Arc<ControlWriter>,
+        v2: bool,
+    ) {
+        let (proxy_cfg, cfg_snapshot) = {
+            let cfg = self.cfg.read().await;
+            let Some(p) = cfg
+                .proxies
+                .iter()
+                .find(|p| wire_proxy_name(&cfg.user, &p.name) == wire_name)
+                .cloned()
+            else {
+                return;
+            };
+            (p, cfg.clone())
+        };
+        if vnet_tun_params(&proxy_cfg, &cfg_snapshot.virtual_net.address).is_none() {
+            return;
+        }
+        if self
+            .vnet_tun_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&proxy_cfg.name)
+        {
+            return;
+        }
+        if self
+            .vnet_tuns
+            .lock()
+            .await
+            .get(&proxy_cfg.name)
+            .is_some_and(|slot| slot.is_some())
+        {
+            return;
+        }
+        if let Err(e) = self
+            .open_vnet_tun_for_proxy(&proxy_cfg, &cfg_snapshot)
+            .await
+        {
+            warn!(
+                proxy_name = %proxy_cfg.name,
+                error = %e,
+                "TUN open/register failed (need root/CAP_NET_ADMIN?)"
+            );
+            return;
+        }
+        if spawn_vnet_tun_controller(
+            &self.vnet_tuns,
+            &self.vnet_tun_tx,
+            &self.vnet_tun_cancels,
+            &self.vnet_controller,
+            &proxy_cfg.name,
+            &proxy_cfg.virtual_net,
+            writer,
+            v2,
+        )
+        .await
+        .is_some()
+        {
+            send_vnet_route_advertise(writer, v2, &proxy_cfg).await;
         }
     }
 

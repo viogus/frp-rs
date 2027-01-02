@@ -208,6 +208,159 @@ async fn new_proxy_resp_arm_moves_phase_and_anchors_retry() {
     }
 }
 
+#[tokio::test]
+async fn late_new_proxy_resp_clears_last_start_err_fills_fallback_remote_and_handles_empty_error() {
+    let mut cfg = ClientConfig {
+        user: "user".to_string(),
+        server_addr: "127.0.0.1".to_string(),
+        server_port: 7000,
+        token: "test-token".to_string(),
+        ..Default::default()
+    };
+    cfg.proxies.push(frp_core::config::ProxyConfig {
+        name: "tcp-late".to_string(),
+        proxy_type: "tcp".to_string(),
+        local_ip: "127.0.0.1".to_string(),
+        local_port: 8080,
+        remote_port: 18080,
+        enabled: true,
+        ..Default::default()
+    });
+    let service = Service::with_unsafe_features(cfg, None, UnsafeFeatures::default())
+        .await
+        .expect("service init must succeed");
+
+    let proxy_name = "user.tcp-late".to_string();
+    {
+        let mut map = service.proxy_info_map.write().await;
+        let info = map.get_mut(&proxy_name).expect("configured proxy present");
+        info.phase = ProxyPhase::StartErr("timeout".into());
+        info.err = "timeout".into();
+        info.remote_addr.clear();
+    }
+    let mut last_start_err: HashMap<String, Instant> = HashMap::new();
+    last_start_err.insert(proxy_name.clone(), Instant::now());
+
+    let recovered = service
+        .handle_new_proxy_resp_arm(
+            msg::NewProxyResp {
+                proxy_name: proxy_name.clone(),
+                remote_addr: None,
+                error: Some(String::new()),
+            },
+            &mut last_start_err,
+        )
+        .await;
+
+    assert_eq!(recovered.as_deref(), Some(proxy_name.as_str()));
+    assert!(
+        !last_start_err.contains_key(&proxy_name),
+        "late recovery must prune the StartErr retry anchor"
+    );
+    let map = service.proxy_info_map.read().await;
+    let info = map.get(&proxy_name).expect("proxy still present");
+    assert_eq!(info.phase, ProxyPhase::Running);
+    assert!(info.err.is_empty());
+    assert_eq!(info.remote_addr, "0.0.0.0:18080");
+}
+
+#[cfg(feature = "vnet")]
+#[tokio::test]
+async fn ensure_vnet_tun_started_after_recovery_skips_active_tun_entries() {
+    struct StubTun(tokio::io::DuplexStream);
+
+    impl tokio::io::AsyncRead for StubTun {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    impl tokio::io::AsyncWrite for StubTun {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    impl frp_vnet::tun::TunDevice for StubTun {
+        fn configure(
+            &self,
+            _addr: std::net::Ipv4Addr,
+            _netmask: std::net::Ipv4Addr,
+            _mtu: u16,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn name(&self) -> &str {
+            "utun-recovery-stub"
+        }
+
+        fn mtu(&self) -> u16 {
+            1420
+        }
+    }
+
+    let service = vnet_service().await;
+    let (writer, mut rx) = test_control_writer_rx();
+
+    // Guard 1: existing active controller channel in `vnet_tun_tx` returns early.
+    let (tx, _tun_rx) = mpsc::channel::<Arc<[u8]>>(4);
+    service
+        .vnet_tun_tx
+        .lock()
+        .unwrap()
+        .insert("vnet-a".to_string(), tx);
+    service
+        .ensure_vnet_tun_started_after_recovery("vnet-a", &writer, false)
+        .await;
+    assert!(rx.try_recv().is_err());
+    assert!(service.vnet_tuns.lock().await.is_empty());
+    service.vnet_tun_tx.lock().unwrap().remove("vnet-a");
+
+    // Guard 2: pre-opened TUN in `vnet_tuns` (`Some(_)`) returns early without
+    // consuming or overwriting the device.
+    service.vnet_tuns.lock().await.insert(
+        "vnet-a".to_string(),
+        Some(Box::new(StubTun(tokio::io::duplex(64).0))),
+    );
+    service
+        .ensure_vnet_tun_started_after_recovery("vnet-a", &writer, false)
+        .await;
+    assert!(rx.try_recv().is_err());
+    assert!(
+        service
+            .vnet_tuns
+            .lock()
+            .await
+            .get("vnet-a")
+            .is_some_and(|slot| slot.is_some()),
+        "existing Some(tun) entry must be preserved"
+    );
+    assert!(!service.vnet_tun_tx.lock().unwrap().contains_key("vnet-a"));
+}
+
 /// A `Service` whose config participates in the `corp-net` virtual net: one
 /// `virtual_net` proxy with a TUN address. That is the precondition
 /// `local_vnet_set` applies before a vnet route frame is accepted, so it is

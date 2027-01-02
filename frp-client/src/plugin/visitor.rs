@@ -139,6 +139,7 @@ pub async fn start_visitor_plugin(
         // Throttle accept-error warnings: under persistent EMFILE the loop
         // fails ~10/s (100ms pause below), which would flood the logs.
         let mut last_accept_warn: Option<std::time::Instant> = None;
+        let mut tasks = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
                 _ = &mut shutdown_rx => {
@@ -148,6 +149,7 @@ pub async fn start_visitor_plugin(
                 result = listener.accept() => {
                     match result {
                         Ok((user_conn, peer)) => {
+                            while tasks.try_join_next().is_some() {}
                             // Disable Nagle for low-latency interactive data
                             // (Go frp parity: user connections use NoDelay(true)).
                             frp_core::transport::set_nodelay(&user_conn);
@@ -173,7 +175,7 @@ pub async fn start_visitor_plugin(
                             let tls_key = ctx_tls_key.clone();
                             let tls_system_ca = ctx.tls_use_system_ca;
                             let proxy = ctx_proxy.clone();
-                            tokio::spawn(async move {
+                            tasks.spawn(async move {
                                 if let Err(e) = handle_visitor_conn(
                                     user_conn, &sn, &sk, &at, &sa, sp, te, &tsn,
                                     tcf.as_deref(), tls_system_ca, ue, uc, &tp, oidc,
@@ -202,14 +204,22 @@ pub async fn start_visitor_plugin(
                             // exhaustion, etc.) must not kill the listener:
                             // Go's Accept loop retries (same pattern as
                             // serve_plugin). Pause briefly to avoid
-                            // hot-spinning while the condition persists; only
-                            // the shutdown signal breaks the loop.
-                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            // hot-spinning while the condition persists, racing
+                            // the backoff against the shutdown signal.
+                            tokio::select! {
+                                _ = &mut shutdown_rx => {
+                                    debug!("visitor plugin shutting down");
+                                    break;
+                                }
+                                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                            }
                         }
                     }
                 }
             }
         }
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
     });
 
     Ok(PluginHandle {
@@ -417,7 +427,7 @@ async fn handle_visitor_conn(
         .map_err(|e| format!("read NewVisitorConnResp: {e}"))?
     {
         FrpMessage::NewVisitorConnResp(resp) => {
-            if let Some(err) = resp.error {
+            if let Some(err) = resp.error.filter(|e| !e.is_empty()) {
                 return Err(format!("visitor conn rejected: {err}"));
             }
         }
@@ -567,5 +577,119 @@ mod tests {
             .expect("dial_timeout_secs = 0 must disable plugin visitor write timeout");
         drop(stream);
         assert!(drain.await.unwrap() > 10);
+    }
+
+    #[tokio::test]
+    async fn visitor_plugin_accepts_empty_error_and_aborts_inflight_handlers_on_shutdown() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mock_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock frps");
+        let server_port = mock_listener.local_addr().expect("mock local_addr").port();
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server_task = tokio::spawn(async move {
+            let (mut conn, _) = mock_listener.accept().await.expect("accept visitor dial");
+            let login = read_msg_v1(&mut conn).await.expect("read Login");
+            assert!(matches!(login, FrpMessage::Login(_)));
+            write_msg_v1(
+                &mut conn,
+                &FrpMessage::LoginResp(msg::LoginResp {
+                    version: Some(VERSION.into()),
+                    run_id: Some("run-visitor-test".into()),
+                    error: None,
+                    server_additional_auth_scopes: None,
+                }),
+            )
+            .await
+            .expect("write LoginResp");
+
+            let nvc = read_msg_v1(&mut conn).await.expect("read NewVisitorConn");
+            assert!(matches!(nvc, FrpMessage::NewVisitorConn(_)));
+            write_msg_v1(
+                &mut conn,
+                &FrpMessage::NewVisitorConnResp(msg::NewVisitorConnResp {
+                    proxy_name: "stcp-target".to_string(),
+                    error: Some(String::new()),
+                }),
+            )
+            .await
+            .expect("write NewVisitorConnResp");
+            conn.flush().await.expect("flush NewVisitorConnResp");
+
+            let mut buf = [0u8; 4];
+            conn.read_exact(&mut buf).await.expect("read tunnel ping");
+            assert_eq!(&buf, b"ping");
+            conn.write_all(b"pong").await.expect("write tunnel pong");
+            conn.flush().await.expect("flush tunnel pong");
+
+            let _ = hold_rx.await;
+        });
+
+        let cfg = PluginConfig {
+            plugin_type: "visitor_plugin".to_string(),
+            server_name: "stcp-target".to_string(),
+            secret_key: "secret".to_string(),
+            bind_addr: "127.0.0.1".to_string(),
+            bind_port: 0,
+            ..Default::default()
+        };
+        let ctx = PluginContext {
+            server_addr: "127.0.0.1".to_string(),
+            server_port,
+            transport_protocol: "tcp".to_string(),
+            tls_enable: false,
+            tls_server_name: String::new(),
+            tls_ca_file: None,
+            tls_use_system_ca: false,
+            use_encryption: false,
+            use_compression: false,
+            token: "test-token".to_string(),
+            oidc_client: None,
+            tcp_mux: false,
+            tcp_mux_keepalive_interval: 0,
+            tcp_mux_keepalive_timeout: 0,
+            proxy_url: None,
+            dns_server: None,
+            dial_timeout_secs: 5,
+            keepalive_secs: 0,
+            connect_bind_addr: None,
+            disable_custom_tls_first_byte: false,
+            tls_cert_file: None,
+            tls_key_file: None,
+            v2: false,
+        };
+
+        let handle = start_visitor_plugin(&cfg, ctx)
+            .await
+            .expect("start visitor plugin");
+        let mut client = tokio::net::TcpStream::connect(handle.local_addr)
+            .await
+            .expect("connect to visitor plugin listener");
+
+        client.write_all(b"ping").await.expect("client write ping");
+        let mut reply = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut reply))
+            .await
+            .expect("tunnel reply timed out")
+            .expect("tunnel must bridge payload when NewVisitorConnResp error is Some(\"\")");
+        assert_eq!(&reply, b"pong");
+
+        // Trigger plugin shutdown (PluginHandle::Drop sends on shutdown_tx)
+        // while the mock server still holds its side of the stream open.
+        drop(handle);
+
+        let mut eof_buf = [0u8; 16];
+        let closed = tokio::time::timeout(Duration::from_millis(500), client.read(&mut eof_buf))
+            .await
+            .expect("in-flight visitor handler must be aborted within 500ms on shutdown");
+        match closed {
+            Ok(0) | Err(_) => {}
+            Ok(n) => panic!("expected EOF or connection reset after shutdown, read {n} bytes"),
+        }
+
+        drop(hold_tx);
+        let _ = server_task.await;
     }
 }

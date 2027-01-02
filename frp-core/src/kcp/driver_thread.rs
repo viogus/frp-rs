@@ -174,6 +174,11 @@ pub(crate) async fn bind_driver(addr: &str, config: KcpConfig) -> std::io::Resul
 /// one Tokio runtime per outbound KCP dial when `tcpMux = false`.
 const MAX_DIAL_WORKERS: usize = 4;
 
+/// Bounded per-worker dial request queue capacity. When one worker's queue is
+/// momentarily full under bursty `tcpMux = false` dials, `dispatch` spills over
+/// to the remaining workers before failing fast with `WouldBlock`.
+const DIAL_WORKER_QUEUE_CAP: usize = 512;
+
 struct DialDriverRequest {
     bind_addr: String,
     config: KcpConfig,
@@ -183,7 +188,7 @@ struct DialDriverRequest {
 }
 
 struct DialDriverPool {
-    workers: Vec<mpsc::UnboundedSender<DialDriverRequest>>,
+    workers: Vec<mpsc::Sender<DialDriverRequest>>,
     next: AtomicUsize,
 }
 
@@ -209,6 +214,14 @@ impl DialDriverPool {
         })
     }
 
+    #[cfg(test)]
+    fn with_workers(workers: Vec<mpsc::Sender<DialDriverRequest>>) -> Self {
+        Self {
+            workers,
+            next: AtomicUsize::new(0),
+        }
+    }
+
     fn dispatch(&self, req: DialDriverRequest) -> std::io::Result<()> {
         if self.workers.is_empty() {
             return Err(std::io::Error::other(
@@ -217,23 +230,33 @@ impl DialDriverPool {
         }
         let start = self.next.fetch_add(1, Ordering::Relaxed) % self.workers.len();
         let mut req = Some(req);
+        let mut saw_full = false;
         for offset in 0..self.workers.len() {
             let idx = (start + offset) % self.workers.len();
             if let Some(pending) = req.take() {
-                if let Err(send_err) = self.workers[idx].send(pending) {
-                    req = Some(send_err.0);
-                    continue;
+                match self.workers[idx].try_send(pending) {
+                    Ok(()) => return Ok(()),
+                    Err(mpsc::error::TrySendError::Full(p)) => {
+                        saw_full = true;
+                        req = Some(p);
+                    }
+                    Err(mpsc::error::TrySendError::Closed(p)) => {
+                        req = Some(p);
+                    }
                 }
-                return Ok(());
             }
         }
-        Err(std::io::Error::other("all KCP dial driver workers exited"))
+        if saw_full {
+            Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+        } else {
+            Err(std::io::Error::other("all KCP dial driver workers exited"))
+        }
     }
 }
 
-fn spawn_dial_worker() -> std::io::Result<mpsc::UnboundedSender<DialDriverRequest>> {
+fn spawn_dial_worker() -> std::io::Result<mpsc::Sender<DialDriverRequest>> {
     let rt = build_runtime()?;
-    let (tx, mut rx) = mpsc::unbounded_channel::<DialDriverRequest>();
+    let (tx, mut rx) = mpsc::channel::<DialDriverRequest>(DIAL_WORKER_QUEUE_CAP);
     let _thread = std::thread::Builder::new()
         .name("frp-kcp-dial-driver".to_string())
         .spawn(move || {
@@ -293,4 +316,53 @@ pub(crate) async fn dial_driver(
         .await
         .map_err(|_| std::io::Error::other("KCP dial driver worker exited before binding"))??;
     Ok((handle, go_tx, done_rx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_dial_req(tag: &str) -> DialDriverRequest {
+        let (ready_tx, _ready_rx) = oneshot::channel();
+        let (_go_tx, go_rx) = oneshot::channel();
+        let (done_tx, _done_rx) = oneshot::channel();
+        DialDriverRequest {
+            bind_addr: tag.to_string(),
+            config: KcpConfig::default(),
+            ready_tx,
+            go_rx,
+            done_tx,
+        }
+    }
+
+    #[test]
+    fn dispatch_spills_over_full_worker_and_returns_would_block_when_all_full() {
+        let (tx0, mut rx0) = mpsc::channel::<DialDriverRequest>(1);
+        let (tx1, mut rx1) = mpsc::channel::<DialDriverRequest>(1);
+        tx0.try_send(dummy_dial_req("prefill-0"))
+            .expect("pre-fill worker 0");
+
+        let pool = DialDriverPool::with_workers(vec![tx0, tx1]);
+
+        pool.dispatch(dummy_dial_req("spill-1"))
+            .expect("dispatch must spill over full worker 0 onto worker 1");
+
+        let err = pool
+            .dispatch(dummy_dial_req("all-full"))
+            .expect_err("dispatch while all workers are full must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+
+        assert_eq!(
+            rx0.try_recv().expect("worker 0 item").bind_addr,
+            "prefill-0"
+        );
+        assert_eq!(rx1.try_recv().expect("worker 1 item").bind_addr, "spill-1");
+
+        drop(rx0);
+        drop(rx1);
+        let closed_err = pool
+            .dispatch(dummy_dial_req("all-closed"))
+            .expect_err("dispatch when all workers exited must fail");
+        assert_eq!(closed_err.kind(), std::io::ErrorKind::Other);
+    }
 }
