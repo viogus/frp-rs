@@ -595,6 +595,19 @@ impl SnappyDecompressor {
         }
     }
 
+    /// Release oversized internal buffer capacity once all buffered bytes have
+    /// been drained. Partial frames (`offset < buf.len()`) are preserved intact.
+    pub fn shrink_if_idle(&mut self) {
+        if self.offset == self.buf.len() {
+            self.offset = 0;
+            if self.buf.capacity() > 8192 {
+                self.buf = Vec::new();
+            } else {
+                self.buf.clear();
+            }
+        }
+    }
+
     #[cfg(test)]
     fn buffered_capacity(&self) -> usize {
         self.buf.capacity()
@@ -704,6 +717,7 @@ impl SnappyDecompressor {
     pub fn validate_partial_eof(&mut self) -> Result<(), String> {
         Ok(())
     }
+    pub fn shrink_if_idle(&mut self) {}
     pub fn flush(&mut self) -> Result<Vec<u8>, String> {
         Ok(Vec::new())
     }
@@ -802,6 +816,46 @@ mod tests {
             reconstructed,
             b"first-chunk-datasecond-chunk-datathird-chunk-data"
         );
+    }
+
+    #[test]
+    #[cfg(feature = "compression")]
+    fn snappy_decompressor_shrink_if_idle_preserves_partial_and_resets_when_drained() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let payload: Vec<u8> = (0..32_768)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        let mut comp = SnappyCompressor::new();
+        let mut framed = Vec::new();
+        comp.compress(&payload, &mut framed).unwrap();
+        assert!(framed.len() > 8192);
+
+        let split = framed.len() - 5;
+        let mut dec = SnappyDecompressor::new();
+        let mut out = Vec::new();
+        let status = dec.feed_into_progress(&framed[..split], &mut out).unwrap();
+        assert!(out.is_empty());
+        assert!(status.has_pending_partial);
+        assert!(dec.buffered_capacity() > 8192);
+
+        // Partial frame buffered: shrink_if_idle must NOT discard unread bytes.
+        dec.shrink_if_idle();
+        assert!(dec.has_pending());
+        assert!(dec.buffered_capacity() > 8192);
+
+        // Feed tail to complete the frame: decompressor is now drained.
+        let status = dec.feed_into_progress(&framed[split..], &mut out).unwrap();
+        assert_eq!(out, payload);
+        assert!(!status.has_more_complete && !status.has_pending_partial);
+        assert!(dec.buffered_capacity() > 8192);
+
+        dec.shrink_if_idle();
+        assert_eq!(dec.buffered_capacity(), 0);
     }
 
     #[test]

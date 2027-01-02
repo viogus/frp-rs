@@ -79,8 +79,9 @@ pub(super) struct ResponseHeaderInjector<R> {
     /// stays dormant there; listed for any edit that adds a scan
     /// after a discard).
     head_scanner: frp_core::textproto::HeadEndScanner,
-    /// Persistent read buffer to avoid per-poll_read allocation.
-    read_buf: [u8; 4096],
+    /// Lazily allocated 4 KiB read buffer used only while gathering response
+    /// headers before `complete`; freed (`None`) once `complete` is reached.
+    read_buf: Option<Box<[u8; 4096]>>,
     /// Absolute deadline for the FIRST injectable head (Go
     /// ResponseHeaderTimeout analog, A2). Armed once at construction; an
     /// interim 1xx raw serve does NOT extend it. When it fires while a head
@@ -121,12 +122,18 @@ pub(super) struct ResponseHeaderInjector<R> {
 }
 
 // SAFETY: All fields of ResponseHeaderInjector are Unpin when R: Unpin.
-// HashMap, Vec, Option<Vec>, Option<Discard> (Vec/u64/enum — Unpin),
-// usize, bool, [u8; 4096], and Option<Pin<Box<tokio::time::Sleep>>>
-// (Pin<Box<T>> is Unpin for any T) are all Unpin.
+// Arc, Vec, Option<Vec>, Option<Discard> (Vec/u64/enum — Unpin), usize,
+// bool, HeadEndScanner, Option<Box<[u8; 4096]>>, and
+// Option<Pin<Box<tokio::time::Sleep>>> (Pin<Box<T>> is Unpin for any T)
+// are all Unpin.
 impl<R: Unpin> Unpin for ResponseHeaderInjector<R> {}
 
 impl<R: AsyncRead + Unpin> ResponseHeaderInjector<R> {
+    #[inline]
+    fn mark_complete(&mut self) {
+        self.complete = true;
+        self.read_buf = None;
+    }
     /// A raw-served head (interim 1xx, or a MALFORMED first line — neither
     /// is injected) has been fully emitted. An interim 1xx head hands the
     /// accumulation back to its split-off tail, which may already hold the
@@ -154,7 +161,7 @@ impl<R: AsyncRead + Unpin> ResponseHeaderInjector<R> {
             self.buffer.clear();
             self.buffer_offset = 0;
             self.head_scanner = frp_core::textproto::HeadEndScanner::new();
-            self.complete = true;
+            self.mark_complete();
             return;
         }
         // The tail is fresh content (the next head's start) — the carried
@@ -188,7 +195,7 @@ impl<R: AsyncRead + Unpin> ResponseHeaderInjector<R> {
     fn emission_drained(&mut self) {
         if self.raw_pass {
             self.raw_pass = false;
-            self.complete = true;
+            self.mark_complete();
         } else if self.raw_head {
             self.raw_head = false;
             self.raw_head_fully_served();
@@ -198,7 +205,7 @@ impl<R: AsyncRead + Unpin> ResponseHeaderInjector<R> {
             self.buffer_offset = 0;
             self.head_scanner = frp_core::textproto::HeadEndScanner::new();
         } else {
-            self.complete = true;
+            self.mark_complete();
         }
     }
 
@@ -231,7 +238,7 @@ impl<R: AsyncRead + Unpin> ResponseHeaderInjector<R> {
             malformed_raw: false,
             complete: false,
             head_scanner: frp_core::textproto::HeadEndScanner::new(),
-            read_buf: [0u8; 4096],
+            read_buf: None,
             deadline_sleep: header_timeout.map(|d| Box::pin(tokio::time::sleep(d))),
             discard: None,
             raw_pass: false,
@@ -541,7 +548,7 @@ impl<R: AsyncRead + Unpin> ResponseHeaderInjector<R> {
         this.tail = None;
         this.buffer.clear();
         this.buffer_offset = 0;
-        this.complete = true;
+        this.mark_complete();
         // Reuse the malformed-raw terminal state (see that field): the
         // `complete` arm serves permanent EOF without touching the inner
         // reader.
@@ -828,6 +835,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for ResponseHeaderInjector<R> {
         // untouched), or a malformed head was served raw — which is
         // TERMINAL, never pass-through (see `raw_head_fully_served`).
         if this.complete {
+            this.read_buf = None;
             if this.malformed_raw {
                 // Round-15 security review: the raw-served MALFORMED head
                 // (status-None first line) was the response. Go errors the
@@ -995,9 +1003,10 @@ impl<R: AsyncRead + Unpin> AsyncRead for ResponseHeaderInjector<R> {
                     // response. The response (204/304) is fully out —
                     // clean EOF; `complete` pass-through covers whatever
                     // the backend sends later.
-                    this.complete = true;
+                    this.mark_complete();
                 } else {
                     this.raw_pass = true;
+                    this.read_buf = None;
                 }
             } else {
                 // Not done and the in-hand bytes are spent (a Length
@@ -1032,7 +1041,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for ResponseHeaderInjector<R> {
                 // passes through raw as the stream's real continuation.
                 this.buffer.clear();
                 this.discard = None;
-                this.complete = true;
+                this.mark_complete();
             }
             // Discard ended (any state). Serve leftovers in hand now —
             // returning Ready without serving would read as premature EOF
@@ -1044,7 +1053,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for ResponseHeaderInjector<R> {
                 this.buffer_offset += to_copy;
                 if this.buffer_offset >= this.buffer.len() {
                     this.raw_pass = false;
-                    this.complete = true;
+                    this.mark_complete();
                 }
                 return Poll::Ready(Ok(()));
             }
@@ -1293,10 +1302,12 @@ impl<R: AsyncRead + Unpin> AsyncRead for ResponseHeaderInjector<R> {
                     )));
                 }
             }
-            let mut temp_buf = ReadBuf::new(&mut this.read_buf);
+            let raw_read_buf = this.read_buf.get_or_insert_with(|| Box::new([0u8; 4096]));
+            let mut temp_buf = ReadBuf::new(&mut raw_read_buf[..]);
             match Pin::new(&mut this.inner).poll_read(cx, &mut temp_buf) {
                 Poll::Ready(Ok(())) => {
-                    let n = temp_buf.filled().len();
+                    let filled = temp_buf.filled();
+                    let n = filled.len();
                     if n == 0 {
                         // EOF before a head terminator. The backend
                         // closed without completing a usable head (nothing
@@ -1379,7 +1390,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for ResponseHeaderInjector<R> {
                             "response header exceeds 64KB limit",
                         )));
                     }
-                    this.buffer.extend_from_slice(&this.read_buf[..n]);
+                    this.buffer.extend_from_slice(filled);
                 }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => {
@@ -1412,5 +1423,98 @@ impl<R: AsyncRead + Unpin> AsyncRead for ResponseHeaderInjector<R> {
         }
 
         Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn read_buf_freed_once_head_injection_completes() {
+        let (mut backend_w, backend_r) = tokio::io::duplex(64 * 1024);
+        let mut headers = std::collections::HashMap::new();
+        headers.insert("X-Injected".to_string(), "yes".to_string());
+
+        let mut injector = ResponseHeaderInjector::new(backend_r, headers, None);
+        assert!(
+            injector.read_buf.is_none(),
+            "read_buf must start None before first pre-complete read"
+        );
+
+        // 1. Interim 100 Continue head: allocates read_buf on demand and keeps it
+        //    available while waiting for the final response head.
+        let interim = b"HTTP/1.1 100 Continue\r\n\r\n";
+        backend_w.write_all(interim).await.unwrap();
+        let mut buf = vec![0u8; 256];
+        let n = injector.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], interim);
+        assert!(!injector.complete);
+        assert!(
+            injector.read_buf.is_some(),
+            "read_buf must stay allocated across interim 1xx until complete"
+        );
+
+        // 2. Final 200 OK head + initial body prefix: injection drains, reaching
+        //    complete and immediately releasing the 4 KiB read_buf.
+        let final_head_and_prefix = b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\nhello ";
+        backend_w.write_all(final_head_and_prefix).await.unwrap();
+        let mut out = Vec::new();
+        let n = injector.read(&mut buf).await.unwrap();
+        out.extend_from_slice(&buf[..n]);
+        assert!(
+            injector.complete,
+            "injector must reach complete once injected head emission drains"
+        );
+        assert!(
+            injector.read_buf.is_none(),
+            "4 KiB read_buf must be freed as soon as complete is reached"
+        );
+
+        // 3. Subsequent streaming body bytes pass straight into caller ReadBuf
+        //    without re-allocating read_buf.
+        backend_w.write_all(b"streaming!").await.unwrap();
+        drop(backend_w);
+        injector.read_to_end(&mut out).await.unwrap();
+        assert!(injector.read_buf.is_none());
+        assert_eq!(
+            out,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nX-Injected: yes\r\n\r\nhello streaming!"
+        );
+
+        // 4. Multiple interim 1xx heads followed by a 204 No Content with
+        //    Content-Length discard + pipelined continuation: read_buf stays
+        //    usable across multiple 1xx heads and is freed once discard completes.
+        let (mut backend_w2, backend_r2) = tokio::io::duplex(64 * 1024);
+        let mut headers2 = std::collections::HashMap::new();
+        headers2.insert("X-Injected".to_string(), "yes".to_string());
+        let mut injector2 = ResponseHeaderInjector::new(backend_r2, headers2, None);
+        assert!(injector2.read_buf.is_none());
+
+        for interim_head in [
+            &b"HTTP/1.1 100 Continue\r\n\r\n"[..],
+            &b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n"[..],
+        ] {
+            backend_w2.write_all(interim_head).await.unwrap();
+            let n = injector2.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], interim_head);
+            assert!(!injector2.complete);
+            assert!(injector2.read_buf.is_some());
+        }
+
+        backend_w2
+            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 4\r\n\r\nJUNKnext")
+            .await
+            .unwrap();
+        drop(backend_w2);
+        let mut out2 = Vec::new();
+        injector2.read_to_end(&mut out2).await.unwrap();
+        assert!(injector2.complete);
+        assert!(injector2.read_buf.is_none());
+        assert_eq!(
+            out2,
+            b"HTTP/1.1 204 No Content\r\nX-Injected: yes\r\n\r\nnext"
+        );
     }
 }

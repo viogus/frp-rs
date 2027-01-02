@@ -290,6 +290,7 @@ async fn bridge_user_to_work<W: AsyncWrite + Unpin>(
     // so an idle or immediately closed connection holds 0 B.
     let mut comp_buf = Vec::new();
     let mut compressor: Option<encryption::SnappyCompressor> = None;
+    let mut small_chunk_streak: u8 = 0;
     let mut in_counter = BatchedMetricCounter::new(metrics.as_ref(), true);
 
     if had_pre_read {
@@ -386,11 +387,24 @@ async fn bridge_user_to_work<W: AsyncWrite + Unpin>(
         };
 
         if use_compression {
+            if n <= 4096 {
+                small_chunk_streak = small_chunk_streak.saturating_add(1);
+            } else {
+                small_chunk_streak = 0;
+            }
             if compressor.is_none() {
                 compressor = make_compressor(true);
             }
             if comp_buf.capacity() == 0 {
-                comp_buf.reserve(cap + cap / 6 + 32);
+                let target = if small_chunk_streak >= 16 {
+                    4096
+                } else {
+                    cap + cap / 6 + 32
+                };
+                comp_buf.reserve(target);
+            } else if small_chunk_streak >= 16 && comp_buf.capacity() > 8192 {
+                comp_buf.clear();
+                comp_buf.shrink_to(4096);
             }
             let payload = &buf.as_ref().expect("populated on Ready(Ok)").raw_buf()[..n];
             if compress_chunk_into(&mut compressor, payload, true, &mut comp_buf).is_none() {
@@ -404,8 +418,10 @@ async fn bridge_user_to_work<W: AsyncWrite + Unpin>(
                 tracing::debug!(error = %e, "bridge user_to_work: write error (compressed)");
                 break;
             }
-            // comp_buf is cleared and refilled on each compress call, so its
-            // capacity is retained across chunks.
+            comp_buf.clear();
+            if small_chunk_streak >= 16 && comp_buf.capacity() > 8192 {
+                comp_buf.shrink_to(4096);
+            }
             // Flush unconditionally — see the note above the loop.
             if let Err(e) = writer.flush_bridge().await {
                 tracing::debug!(error = %e, "bridge user_to_work: flush error");
@@ -569,6 +585,7 @@ async fn bridge_work_to_user(
     // Lazily allocate batch_buf and the decompressor on first incoming chunk.
     let mut batch_buf = Vec::new();
     let mut decompressor: Option<encryption::SnappyDecompressor> = None;
+    let mut small_chunk_streak: u8 = 0;
     let mut out_counter = BatchedMetricCounter::new(metrics.as_ref(), false);
     // Gateway error heads (404/504 below) are safe to write only while no
     // FINAL response head has reached the user — Go's vhost ErrorHandler
@@ -664,11 +681,17 @@ async fn bridge_work_to_user(
             }
         };
 
+        if n <= 4096 {
+            small_chunk_streak = small_chunk_streak.saturating_add(1);
+        } else {
+            small_chunk_streak = 0;
+        }
         if decompress_read && decompressor.is_none() {
             decompressor = make_decompressor(true);
         }
         if decompressor.is_some() && batch_buf.capacity() == 0 {
-            batch_buf.reserve(cap);
+            let target = if small_chunk_streak >= 16 { 4096 } else { cap };
+            batch_buf.reserve(target);
         }
         let mut compressed_input = &buf.as_ref().expect("populated on Ready(Ok)").raw_buf()[..n];
         loop {
@@ -757,7 +780,14 @@ async fn bridge_work_to_user(
             }
             batch_buf.clear();
         }
-        if batch_buf.capacity() > cap * 2 {
+        if small_chunk_streak >= 16 {
+            if let Some(ref mut dec) = decompressor {
+                dec.shrink_if_idle();
+            }
+            if batch_buf.capacity() > 8192 {
+                batch_buf.shrink_to(4096);
+            }
+        } else if batch_buf.capacity() > cap * 2 {
             batch_buf.shrink_to(cap);
         }
     }
