@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 
-use tracing::{error, info, instrument, warn};
+#[cfg(any(feature = "oidc", feature = "tls"))]
+use tracing::error;
+use tracing::{info, instrument, warn};
 
 #[cfg(feature = "oidc")]
 use frp_core::auth::OidcVerifier;
@@ -894,11 +896,12 @@ impl Service {
                         // configuration; `max_accept_rate` is Rust-only (Go has
                         // no counterpart), so parity is unaffected either way.
                         tokio::select! {
-                            _ = tokio::time::sleep(wait) => {}
+                            biased;
                             _ = self.state.shutdown_token.cancelled() => {
                                 info!("Accept loop stopped for graceful shutdown (during accept rate-limit wait)");
                                 break;
                             }
+                            _ = tokio::time::sleep(wait) => {}
                         }
                         continue;
                     }
@@ -1037,8 +1040,27 @@ impl Service {
                     }));
                 }
                 Err(e) => {
-                    error!(error = %e, "Failed to accept connection: {}", e);
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    static MAIN_ACCEPT_WARN_LIMITER: frp_core::transport::AcceptWarnLimiter =
+                        frp_core::transport::AcceptWarnLimiter::new(10);
+                    match MAIN_ACCEPT_WARN_LIMITER.allow_now() {
+                        Some(0) => warn!(error = %e, "Failed to accept connection: {}", e),
+                        Some(suppressed) => warn!(
+                            error = %e,
+                            suppressed,
+                            "Failed to accept connection ({} suppressed since previous warning): {}",
+                            suppressed,
+                            e
+                        ),
+                        None => {}
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = self.state.shutdown_token.cancelled() => {
+                            info!("Accept loop stopped for graceful shutdown (during accept backoff)");
+                            break;
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                    }
                 }
             }
                 }
@@ -1066,17 +1088,15 @@ impl Service {
         // dashboard is not an accept loop: it is an axum server stopped by
         // `with_graceful_shutdown` on the token (`dashboard.rs`). The main
         // listener was the one exception, closed only when `run()` returned.
-        // (Under the Rust-only `max_accept_rate` > 0 every one of those loops,
-        // like this one, has an in-arm rate-limit sleep that can delay its
-        // close by up to 1 s; only this loop's wait is raced against the
-        // token, above.)
+        // (Under the Rust-only `max_accept_rate` > 0, this loop and the
+        // `service/listeners.rs` control listeners race their rate-limit sleep
+        // against the token; the per-proxy vhost/tcpmux accept loops do not,
+        // so an active rate-limit sleep there can delay close by up to 1 s.)
         //
-        // The accept loop observes cancellation on its next poll, with one
-        // exception: the accept arm's sleeps run outside the outer `select!` —
-        // the rate-limiter wait and the 100 ms accept-error backoff. The
-        // rate-limit wait is now itself raced against the token (see above), so
-        // the only remaining delay is the 100 ms backoff, reachable only after
-        // a failed `accept()`.
+        // The accept loop observes cancellation on its next poll, and both
+        // in-arm sleeps (the rate-limiter wait and the 100 ms accept-error
+        // backoff) race against the shutdown token so listener teardown is
+        // never delayed by either sleep.
         drop(listener);
 
         // --- Graceful drain phase ---

@@ -50,7 +50,7 @@
 //! `seed_web_server_tls_enable_seen(…) == WS_TLS_ENABLE_NO_BASELINE` cases
 //! (`None`, then a path that does not exist). Under a `.unwrap_or(ABSENT)` mutant
 //! **this** target stays green while the in-process one reds on the `None` case
-//! (`frp-client/src/admin.rs:2224`), so the missing-path case is never reached;
+//! (`frp-client/src/admin.rs:2226`), so the missing-path case is never reached;
 //! either way the mapping is caught in-process, not here — this target only ever
 //! exercises readable files. It also does not pin the *cadence* of any
 //! particular poller beyond "three GETs add nothing".
@@ -522,7 +522,7 @@ fn rival_bind_fails(port: u16) -> bool {
 /// `init_logging` through the `warn_inert_web_server_tls_enable` call it opens
 /// the sink for; the range is anchored on the unique `init_logging` line because
 /// the call line itself repeats at the `verify` site) and
-/// `frp-client/src/admin.rs:768` (the admin config-GET
+/// `frp-client/src/admin.rs:776` (the admin config-GET
 /// handler runs `config_from_file`); it never drives the reload, so
 /// `frp-client/src/service/reload_apply.rs:119` is not visible here — that site is pinned by
 /// `frp-client/tests/reload_warning_delivery.rs`. `KEY` is the shared prefix of
@@ -532,7 +532,7 @@ fn rival_bind_fails(port: u16) -> bool {
 /// answer to the no-dashboard one reds **2 of the 4** (`test result: FAILED. 2
 /// passed; 2 failed`) — the startup rows witness the `-c` load above
 /// (`frpc/src/main.rs:984-997`), the hand-edit rows witness the GET handler
-/// (`frp-client/src/admin.rs:768`); the reload site is
+/// (`frp-client/src/admin.rs:776`); the reload site is
 /// `frp-client/src/service/reload_apply.rs:119`.
 fn assert_clause_is_the_dashboard_one(tag: &str, out: &str) {
     assert!(
@@ -728,7 +728,7 @@ fn seed_reads_the_file_non_strictly() {
 /// (`ConfigPresence::web_server_tls_enable_set_in`) reads the value **before**
 /// `normalize` (`frp-core/src/config/normalize.rs:655`), with its own "top level
 /// first, `[common]` second" fallback per spelling
-/// (`frp-core/src/config/loader.rs:963`). The per-key section merge
+/// (`frp-core/src/config/loader.rs:971`). The per-key section merge
 /// (`merge_section_into`) runs inside `normalize`, so it is not what the flag
 /// consults — the merge has its own frp-core pin. Measured on the shipped binary
 /// before this row existed: both shapes emit **1** record at 0 GETs and still

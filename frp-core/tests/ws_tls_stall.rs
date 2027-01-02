@@ -41,6 +41,24 @@ fn frame_len() -> usize {
 }
 const TOTAL_FRAMES: usize = 320; // ~20 MiB total at the 64 KiB default
 
+fn test_self_signed_server_config() -> rustls::ServerConfig {
+    let key = rcgen::KeyPair::generate().expect("generate TLS key pair");
+    let params = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+        .expect("create TLS cert params");
+    let cert = params.self_signed(&key).expect("self-sign TLS cert");
+    let cert_der = cert.der().clone();
+    let key_der = rustls::pki_types::PrivateKeyDer::from(
+        rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()),
+    );
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("default rustls protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .expect("server cfg")
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn ws_over_tls_burst_does_not_stall() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -52,7 +70,7 @@ async fn ws_over_tls_burst_does_not_stall() {
     let server_tcp = tokio::net::TcpStream::from_std(server_std).expect("from_std");
     let client_tcp = tokio::net::TcpStream::from_std(client_std).expect("from_std");
 
-    let server_cfg = frp_core::transport::generate_self_signed_tls_config().expect("server cfg");
+    let server_cfg = test_self_signed_server_config();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
     let connector =
         frp_core::transport::build_tls_connector_skip_verify(None, None, None, true, false)

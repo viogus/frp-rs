@@ -522,7 +522,7 @@ impl ControlConnection {
         }
         match resp_msg {
             FrpMessage::LoginResp(resp) => {
-                if let Some(err) = resp.error {
+                if let Some(err) = resp.error.as_deref().filter(|e| !e.is_empty()) {
                     return Err(frp_core::Error::Auth(
                         format!("Login failed: {}", err).into(),
                     ));

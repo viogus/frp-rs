@@ -1772,7 +1772,7 @@ jobs:
           guard_subject=scripts/tests/pathline-cite-guard.sh
           guard_subject_pin=fab581a500a64cf2dfe4f65272da18ecbacd0eee76b778528b47f1eb44fdad45
           guard_data_file=scripts/tests/pathline-cite-expectations.txt
-          guard_data_pin=da01817e63be4ce77832d0cdca55550c8a716d09838cb776081393129169cd65
+          guard_data_pin=bf976cdbbdffe1acc64219ef14a7a53e5a1bad8beab7c80264f5cb258c6cf6d2
           guard_exact=118
           guard_floor=118
           guard_canary='witness M1: one-line insert reddened notes.md:1'
@@ -4377,8 +4377,8 @@ jobs:
       - name: Run the admin-without-TLS warning-delivery lane
         # The third answer of `WebServerTlsEnableReader::from_features`. `admin`
         # compiles the client's admin server; `tls` gates the acceptor that
-        # server builds (`frp-client/src/admin.rs:1327`, with the
-        # `not(feature = "tls")` discard arm at `frp-client/src/admin.rs:1342`). The step above
+        # server builds (`frp-client/src/admin.rs:1329`, with the
+        # `not(feature = "tls")` discard arm at `frp-client/src/admin.rs:1344`). The step above
         # (`--features admin`, frp-client's defaults) always has `tls`, and the
         # `--no-default-features --all-targets` lanes have neither feature — so
         # until this step no lane EXECUTED `reload_warning_delivery` in the third
@@ -4933,7 +4933,7 @@ jobs:
           set -o pipefail
           status=0
           guard_file=scripts/tests/health-step-log-privacy.sh
-          guard_pin=7ac0dc15d6892649b6f79dca7ea823924c1b652d01f49d60d720abdaac7ba485
+          guard_pin=ae3f5251593eee050a34159ad7914ac65f6118d73fd2d4678676db37b6593c36
           guard_exact=114
           guard_floor=114
           log=/tmp/frp-health-step-log-privacy.$$.log

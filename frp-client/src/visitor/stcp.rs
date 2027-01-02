@@ -480,7 +480,7 @@ pub(crate) async fn run_visitor_listener(config: VisitorListenerConfig) {
                 let resp_timeout = visitor_response_read_timeout(transport.dial_timeout_secs);
                 match tokio::time::timeout(resp_timeout, server_conn.read_v1_frame()).await {
                     Ok(Ok(FrpMessage::NewVisitorConnResp(resp))) => {
-                        if let Some(err) = resp.error {
+                        if let Some(err) = resp.error.filter(|e| !e.is_empty()) {
                             warn!(visitor_name = %visitor_name, error = %err, "Visitor '{}': STCP server error: {}", visitor_name, err);
                             return;
                         }
@@ -579,7 +579,7 @@ pub(crate) async fn run_visitor_listener(config: VisitorListenerConfig) {
                 let resp_timeout = visitor_response_read_timeout(transport.dial_timeout_secs);
                 match tokio::time::timeout(resp_timeout, server_conn.read_v1_frame()).await {
                     Ok(Ok(FrpMessage::NewVisitorConnResp(resp))) => {
-                        if let Some(err) = resp.error {
+                        if let Some(err) = resp.error.filter(|e| !e.is_empty()) {
                             warn!(visitor_name = %visitor_name, error = %err, "Visitor '{}': STCP server error: {}", visitor_name, err);
                             return;
                         }
@@ -714,65 +714,10 @@ const VISITOR_ACCEPT_RETRY_BACKOFF: std::time::Duration = std::time::Duration::f
 /// Minimum interval between transient visitor `accept()` error warnings.
 const ACCEPT_WARN_MIN_INTERVAL_SECS: u64 = 10;
 
-/// Lock-free rate limiter for transient `accept()` error warnings.
-///
-/// Emits the first warning in each [`ACCEPT_WARN_MIN_INTERVAL_SECS`] window
-/// and counts suppressed duplicates until the next warning is emitted.
-struct AcceptWarnLimiter {
-    last_warn_secs: std::sync::atomic::AtomicU64,
-    suppressed: std::sync::atomic::AtomicU64,
-}
+use frp_core::transport::AcceptWarnLimiter;
 
-impl AcceptWarnLimiter {
-    const fn new() -> Self {
-        Self {
-            last_warn_secs: std::sync::atomic::AtomicU64::new(0),
-            suppressed: std::sync::atomic::AtomicU64::new(0),
-        }
-    }
-
-    fn allow_at(&self, offset_secs: u64) -> Option<u64> {
-        let tick = offset_secs.saturating_add(1);
-        let last = self
-            .last_warn_secs
-            .load(std::sync::atomic::Ordering::Relaxed);
-        if last != 0 && tick.saturating_sub(last) < ACCEPT_WARN_MIN_INTERVAL_SECS {
-            self.suppressed
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return None;
-        }
-        if self
-            .last_warn_secs
-            .compare_exchange(
-                last,
-                tick,
-                std::sync::atomic::Ordering::Relaxed,
-                std::sync::atomic::Ordering::Relaxed,
-            )
-            .is_ok()
-        {
-            Some(
-                self.suppressed
-                    .swap(0, std::sync::atomic::Ordering::Relaxed),
-            )
-        } else {
-            self.suppressed
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            None
-        }
-    }
-
-    fn allow_now(&self) -> Option<u64> {
-        static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-        let offset_secs = EPOCH
-            .get_or_init(std::time::Instant::now)
-            .elapsed()
-            .as_secs();
-        self.allow_at(offset_secs)
-    }
-}
-
-static ACCEPT_WARN_LIMITER: AcceptWarnLimiter = AcceptWarnLimiter::new();
+static ACCEPT_WARN_LIMITER: AcceptWarnLimiter =
+    AcceptWarnLimiter::new(ACCEPT_WARN_MIN_INTERVAL_SECS);
 
 /// Accept a visitor connection, retrying transient errors with bounded backoff
 /// without cancelling `listener_cancel`. Returns `None` only on shutdown or
@@ -944,7 +889,7 @@ mod accept_backoff_tests {
 
     #[test]
     fn accept_warn_limiter_throttles_burst_and_reports_suppressed_after_window() {
-        let limiter = AcceptWarnLimiter::new();
+        let limiter = AcceptWarnLimiter::new(ACCEPT_WARN_MIN_INTERVAL_SECS);
         assert_eq!(limiter.allow_at(100), Some(0));
         for i in 0..20u64 {
             assert_eq!(limiter.allow_at(100 + (i % 10)), None);
@@ -953,7 +898,7 @@ mod accept_backoff_tests {
         assert_eq!(limiter.allow_at(119), None);
         assert_eq!(limiter.allow_at(120), Some(1));
 
-        let epoch = AcceptWarnLimiter::new();
+        let epoch = AcceptWarnLimiter::new(ACCEPT_WARN_MIN_INTERVAL_SECS);
         assert_eq!(epoch.allow_at(0), Some(0));
         assert_eq!(epoch.allow_at(9), None);
         assert_eq!(epoch.allow_at(10), Some(1));

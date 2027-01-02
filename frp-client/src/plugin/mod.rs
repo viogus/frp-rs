@@ -1297,10 +1297,28 @@ fn target_has_invalid_escape(target: &str) -> bool {
 /// nothing is lost — Go's http.Server streams request bodies, and discarding
 /// pre-read bytes made backends hang forever on POST/PUT.
 #[cfg(feature = "client-plugins")]
+trait PluginReadWrite: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+#[cfg(feature = "client-plugins")]
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + ?Sized> PluginReadWrite
+    for T
+{
+}
+
+#[cfg(feature = "client-plugins")]
 pub(super) async fn read_request_and_build_forward<
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 >(
     stream: &mut S,
+    host_rewrite: &str,
+    request_headers: &std::collections::HashMap<String, String>,
+    x_forwarded_for: Option<std::net::IpAddr>,
+) -> Result<ForwardedRequest, String> {
+    read_request_and_build_forward_dyn(stream, host_rewrite, request_headers, x_forwarded_for).await
+}
+
+#[cfg(feature = "client-plugins")]
+async fn read_request_and_build_forward_dyn(
+    stream: &mut dyn PluginReadWrite,
     host_rewrite: &str,
     request_headers: &std::collections::HashMap<String, String>,
     x_forwarded_for: Option<std::net::IpAddr>,
@@ -1324,7 +1342,7 @@ pub(super) async fn read_request_and_build_forward<
     // life of the connection).
     let buf = tokio::time::timeout(PLUGIN_HEADER_READ_TIMEOUT, async {
         let mut buf = Vec::new();
-        let mut chunk = [0u8; 512];
+        let mut chunk = [0u8; 4096];
         // Round-17 audit D: the carried scanner replaces the per-chunk
         // full-buffer `head_end` rescan (O(n²) over the chunks of one
         // head) with a resume-from-line-start scan; byte-identical
@@ -1452,20 +1470,6 @@ pub(super) async fn read_request_and_build_forward<
         return Err("unsupported transfer encoding".into());
     }
 
-    // Body framing is parsed from the original headers — Transfer-Encoding
-    // is stripped below as hop-by-hop and re-added only when the request is
-    // chunked (the forwarded body bytes keep the client's own framing).
-    // The protoAtLeast(1,1) gate above carries into the framing: an
-    // HTTP/1.0 head (whose TE was ignored, not rejected) resolves
-    // Content-Length alone.
-    let framing = if te_checked {
-        parse_request_body_framing(lines.clone())
-    } else {
-        resolve_content_length(lines.clone())
-            .ok()
-            .flatten()
-            .map(BodyFraming::Length)
-    };
     // Content-Length is resolved per RFC 7230 §3.3.2 ("reject or replace
     // with a single value") under Go fixLength/parseContentLength
     // semantics: duplicate identical values collapse to one line, while
@@ -1481,6 +1485,18 @@ pub(super) async fn read_request_and_build_forward<
     // the canonical-line append keys on `framing != Chunked`, so a valid
     // resolution is never forwarded under chunked — matching Go's delete.
     let content_length = resolve_content_length(lines.clone())?;
+
+    // Body framing is parsed from the original headers — Transfer-Encoding
+    // is stripped below as hop-by-hop and re-added only when the request is
+    // chunked (the forwarded body bytes keep the client's own framing).
+    // The protoAtLeast(1,1) gate above carries into the framing: an
+    // HTTP/1.0 head (whose TE was ignored, not rejected) resolves
+    // Content-Length alone.
+    let framing = if te_checked {
+        parse_request_body_framing(lines.clone())
+    } else {
+        content_length.map(BodyFraming::Length)
+    };
 
     // Round-17 audit F7: the Go conn.readRequest tail (server.go
     // c.readRequest — runs AFTER package readRequest cleared the
@@ -1774,8 +1790,8 @@ pub(super) async fn read_request_and_build_forward<
 /// the render is the only bytes the client sees, matching what Go's
 /// http.Server face would have answered on the same head).
 #[cfg(feature = "client-plugins")]
-async fn reject_head<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
-    stream: &mut S,
+async fn reject_head(
+    stream: &mut dyn PluginReadWrite,
     render: &str,
     why: &str,
 ) -> Result<ForwardedRequest, String> {
@@ -2128,9 +2144,20 @@ pub(super) async fn forward_request_body<S, W>(
     method: &str,
 ) -> Result<(), String>
 where
-    S: tokio::io::AsyncRead + Unpin,
-    W: tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncRead + Unpin + Send,
+    W: tokio::io::AsyncWrite + Unpin + Send,
 {
+    forward_request_body_dyn(stream, writer, body_prefix, framing, method).await
+}
+
+#[cfg(feature = "client-plugins")]
+async fn forward_request_body_dyn(
+    stream: &mut (dyn tokio::io::AsyncRead + Unpin + Send),
+    writer: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
+    body_prefix: &[u8],
+    framing: Option<BodyFraming>,
+    method: &str,
+) -> Result<(), String> {
     // HEAD requests never carry a body, even when the head declares a
     // Content-Length (RFC 7230 §3.3.2). Blocking on a body that will never
     // arrive would stall the response relay until the client closes — skip
@@ -2244,7 +2271,7 @@ where
 /// the h2-plugin `BodyReader` (`plugin/h2.rs`), which handles the same
 /// "body bytes may precede the head split" situation for responses.
 #[cfg(feature = "client-plugins")]
-struct BodyReader<'a, S: tokio::io::AsyncRead + Unpin> {
+struct BodyReader<'a, S: tokio::io::AsyncRead + Unpin + ?Sized> {
     stream: &'a mut S,
     /// Remaining unconsumed bytes that arrived with the head.
     pending: Vec<u8>,
@@ -2253,7 +2280,7 @@ struct BodyReader<'a, S: tokio::io::AsyncRead + Unpin> {
 }
 
 #[cfg(feature = "client-plugins")]
-impl<'a, S: tokio::io::AsyncRead + Unpin> BodyReader<'a, S> {
+impl<'a, S: tokio::io::AsyncRead + Unpin + ?Sized> BodyReader<'a, S> {
     fn new(stream: &'a mut S, prefix: &[u8]) -> Self {
         Self {
             stream,

@@ -490,7 +490,7 @@ pub async fn v2_handshake_client_recv_hello(
                 serde_json::from_slice(&server_hello_json).map_err(|e| {
                     crate::Error::Protocol(format!("deserialize ServerHello: {e}").into())
                 })?;
-            if let Some(err) = server_hello.error {
+            if let Some(err) = server_hello.error.filter(|e| !e.is_empty()) {
                 return Err(crate::Error::Protocol(
                     format!("ServerHello error: {err}").into(),
                 ));
@@ -1367,6 +1367,22 @@ mod tests {
         .await
         .unwrap_err();
         assert_protocol_err(err, "ServerHello error: boom");
+    }
+
+    #[tokio::test]
+    async fn client_accepts_serverhello_carrying_empty_error() {
+        let mut sh =
+            ServerHello::with_crypto(AeadAlgorithm::Aes256Gcm, vec![7u8; CRYPTO_RANDOM_SIZE]);
+        sh.error = Some(String::new());
+        let ctx = client_recv_against(
+            V2_FRAME_TYPE_SERVER_HELLO,
+            serde_json::to_vec(&sh).unwrap(),
+            true,
+        )
+        .await
+        .expect("empty ServerHello.error must be treated as success")
+        .expect("crypto context");
+        assert_eq!(ctx.algorithm, AeadAlgorithm::Aes256Gcm);
     }
 
     #[tokio::test]

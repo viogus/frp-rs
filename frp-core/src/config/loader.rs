@@ -150,6 +150,10 @@ pub fn count_ports(ranges: &[PortsRange]) -> u16 {
 pub fn load_server_config_from_str(
     content: &str,
 ) -> Result<ServerConfig, Box<dyn std::error::Error>> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    if content.starts_with('\u{feff}') {
+        return Err("TOML parse error: unexpected duplicate UTF-8 BOM".into());
+    }
     let mut value: toml::Value =
         toml::from_str(content).map_err(|e| format!("TOML parse error: {e}"))?;
     expand_env_vars(&mut value);
@@ -181,6 +185,10 @@ pub fn load_server_config_from_str(
 pub fn load_client_config_from_str(
     content: &str,
 ) -> Result<ClientConfig, Box<dyn std::error::Error>> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    if content.starts_with('\u{feff}') {
+        return Err("TOML parse error: unexpected duplicate UTF-8 BOM".into());
+    }
     let mut value: toml::Value =
         toml::from_str(content).map_err(|e| format!("TOML parse error: {e}"))?;
     expand_env_vars(&mut value);
@@ -587,7 +595,7 @@ pub const WEB_SERVER_TLS_ENABLE_INERT_WARNING_NO_TLS: &str = "web_server.tls.ena
 ///
 /// **Two variants, selected by the `tls` feature**, because the certificate
 /// clauses are false in a build with no TLS: `frp-server`'s whole acceptor block
-/// is `#[cfg(feature = "tls")]` (`frp-server/src/service.rs:747`) while this
+/// is `#[cfg(feature = "tls")]` (`frp-server/src/service.rs:749`) while this
 /// warning is not, and `release.yml` ships `frps-micro` / `frps-tiny` (tiny keeps
 /// `tls`; **micro does not**). Measured on a real `frps-micro`
 /// (`/tmp/tls-warn-probe/run-micro.sh`): `tls_enable = true` + only
@@ -616,8 +624,8 @@ pub const WEB_SERVER_TLS_ENABLE_INERT_WARNING_NO_TLS: &str = "web_server.tls.ena
 /// "tls" (command-line)` → `frp-client feature "tls"`); the same command with
 /// `-i frp-server` shows frp-server's only branch as `frps feature "micro"
 /// (command-line)`, with no `tls` feature. That binary gates the acceptor off
-/// (`frp-server/src/service.rs:747` is `#[cfg(feature = "tls")]`, with the
-/// no-acceptor branch at `:779`), so this variant's certificate clauses would
+/// (`frp-server/src/service.rs:749` is `#[cfg(feature = "tls")]`, with the
+/// no-acceptor branch at `:781`), so this variant's certificate clauses would
 /// describe a path it cannot take. Every shipped release lane isolates `-p frps`/`-p frpc`
 /// (`.github/workflows/release.yml:114/117/124/127/180/185/237/242`) while CI checks the
 /// workspace `tiny`/`micro` graph (`.github/workflows/ci.yml:4469`/
@@ -1685,12 +1693,23 @@ pub(crate) fn validate_server_config(cfg: &mut ServerConfig) -> Result<(), Strin
         }
         // A path alone would produce the malformed "http:///x" — Go's
         // HTTPPluginOptions.Addr is required. Also reject degenerate addrs
-        // like "http://" or "/" that strip to nothing after the scheme.
-        let bare = plugin
+        // like "http://", "HTTP://", or "/" that strip to nothing after the scheme.
+        let after_scheme = if plugin
             .addr
-            .trim_start_matches("http://")
-            .trim_start_matches("https://")
-            .trim_matches('/');
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        {
+            &plugin.addr[8..]
+        } else if plugin
+            .addr
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        {
+            &plugin.addr[7..]
+        } else {
+            plugin.addr.as_str()
+        };
+        let bare = after_scheme.trim_matches('/');
         if plugin.addr.is_empty() || bare.is_empty() {
             return Err(format!(
                 "server config: http_plugins entry '{}' has no addr",

@@ -827,7 +827,7 @@ What the walk does **not** reach, each cell measured on Go frp v0.71.0
   `frp-core/src/config/file.rs:127` passes it to `load_config_from_file`, which
   detects the extension at `frp-core/src/config/normalize.rs:630` and applies it
   at `frp-core/src/config/normalize.rs:664`; the TOML-from-string path passes `ConfigFormat::Toml`,
-  `frp-core/src/config/loader.rs:191`) — is fed through the
+  `frp-core/src/config/loader.rs:199`) — is fed through the
   same check, but with Go's accept-and-ignore semantics rather than the v1
   surface's rejection: the legacy collector folds the prefix mechanisms Go reads
   (`meta_*` → `metadatas`, `header_*` → `headers` for `type = "http"`,

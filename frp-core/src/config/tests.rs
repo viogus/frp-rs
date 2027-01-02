@@ -9524,7 +9524,7 @@ fn legacy_ini_non_string_type_is_not_defaulted_to_tcp() {
 /// `frp-core/src/config/normalize.rs:634`, before the guard at `frp-core/src/config/normalize.rs:2027`, so the section was gone before
 /// anything could refuse it. A dotted `[includes.foo]` was never reached by that
 /// removal, but not because it is absent from the top level: `includes` is not in
-/// `INI_NESTED_SECTION_ROOTS` (`frp-core/src/config/format.rs:1369-1385`), so the
+/// `INI_NESTED_SECTION_ROOTS` (`frp-core/src/config/format.rs:1372-1388`), so the
 /// header is kept verbatim as the top-level key `includes.foo` and only the
 /// exact-key match in `process_includes` skipped it. The strict check then
 /// refuses `includes.foo` as an unknown field where Go v0.71.0 is rc 0 in both
@@ -14374,7 +14374,7 @@ path = "/tmp/does-not-matter"
 /// an `[includes]` *section* are independent in `gopkg.in/ini.v1`, and the legacy
 /// reader ignores every default-section key (`LoadAllProxyConfsFromIni` skips
 /// `ini.DefaultSection`, `pkg/config/legacy/client.go:255-257`) — the sections
-/// are what it parses. `insert_ini_section` (`frp-core/src/config/format.rs:1486`)
+/// are what it parses. `insert_ini_section` (`frp-core/src/config/format.rs:1489`)
 /// used to keep the scalar and drop the section's keys, which hid a real
 /// `[includes]` section from the typeless-visitor guard and the collector, and
 /// then the `.ini`-only scalar scrub
@@ -14732,7 +14732,7 @@ fn legacy_ini_default_section_start_beside_start_section_both_modes() {
 /// both loader modes (`json: cannot unmarshal string into Go value of type
 /// v1.rawClientConfig`). frp-rs keeps its v1 reading instead — rc 0, zero proxies
 /// (the scalar wins the section-name collision, `insert_ini_section`,
-/// `frp-core/src/config/format.rs:1486`). This pin records the measured,
+/// `frp-core/src/config/format.rs:1489`). This pin records the measured,
 /// deliberate divergence so a later change cannot pick it up silently.
 #[test]
 fn legacy_ini_without_common_start_scalar_is_a_v1_shape() {
@@ -15687,8 +15687,8 @@ fn legacy_ini_start_comes_from_the_common_section_only() {
 /// `[webServer]` is rc 1 (`json: cannot unmarshal string into Go value of type
 /// v1.rawClientConfig`), and `log`, two collisions, and the server twins
 /// `webServer` / `log` / `transport` likewise. The replacement at
-/// `frp-core/src/config/format.rs:1499` is therefore gated on `legacy_ini`
-/// (`frp-core/src/config/format.rs:1333`); the legacy `[common]` case keeps the
+/// `frp-core/src/config/format.rs:1502` is therefore gated on `legacy_ini`
+/// (`frp-core/src/config/format.rs:1336`); the legacy `[common]` case keeps the
 /// section (`legacy_ini_scalar_and_section_collision_keeps_the_section_like_go`,
 /// `frp-core/src/config/tests.rs:14240`).
 #[test]
@@ -15941,7 +15941,7 @@ fn legacy_ini_common_start_list_selects_named_sections() {
 /// matches no section, and `startAll` stays false. `frp-core/src/config/format.rs`
 /// instead infers a TOML array for `[..]` literals — a deliberate frp-rs
 /// extension for slice-typed fields — so the dispatch used to see the
-/// *elements*. `ini_value_for_key` (`frp-core/src/config/format.rs:1538`) keeps
+/// *elements*. `ini_value_for_key` (`frp-core/src/config/format.rs:1541`) keeps
 /// this one key as its text, and the trailing `cfg.start` assertions are those
 /// same pieces after Go's comma split and trim. Measured on Go v0.71.0 (rc 0,
 /// no proxy registered): `["start"]` beside a `[start]` section, `["p1","p2"]`,
@@ -16184,7 +16184,7 @@ fn legacy_ini_start_names_maps_go_text_and_nested_tables() {
 /// asks `GetSection("common")` in `DetectLegacyINIFormat`
 /// (`pkg/config/load.go:65`), and a literal `common.foo` header does not satisfy
 /// it, so the file never reaches the legacy reader. frp-rs nests the dotted
-/// header under `common` (`ini_section_path`, `frp-core/src/config/format.rs:1433`)
+/// header under `common` (`ini_section_path`, `frp-core/src/config/format.rs:1436`)
 /// and the collector's own detector (`frp-core/src/config/normalize.rs:1214`)
 /// therefore sees a `common` table, hoists its `foo` subtable and refuses it as a
 /// proxy: rc 1 in **both** modes. The strict verdict agrees with Go, the
@@ -16489,7 +16489,7 @@ fn feature_gated_port_field_is_compiled_in(feature: &str) -> bool {
 ///   divergence), the field is absent from `to_value`, and the load records the
 ///   accepted-but-unhonoured key once per load, whatever the caller reports.
 ///
-/// One function measures both shapes (`frp-core/src/config/loader.rs:1187-1210`): the default
+/// One function measures both shapes (`frp-core/src/config/loader.rs:1195-1218`): the default
 /// lanes compile all three features in, `cargo test -p frp-core --no-default-features` compiles all three out.
 #[test]
 fn feature_gated_port_keys_are_accepted_while_the_compiled_field_set_follows_the_build() {
@@ -17312,4 +17312,126 @@ timeoutSeconds = -1
         err.contains("invalid httpPlugins[0].timeoutSeconds, must be non-negative"),
         "expected Go validation error after complete(), got: {err}"
     );
+}
+
+#[test]
+fn utf8_bom_accepted_across_toml_json_yaml_ini_and_includes() {
+    let srv = load_server_config_from_str("\u{feff}bindPort = 7000\n")
+        .expect("single leading UTF-8 BOM on server TOML str must parse");
+    assert_eq!(srv.bind_port, 7000);
+
+    let cli = load_client_config_from_str("\u{feff}serverPort = 7000\n")
+        .expect("single leading UTF-8 BOM on client TOML str must parse");
+    assert_eq!(cli.server_port, 7000);
+
+    let dir = tempfile::tempdir().unwrap();
+
+    let toml_path = dir.path().join("frpc.toml");
+    std::fs::write(
+        &toml_path,
+        "\u{feff}serverAddr = \"127.0.0.1\"\nserverPort = 7001\n",
+    )
+    .unwrap();
+    let cfg = load_client_config(toml_path.to_str().unwrap(), true)
+        .expect("BOM-prefixed .toml file must parse");
+    assert_eq!(cfg.server_port, 7001);
+
+    let json_path = dir.path().join("frpc.json");
+    std::fs::write(
+        &json_path,
+        "\u{feff}{\"serverAddr\": \"127.0.0.1\", \"serverPort\": 7002}\n",
+    )
+    .unwrap();
+    let cfg = load_client_config(json_path.to_str().unwrap(), true)
+        .expect("BOM-prefixed .json file must parse");
+    assert_eq!(cfg.server_port, 7002);
+
+    let yaml_path = dir.path().join("frpc.yaml");
+    std::fs::write(
+        &yaml_path,
+        "\u{feff}serverAddr: 127.0.0.1\nserverPort: 7003\n",
+    )
+    .unwrap();
+    let cfg = load_client_config(yaml_path.to_str().unwrap(), true)
+        .expect("BOM-prefixed .yaml file must parse");
+    assert_eq!(cfg.server_port, 7003);
+
+    let ini_path = dir.path().join("frpc.ini");
+    std::fs::write(
+        &ini_path,
+        "\u{feff}[common]\nserver_addr = 127.0.0.1\nserver_port = 7004\n",
+    )
+    .unwrap();
+    let cfg = load_client_config(ini_path.to_str().unwrap(), true)
+        .expect("BOM-prefixed .ini file must parse");
+    assert_eq!(cfg.server_port, 7004);
+
+    let inc_path = dir.path().join("included.toml");
+    std::fs::write(
+        &inc_path,
+        "\u{feff}[[proxies]]\nname = \"bom-inc-tcp\"\ntype = \"tcp\"\nlocalIP = \"127.0.0.1\"\nlocalPort = 8080\nremotePort = 18080\n",
+    )
+    .unwrap();
+    let main_with_inc = dir.path().join("frpc_with_inc.toml");
+    std::fs::write(
+        &main_with_inc,
+        "\u{feff}serverAddr = \"127.0.0.1\"\nserverPort = 7005\nincludes = [\"included.toml\"]\n",
+    )
+    .unwrap();
+    let cfg = load_client_config(main_with_inc.to_str().unwrap(), true)
+        .expect("BOM-prefixed main + included .toml files must parse");
+    assert_eq!(cfg.server_port, 7005);
+    assert_eq!(cfg.proxies.len(), 1);
+    assert_eq!(cfg.proxies[0].name, "bom-inc-tcp");
+
+    // Double leading BOM must still be rejected rather than stripped greedily.
+    assert!(
+        load_server_config_from_str("\u{feff}\u{feff}bindPort = 7000\n").is_err(),
+        "double UTF-8 BOM on server TOML str must be rejected"
+    );
+    assert!(
+        load_client_config_from_str("\u{feff}\u{feff}serverPort = 7000\n").is_err(),
+        "double UTF-8 BOM on client TOML str must be rejected"
+    );
+    let double_bom_toml = dir.path().join("double_bom.toml");
+    std::fs::write(&double_bom_toml, "\u{feff}\u{feff}serverPort = 7000\n").unwrap();
+    assert!(
+        load_client_config(double_bom_toml.to_str().unwrap(), true).is_err(),
+        "double UTF-8 BOM on TOML file must be rejected"
+    );
+    let double_bom_json = dir.path().join("double_bom.json");
+    std::fs::write(&double_bom_json, "\u{feff}\u{feff}{\"serverPort\": 7000}\n").unwrap();
+    assert!(
+        load_client_config(double_bom_json.to_str().unwrap(), true).is_err(),
+        "double UTF-8 BOM on JSON file must be rejected"
+    );
+    let double_bom_yaml = dir.path().join("double_bom.yaml");
+    std::fs::write(&double_bom_yaml, "\u{feff}\u{feff}serverPort: 7000\n").unwrap();
+    assert!(
+        load_client_config(double_bom_yaml.to_str().unwrap(), true).is_err(),
+        "double UTF-8 BOM on YAML file must be rejected"
+    );
+    let double_bom_ini = dir.path().join("double_bom.ini");
+    std::fs::write(
+        &double_bom_ini,
+        "\u{feff}\u{feff}[common]\nserver_port = 7000\n",
+    )
+    .unwrap();
+    assert!(
+        load_client_config(double_bom_ini.to_str().unwrap(), true).is_err(),
+        "double UTF-8 BOM on INI file must be rejected"
+    );
+
+    // Degenerate uppercase scheme-only [[httpPlugins]] addrs must fail server validation.
+    for bad_addr in ["HTTP://", "HTTPS://", "Http:///", "Https:///"] {
+        let err = load_server_config_from_str(&format!(
+            "bindPort = 7000\n[[httpPlugins]]\nname = \"hook\"\naddr = \"{bad_addr}\"\npath = \"/p\"\nops = [\"Login\"]\n"
+        ))
+        .expect_err("scheme-only httpPlugins addr must be rejected");
+        assert!(
+            err.to_string()
+                .contains("http_plugins entry 'hook' has no addr"),
+            "unexpected error for addr={bad_addr}: {err}"
+        );
+    }
 }

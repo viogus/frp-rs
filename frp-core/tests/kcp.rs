@@ -133,7 +133,20 @@ async fn test_kcp_tls_round_trip() {
     // Allow driver event loops to start.
     sleep(Duration::from_millis(50)).await;
 
-    let server_cfg = frp_core::transport::generate_self_signed_tls_config()
+    let key = rcgen::KeyPair::generate().expect("generate TLS key pair");
+    let params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()])
+        .expect("create TLS cert params");
+    let cert = params.self_signed(&key).expect("self-sign TLS cert");
+    let cert_der = cert.der().clone();
+    let key_der = rustls::pki_types::PrivateKeyDer::from(
+        rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()),
+    );
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("default rustls protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
         .expect("generate self-signed TLS config");
     let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server_cfg));
 

@@ -515,7 +515,7 @@ fn cli_empty_log_file_keeps_logging_on_stdout() {
 //
 // Measured at head **with `--features dashboard`** (the CI feature shape — the
 // inert-key clause is longer there than on the default build,
-// `frp-core/src/config/loader.rs:529-546`), at the observation point the test
+// `frp-core/src/config/loader.rs:537-554`), at the observation point the test
 // itself uses: one loopback `TcpStream::connect` (`assert_loopback_listens`)
 // followed by [`SETTLE`], both streams read **before** the child is signalled.
 // (A run with *zero* connects gives 268 B / 235 B and **one** `WARN`; the

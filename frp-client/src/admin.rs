@@ -647,8 +647,16 @@ async fn handle_get_config(
         )
     })?;
 
-    // Parse and redact sensitive fields before returning
-    let value: toml::Value = toml::from_str(&raw).map_err(|e| {
+    // Strip at most one leading UTF-8 BOM and reject a duplicate BOM before
+    // parsing and redacting sensitive fields.
+    let stripped = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    if stripped.starts_with('\u{feff}') {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "invalid TOML syntax: unexpected duplicate UTF-8 BOM".into(),
+        ));
+    }
+    let value: toml::Value = toml::from_str(stripped).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("invalid TOML syntax: {e}"),
@@ -895,52 +903,46 @@ const TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 #[cfg(feature = "tls")]
 const MAX_CONCURRENT_TLS_HANDSHAKES: usize = 64;
 #[cfg(feature = "tls")]
-const TLS_HANDSHAKE_WARN_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+const ADMIN_TLS_WARN_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 #[cfg(feature = "tls")]
-static LAST_ADMIN_TLS_HANDSHAKE_WARN: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static LAST_ADMIN_TLS_HANDSHAKE_WARN: frp_core::transport::AcceptWarnLimiter =
+    frp_core::transport::AcceptWarnLimiter::new(ADMIN_TLS_WARN_MIN_INTERVAL.as_secs());
 #[cfg(feature = "tls")]
-static LAST_ADMIN_TLS_ACCEPT_WARN: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static LAST_ADMIN_TLS_ACCEPT_WARN: frp_core::transport::AcceptWarnLimiter =
+    frp_core::transport::AcceptWarnLimiter::new(ADMIN_TLS_WARN_MIN_INTERVAL.as_secs());
 
 #[cfg(feature = "tls")]
 fn warn_admin_tls_accept_rate_limited(error: &std::io::Error) {
-    use std::sync::atomic::Ordering;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let last = LAST_ADMIN_TLS_ACCEPT_WARN.load(Ordering::Relaxed);
-    if last != 0 && now.saturating_sub(last) < TLS_HANDSHAKE_WARN_MIN_INTERVAL.as_secs() {
-        return;
+    match LAST_ADMIN_TLS_ACCEPT_WARN.allow_now() {
+        Some(0) => tracing::warn!(error = %error, "TLS listener accept error: {}", error),
+        Some(suppressed) => tracing::warn!(
+            error = %error,
+            suppressed,
+            "TLS listener accept error ({} suppressed since previous warning): {}",
+            suppressed,
+            error
+        ),
+        None => {}
     }
-    if LAST_ADMIN_TLS_ACCEPT_WARN
-        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-        .is_err()
-    {
-        return;
-    }
-    tracing::warn!(error = %error, "TLS listener accept error: {}", error);
 }
 
 #[cfg(feature = "tls")]
 fn warn_admin_tls_handshake_rate_limited(addr: std::net::SocketAddr, error: &std::io::Error) {
-    use std::sync::atomic::Ordering;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let last = LAST_ADMIN_TLS_HANDSHAKE_WARN.load(Ordering::Relaxed);
-    if last != 0 && now.saturating_sub(last) < TLS_HANDSHAKE_WARN_MIN_INTERVAL.as_secs() {
-        return;
+    match LAST_ADMIN_TLS_HANDSHAKE_WARN.allow_now() {
+        Some(0) => {
+            tracing::warn!(addr = %addr, error = %error, "TLS handshake error from {}: {}", addr, error)
+        }
+        Some(suppressed) => tracing::warn!(
+            addr = %addr,
+            error = %error,
+            suppressed,
+            "TLS handshake error from {} ({} suppressed since previous warning): {}",
+            addr,
+            suppressed,
+            error
+        ),
+        None => {}
     }
-    if LAST_ADMIN_TLS_HANDSHAKE_WARN
-        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-        .is_err()
-    {
-        return;
-    }
-    tracing::warn!(addr = %addr, error = %error, "TLS handshake error from {}: {}", addr, error);
 }
 
 /// TLS listener wrapper implementing axum's Listener trait.
@@ -1163,7 +1165,7 @@ async fn handle_head_not_allowed() -> StatusCode {
 ///    honoured only when auth is set.
 /// 3. A *blanket* switch of `apply_admin_auth` to `route_layer` is out of scope:
 ///    the helper is shared (`frp-core/src/admin_auth.rs:36`), called from this
-///    file and from `frp-server/src/dashboard.rs:3071/3084/3108`, so it would
+///    file and from `frp-server/src/dashboard.rs:3061/3074/3098`, so it would
 ///    change the frps dashboard too. C is admin-local and leaves the helper and
 ///    the dashboard alone.
 ///
@@ -2327,6 +2329,70 @@ passwd = "socks-pass"
                 AdminBindDecision::NonLoopbackNoAuth
             )
         );
+    }
+
+    #[tokio::test]
+    async fn put_and_get_config_accept_single_bom_and_reject_double_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frpc.toml");
+        std::fs::write(&path, "serverPort = 7000\n").unwrap();
+
+        let (mut state, mut reload_rx) = test_state();
+        state.config_path = Some(path.to_str().unwrap().to_string());
+        tokio::spawn(async move {
+            while let Some(req) = reload_rx.recv().await {
+                let _ = req.reply.send(Ok("reload success".into()));
+            }
+        });
+        let app = admin_router(false).with_state(state);
+
+        let bom_toml =
+            "\u{feff}serverAddr = \"127.0.0.1\"\nserverPort = 7000\ntoken = \"secret-tok\"\n";
+        let put_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/config")
+                    .header(header::CONTENT_TYPE, "application/toml")
+                    .body(Body::from(bom_toml))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_resp.status(), StatusCode::OK);
+
+        let get_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/config")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(get_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body_str = std::str::from_utf8(&body_bytes).unwrap();
+        assert!(body_str.contains("serverPort = 7000"), "got: {body_str}");
+        assert!(!body_str.contains("secret-tok"), "token must be redacted");
+
+        std::fs::write(&path, "\u{feff}\u{feff}serverPort = 7000\n").unwrap();
+        let dup_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/config")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }
 

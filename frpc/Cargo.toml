@@ -48,6 +48,9 @@ tracing.workspace = true
 serde_json.workspace = true
 mimalloc = { workspace = true, optional = true }
 
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+
 [[bin]]
 name = "frpc"
 path = "src/main.rs"

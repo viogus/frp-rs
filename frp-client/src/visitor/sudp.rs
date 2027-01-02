@@ -457,7 +457,7 @@ async fn connect_sudp_visitor_stream(
     };
     match read_resp {
         Ok(Ok(FrpMessage::NewVisitorConnResp(resp))) => {
-            if let Some(err) = resp.error {
+            if let Some(err) = resp.error.filter(|e| !e.is_empty()) {
                 warn!(visitor_name = %visitor_name, error = %err, "SUDP visitor '{}': server error: {}", visitor_name, err);
                 return None;
             }

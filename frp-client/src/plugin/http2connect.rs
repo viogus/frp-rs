@@ -24,7 +24,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use h2::server::{Builder, SendResponse};
 use h2::{RecvStream, SendStream};
 use http::{HeaderValue, Method, Request, Response, StatusCode};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::watch;
@@ -101,20 +101,20 @@ pub async fn start_http2connect(cfg: &PluginConfig) -> Result<PluginHandle, frp_
         |stream, peer, (auth, tls)| async move {
             match tls {
                 Some(acceptor) => match super::accept_tls_bounded(&acceptor, stream).await {
-                    Ok(tls) => serve_h2(tls, auth).await,
+                    Ok(tls) => serve_h2(Box::new(tls), auth).await,
                     Err(e) => debug!(%peer, error = %e, "http2connect: TLS handshake failed: {e}"),
                 },
-                None => serve_h2(stream, auth).await,
+                None => serve_h2(Box::new(stream), auth).await,
             }
         },
     )
     .await
 }
 
-async fn serve_h2<S>(stream: S, auth: HttpProxyAuth)
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
+async fn serve_h2(
+    stream: Box<dyn frp_core::cipher_stream::AsyncReadWriteUnpin>,
+    auth: HttpProxyAuth,
+) {
     let mut builder = Builder::new();
     builder
         .max_concurrent_streams(100)

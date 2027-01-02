@@ -113,9 +113,26 @@ fn valid_sni_still_works() {
     assert_server_accepts("example.com");
 }
 
+fn test_self_signed_server_config() -> rustls::ServerConfig {
+    let key = rcgen::KeyPair::generate().expect("generate TLS key pair");
+    let params =
+        rcgen::CertificateParams::new(vec!["frp".to_string()]).expect("create TLS cert params");
+    let cert = params.self_signed(&key).expect("self-sign TLS cert");
+    let cert_der = cert.der().clone();
+    let key_der = rustls::pki_types::PrivateKeyDer::from(
+        rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()),
+    );
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("default rustls protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .expect("self-signed server config")
+}
+
 fn assert_server_accepts(sni: &str) {
-    let server_config =
-        frp_core::transport::generate_self_signed_tls_config().expect("self-signed server config");
+    let server_config = test_self_signed_server_config();
     let mut server = ServerConnection::new(Arc::new(server_config)).expect("server connection");
 
     let client_hello = client_hello_with_sni(sni);

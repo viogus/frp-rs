@@ -1727,17 +1727,69 @@ certFile = "/etc/frpc/admin.crt"
         cert_file: &str,
         key_file: &str,
     ) -> (String, tokio::task::JoinHandle<()>) {
+        use std::sync::atomic::{AtomicU64, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let acceptor =
-            frp_core::transport::build_tls_acceptor_or_generate(cert_file, key_file, None)
+        struct TempTlsDir(std::path::PathBuf);
+        impl Drop for TempTlsDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static NEXT_TLS_DIR_ID: AtomicU64 = AtomicU64::new(0);
+
+        let (acceptor, temp_dir) = if cert_file.is_empty() && key_file.is_empty() {
+            let id = NEXT_TLS_DIR_ID.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("frpc-admin-tls-test-{}-{id}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp tls dir");
+            let guard = TempTlsDir(dir);
+
+            let key_pair = rcgen::KeyPair::generate().expect("generate test keypair");
+            let params = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+                .expect("create test cert params");
+            let cert = params.self_signed(&key_pair).expect("self-sign test cert");
+            let wrap_pem = |label: &str, der: &[u8]| -> String {
+                let b64 = frp_core::base64::encode(der);
+                let mut out = format!("-----BEGIN {label}-----\n");
+                for chunk in b64.as_bytes().chunks(64) {
+                    out.push_str(std::str::from_utf8(chunk).expect("base64 utf8"));
+                    out.push('\n');
+                }
+                out.push_str(&format!("-----END {label}-----\n"));
+                out
+            };
+            let cert_path = guard.0.join("cert.pem");
+            let key_path = guard.0.join("key.pem");
+            std::fs::write(&cert_path, wrap_pem("CERTIFICATE", cert.der()))
+                .expect("write test cert");
+            std::fs::write(
+                &key_path,
+                wrap_pem("PRIVATE KEY", &key_pair.serialize_der()),
+            )
+            .expect("write test key");
+
+            let acceptor = frp_core::transport::build_tls_acceptor(
+                cert_path.to_str().expect("cert path utf8"),
+                key_path.to_str().expect("key path utf8"),
+                None,
+            )
+            .expect("build self-signed tls acceptor");
+            (acceptor, Some(guard))
+        } else {
+            let acceptor = frp_core::transport::build_tls_acceptor(cert_file, key_file, None)
                 .expect("build tls acceptor");
+            (acceptor, None)
+        };
         let listener = tokio::net::TcpListener::bind(bind_addr)
             .await
             .expect("bind tls listener");
         let local_addr = listener.local_addr().expect("local addr").to_string();
 
         let task = tokio::spawn(async move {
+            let _keep_temp_dir = temp_dir;
             loop {
                 let Ok((tcp, _)) = listener.accept().await else {
                     break;

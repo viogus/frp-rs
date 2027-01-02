@@ -687,7 +687,7 @@ impl Service {
                             };
                             let (_, idx) = ctx.pending_proxies.swap_remove(pos);
                             let p = &proxies[idx];
-                            if let Some(err) = resp.error {
+                            if let Some(err) = resp.error.filter(|e| !e.is_empty()) {
                                 warn!(proxy_name = %p.name, error = %err, "Failed to register proxy '{}': {}", p.name, err);
                                 let mut map = self.proxy_info_map.write().await;
                                 if let Some(info) =
@@ -759,7 +759,7 @@ impl Service {
                             };
                             let (_, idx) = ctx.pending_visitors.swap_remove(pos);
                             let v = session_visitors[idx];
-                            if let Some(err) = resp.error {
+                            if let Some(err) = resp.error.filter(|e| !e.is_empty()) {
                                 warn!(visitor_name = %v.name, error = %err, "Failed to register visitor '{}': {}", v.name, err);
                             } else {
                                 info!(visitor_name = %v.name, proxy_name = %v.server_name, "Visitor '{}' registered for proxy '{}'", v.name, v.server_name);

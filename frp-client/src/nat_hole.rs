@@ -487,7 +487,7 @@ impl Service {
         }
         // Fall through: route to provider by server sid
         let sid = resp.sid.clone().unwrap_or_default();
-        if let Some(err) = resp.error {
+        if let Some(err) = resp.error.as_deref().filter(|e| !e.is_empty()) {
             warn!(error = %err, "XTCP NatHoleResp error: {}", err);
             if let Some(ref sid) = resp.sid {
                 pending_xtcp.remove(sid);

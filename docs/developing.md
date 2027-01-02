@@ -202,10 +202,10 @@ Add a field only for a genuinely new knob, and then follow the house rules:
   `frp-core/src/config/server.rs:1563`.
 
 **The type name itself is validated by an allow-list, and this is the first wall.**
-`fn validate_proxy_configs` (`frp-core/src/config/loader.rs:1344`) checks
-`p.proxy_type` against `const VALID_PROXY_TYPES` (`frp-core/src/config/loader.rs:1345`).
+`fn validate_proxy_configs` (`frp-core/src/config/loader.rs:1352`) checks
+`p.proxy_type` against `const VALID_PROXY_TYPES` (`frp-core/src/config/loader.rs:1353`).
 It is reached only from `fn validate_client_config`
-(`frp-core/src/config/loader.rs:1654`); the server path has no equivalent, so a
+(`frp-core/src/config/loader.rs:1770`); the server path has no equivalent, so a
 stray `[[proxies]]` block in `frps.toml` is rejected by the *parser* as
 `unknown field "proxies" in config file`, not by this allow-list. Miss the list and
 *every* frpc config file using your type fails to load. (The transcripts in §2.2–§2.6
@@ -221,7 +221,7 @@ $ echo $?
 ```
 
 Note what that demands of you: the message is a **second, hand-maintained copy of
-the list**, inline at `frp-core/src/config/loader.rs:1352`. Adding the name to the
+the list**, inline at `frp-core/src/config/loader.rs:1360`. Adding the name to the
 `const` and not to the message leaves the error text lying about what is valid.
 Change both, in the same commit.
 
@@ -232,12 +232,12 @@ differently:
 
 | # | Site | What it gates | If you skip it |
 |---|---|---|---|
-| 1 | `const VALID_PROXY_TYPES` — `frp-core/src/config/loader.rs:1345` (+ the message at `frp-core/src/config/loader.rs:1352`), checked by `validate_proxy_configs` at `frp-core/src/config/loader.rs:1344` | frpc config-file load | Fatal at startup: `invalid proxy_type '<type>'` (above). **The first wall, always** |
+| 1 | `const VALID_PROXY_TYPES` — `frp-core/src/config/loader.rs:1353` (+ the message at `frp-core/src/config/loader.rs:1360`), checked by `validate_proxy_configs` at `frp-core/src/config/loader.rs:1352` | frpc config-file load | Fatal at startup: `invalid proxy_type '<type>'` (above). **The first wall, always** |
 | 2 | `const VALID_PROXY_TYPES` — `frp-client/src/store.rs:16`, used by `validate_proxy` at `frp-client/src/store.rs:266` | The runtime config store behind the admin API (`/api/store/*`) | Store writes are rejected with `invalid proxy type: <type>`, and an existing store file that contains your type **fails to load** |
 | 3 | the seed list in `by_type` — `frp-client/src/admin.rs:392` (feature `admin`) | `/api/proxy/<type>` (Go parity: every known type appears, even empty) | Cosmetic: the endpoint returns no entry for your type |
 | 4 | `const VALID_PROXY_TYPES` — `frp-server/src/ssh_gateway/args.rs:711` (feature `ssh`) | Proxy types accepted over the SSH tunnel gateway | `invalid proxy type: <type>, support types: [tcp http https tcpmux stcp]` |
-| 5 | `let valid_types = [...]` — `frp-server/src/dashboard.rs:752`, guard at `:755` (feature `dashboard`) | The dashboard v1 API's per-type endpoint | `404` for your type (a deliberate divergence from Go, which returns an empty list) |
-| 6 | `const VALID_TYPES` — `frp-server/src/dashboard.rs:1653`, enforced by `fn validate_type` at `frp-server/src/dashboard.rs:2221` (called at `:2772`; feature `dashboard`) | The dashboard v2 API's `proxy_type` filter | `400 BAD_REQUEST`: `type must be one of tcp, udp, http, https, tcpmux, stcp, xtcp, sudp` (`frp-server/src/dashboard.rs:2227`) |
+| 5 | `let valid_types = [...]` — `frp-server/src/dashboard.rs:742`, guard at `:745` (feature `dashboard`) | The dashboard v1 API's per-type endpoint | `404` for your type (a deliberate divergence from Go, which returns an empty list) |
+| 6 | `const VALID_TYPES` — `frp-server/src/dashboard.rs:1643`, enforced by `fn validate_type` at `frp-server/src/dashboard.rs:2211` (called at `:2762`; feature `dashboard`) | The dashboard v2 API's `proxy_type` filter | `400 BAD_REQUEST`: `type must be one of tcp, udp, http, https, tcpmux, stcp, xtcp, sudp` (`frp-server/src/dashboard.rs:2217`) |
 
 **The SSH gateway has two gates, not one.** List 4 is only the first: every flag
 also carries a scope, matched by `FlagScope::allows`
@@ -356,7 +356,7 @@ the group, so missing one releases them while a sibling is still live:
   (`frp-server/src/control/proxy.rs:197-198`) and its port snapshot
   (`frp-server/src/control/proxy.rs:226-227`);
 - the dashboard delete path, `cleanup_deleted_proxy_port`
-  (`frp-server/src/dashboard.rs:1224-1225`);
+  (`frp-server/src/dashboard.rs:1214-1215`);
 - the TCP-group load-balance filter in the pool dispatch path
   (`frp-server/src/control/pool.rs:1094`, in `handle_proxy_user_conn`).
 
@@ -496,7 +496,7 @@ give it a test next to the existing ones in `frp-core/src/config/tests.rs`. Call
 the loader bare, not as `frp_core::config::…`: the file starts with
 `use super::*;` (`frp-core/src/config/tests.rs:3`), and inside the crate its own
 name is not a valid path prefix. `load_client_config_from_str` is defined at
-`frp-core/src/config/loader.rs:181`:
+`frp-core/src/config/loader.rs:185`:
 
 ```rust
 #[test]
@@ -785,7 +785,7 @@ mismatch — server `tcp_mux = false`, client snake_case `tcp_mux = true` — fa
 identically. Do not generalise the drop to every camelCase key: `transport.tcpMux`
 under a `[transport]` table is **not** dropped — `normalize_client_config`
 (`frp-core/src/config/normalize.rs:1203`, called from
-`frp-core/src/config/loader.rs:191`) flattens `[transport]` and maps
+`frp-core/src/config/loader.rs:199`) flattens `[transport]` and maps
 `"tcpMux" => "tcp_mux"` (`frp-core/src/config/normalize.rs:1501`), so that
 spelling logs in and registers fine.
 
@@ -1310,7 +1310,7 @@ of the workspace.** `oidc` — one of the nine features named just above — has
 live sibling of exactly this class: `AuthMethod::Oidc` is gated in `frp-core`
 and matched in `frp-server`, so
 `cargo check -p frp-server --no-default-features --features dashboard --all-targets`
-still fails with `E0004` at `frp-server/src/dashboard.rs:2428`. [`../TODO.md`](../TODO.md)
+still fails with `E0004` at `frp-server/src/dashboard.rs:2418`. [`../TODO.md`](../TODO.md)
 records it; the fix here was per-variant, not a guarantee that no other
 feature-gated variant exists.
 
@@ -2303,7 +2303,7 @@ with `lsof -nP -iTCP:<port> -sTCP:LISTEN`:
 | `--bind-addr ""` (`[auth] token`, `bindPort` in the file) | `frps tcp listen on 0.0.0.0:19805`; `TCP *:19805 (LISTEN)` | `frps starting on :19805` + `failed to lookup address information`, exit 1, nothing bound | `0.0.0.0:19805`; `TCP *:19805 (LISTEN)` |
 | `--bind-port 0` | `create server listener error, listen tcp 0.0.0.0:7000: bind: address already in use` (tries the default 7000) | `frps starting on 127.0.0.1:0`, binds an ephemeral port | `frps starting on 127.0.0.1:7000` |
 | `bindAddr = ""` **in the file** (no flag) | `0.0.0.0:19815` | exit 1, nothing bound | `0.0.0.0:19815` |
-| `--config-dir <dir>` with `bindAddr = ""` in the file (the lane that never overlays flags — it still resolves through the completing `load_server_config`) | *(no `frps --config-dir` on Go: `Error: unknown flag: --config-dir`, rc 1; the `-c` analogue binds `0.0.0.0`)* | **rc 0 with nothing bound** — and *not* silent: it logs `ERROR frps: frps service error for config file […]: failed to lookup address information`. The **underlying error text** is the same one `-c` reports, but the message and the disposition differ: `-c` prints `ERROR frps: frps error: failed to lookup address information` and **exits 1**, while this lane wraps it per config file and **exits 0** — the defect is that exit code. **Superseded**: the `bind_addr = ""` fill now covers this lane too (measured at `971e0fa0`: `frps --config-dir` with that file logs `listener started on 0.0.0.0:19961` and keeps running; `SIGTERM` rc 0 once the shutdown handler is installed (`frp-server/src/service.rs:843` — a signal landing in the startup window dies with the default disposition, rc 143, on **both** lanes), so the row keeps the round's measurement and no longer describes today's behaviour | `0.0.0.0:19881` listening |
+| `--config-dir <dir>` with `bindAddr = ""` in the file (the lane that never overlays flags — it still resolves through the completing `load_server_config`) | *(no `frps --config-dir` on Go: `Error: unknown flag: --config-dir`, rc 1; the `-c` analogue binds `0.0.0.0`)* | **rc 0 with nothing bound** — and *not* silent: it logs `ERROR frps: frps service error for config file […]: failed to lookup address information`. The **underlying error text** is the same one `-c` reports, but the message and the disposition differ: `-c` prints `ERROR frps: frps error: failed to lookup address information` and **exits 1**, while this lane wraps it per config file and **exits 0** — the defect is that exit code. **Superseded**: the `bind_addr = ""` fill now covers this lane too (measured at `971e0fa0`: `frps --config-dir` with that file logs `listener started on 0.0.0.0:19961` and keeps running; `SIGTERM` rc 0 once the shutdown handler is installed (`frp-server/src/service.rs:845` — a signal landing in the startup window dies with the default disposition, rc 143, on **both** lanes), so the row keeps the round's measurement and no longer describes today's behaviour | `0.0.0.0:19881` listening |
 | the no-auth force-bind, no flag (control case) | n/a | `127.0.0.1` | unchanged |
 
 Pinned by `frps/tests/cli_completion.rs` (`--dashboard-addr ""` with
@@ -4104,7 +4104,7 @@ would lift it. Unfreezing moves the surface to **Keep** and resumes full parity
 work; a bug fix on a frozen surface never needs an unfreeze.
 
 - **SUDP** (`type = "sudp"`) — a distinct proxy type, not a UDP variant
-  (`frp-core/src/config/loader.rs:1346`), with frp-rs-specific shared-port
+  (`frp-core/src/config/loader.rs:1354`), with frp-rs-specific shared-port
   handling. Unfreeze if a deployment is shown to use it (a user report — the
   repo carries no usage telemetry) or if Go frp changes its SUDP/VisitorManager
   behaviour and compat breaks beyond what a fix can cover.
