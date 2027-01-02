@@ -284,14 +284,14 @@ The registration call chain is:
 ```
 register_new_proxy_post_plugin  frp-server/src/control/proxy_ops/mod.rs:236
   └─ build_proxy_info       frp-server/src/control/proxy_ops/registry.rs:48
-  └─ register_proxy_entry   frp-server/src/control/proxy_ops/registry.rs:296
-       ├─ register_sk_index frp-server/src/control/proxy_ops/registry.rs:132   (stcp/xtcp/sudp only)
-       └─ ProxyManager      frp-server/src/proxy.rs:209
-            register / register_or_replace   frp-server/src/proxy.rs:295 / :310
+  └─ register_proxy_entry   frp-server/src/control/proxy_ops/registry.rs:297
+       ├─ register_sk_index frp-server/src/control/proxy_ops/registry.rs:133   (stcp/xtcp/sudp only)
+       └─ ProxyManager      frp-server/src/proxy.rs:207
+            register / register_or_replace   frp-server/src/proxy.rs:293 / :308
 ```
 
 `ProxyInfo` is `frp-server/src/proxy.rs:133`; `ProxyManager` holds the live
-registry (`remove` at `frp-server/src/proxy.rs:511`).
+registry (`remove` at `frp-server/src/proxy.rs:509`).
 
 **Where the port is actually reserved.** `allocate_proxy_port`
 (`frp-server/src/control/proxy_ops/ports.rs:100`), called from `register_new_proxy_post_plugin` at
@@ -315,7 +315,7 @@ exactly why a happy-path test will not tell you.
 
 A caution from this section's own history: the text it replaces said
 "`register_proxy_entry` allocates via `allocate_port_multi()`". Open
-`allocate_port_multi` (`frp-server/src/proxy.rs:952`) and you will find it
+`allocate_port_multi` (`frp-server/src/proxy.rs:950`) and you will find it
 referenced only by its own unit tests at `612f7df1` — it reads like the allocator
 from its name and is not one. Open every citation.
 
@@ -327,15 +327,15 @@ optional:
 | # | Line | Site | Purpose |
 |---|---|---|---|
 | 1 | `frp-server/src/control/proxy_ops/ports.rs:624` | `fn proxy_consumes_client_port` | The mirror of the registration increments, shared by the removal path and the sweep |
-| 2 | `frp-server/src/control/proxy_ops/registry.rs:323` | `let replaceable = matches!(...)` | Whether re-registering the same name replaces or is rejected |
-| 3 | `frp-server/src/control/proxy_ops/registry.rs:354` | the replaced-entry release condition | Releasing the **old** entry's port slot when a replacement lands |
-| 4 | `frp-server/src/control/proxy_ops/registry.rs:379` | the `client_ports_used` increment (`*c += 1`, under the guard at `:373`) | Go's `portsUsedNum`; what `max_ports_per_client` counts |
+| 2 | `frp-server/src/control/proxy_ops/registry.rs:324` | `let replaceable = matches!(...)` | Whether re-registering the same name replaces or is rejected |
+| 3 | `frp-server/src/control/proxy_ops/registry.rs:355` | the replaced-entry release condition | Releasing the **old** entry's port slot when a replacement lands |
+| 4 | `frp-server/src/control/proxy_ops/registry.rs:380` | the `client_ports_used` increment (`*c += 1`, under the guard at `:374`) | Go's `portsUsedNum`; what `max_ports_per_client` counts |
 | 5 | `frp-server/src/control/proxy_ops/mod.rs:258` | `let consumes_port = matches!(...)` in `register_new_proxy_post_plugin` | The admission check for `max_ports_per_client` |
 | 6 | `frp-server/src/control/proxy_ops/listener.rs:379` | the `tcp` listener branch of `setup_proxy_listeners` | Binds the per-proxy listener. **Load-bearing — see 2.4** |
 
 Do not pattern-match this table blindly; decide by asking what your type *is*.
 The neighbouring types show the branches that exist: `register_sk_index`
-(`frp-server/src/control/proxy_ops/registry.rs:132`) is for the secret-key routing of
+(`frp-server/src/control/proxy_ops/registry.rs:133`) is for the secret-key routing of
 `stcp`/`xtcp`/`sudp`; `VhostManager` (`frp-server/src/vhost/router.rs:351`) for
 `http`/`https` domain routing; `TcpMuxManager` (`frp-server/src/tcpmux.rs:46`)
 for `tcpmux`. A type that routes by domain or by secret key belongs in the

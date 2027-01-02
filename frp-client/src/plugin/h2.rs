@@ -19,13 +19,14 @@ use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::{Buf, Bytes, BytesMut};
 use h2::server::SendResponse;
 use h2::{RecvStream, SendStream};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::time::Instant;
 use tracing::debug;
 
 use frp_core::transport::set_nodelay;
@@ -48,6 +49,8 @@ const INLINE_HEAD_WRITE_CAP: usize = 16 * 1024;
 const POOL_MAX_IDLE: usize = 64;
 /// Idle timeout for pooled backend HTTP/1.1 connections.
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Periodic background sweep interval for [`BackendPool`].
+const POOL_REAPER_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Backend the h2 request is forwarded to. `https2http` uses plain TCP;
 /// `https2https` wraps it in TLS (Go https2https.go connects with
@@ -190,14 +193,37 @@ struct IdleConn {
 
 /// Bounded LIFO keep-alive pool for backend HTTP/1.1 connections.
 struct BackendPool {
-    idle: Mutex<VecDeque<IdleConn>>,
+    idle: Arc<Mutex<VecDeque<IdleConn>>>,
+    reaper_abort: Option<tokio::task::AbortHandle>,
 }
 
 impl BackendPool {
     fn new() -> Self {
-        Self {
-            idle: Mutex::new(VecDeque::new()),
-        }
+        let idle = Arc::new(Mutex::new(VecDeque::new()));
+        let reaper_abort = tokio::runtime::Handle::try_current().ok().map(|handle| {
+            let weak = Arc::downgrade(&idle);
+            let join_handle = handle.spawn(async move {
+                let mut tick = tokio::time::interval(POOL_REAPER_INTERVAL);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                tick.tick().await;
+                loop {
+                    tick.tick().await;
+                    let Some(arc) = weak.upgrade() else {
+                        break;
+                    };
+                    Self::evict_expired(&arc, Instant::now());
+                }
+            });
+            join_handle.abort_handle()
+        });
+        Self { idle, reaper_abort }
+    }
+
+    fn evict_expired(idle: &Mutex<VecDeque<IdleConn>>, now: Instant) {
+        let mut guard = idle.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain_mut(|entry| {
+            now.duration_since(entry.idle_since) <= POOL_IDLE_TIMEOUT && entry.conn.is_healthy()
+        });
     }
 
     fn take(&self) -> Option<BackendConn> {
@@ -226,6 +252,14 @@ impl BackendPool {
             conn,
             idle_since: now,
         });
+    }
+}
+
+impl Drop for BackendPool {
+    fn drop(&mut self) {
+        if let Some(abort) = self.reaper_abort.take() {
+            abort.abort();
+        }
     }
 }
 
