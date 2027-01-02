@@ -574,18 +574,39 @@ pub async fn write_not_found_response(
 /// [`SnappyStreamReader`](crate::snappy_stream::SnappyStreamReader)) pass
 /// false while the user→work direction keeps compressing.
 async fn bridge_work_to_user(
+    work_r: impl AsyncReadExt + Unpin,
+    user_w: impl AsyncWriteExt + Unpin,
+    decompress_read: bool,
+    limiter: Option<&SharedBandwidthLimiter>,
+    metrics: Option<Arc<crate::metrics::ProxyMetrics>>,
+) {
+    let mut batch_buf = Vec::new();
+    let mut decompressor = None;
+    bridge_work_to_user_inner(
+        work_r,
+        user_w,
+        decompress_read,
+        limiter,
+        metrics,
+        &mut batch_buf,
+        &mut decompressor,
+    )
+    .await;
+}
+
+async fn bridge_work_to_user_inner(
     mut work_r: impl AsyncReadExt + Unpin,
     mut user_w: impl AsyncWriteExt + Unpin,
     decompress_read: bool,
     limiter: Option<&SharedBandwidthLimiter>,
     metrics: Option<Arc<crate::metrics::ProxyMetrics>>,
+    batch_buf: &mut Vec<u8>,
+    decompressor: &mut Option<encryption::SnappyDecompressor>,
 ) {
     let mut buf: Option<PoolGuard> = None;
     let cap = *crate::buffer_pool::BUFFER_SIZE;
-    // Lazily allocate batch_buf and the decompressor on first incoming chunk.
-    let mut batch_buf = Vec::new();
-    let mut decompressor: Option<encryption::SnappyDecompressor> = None;
-    let mut small_chunk_streak: u8 = 0;
+    let mut small_wire_streak: u8 = 0;
+    let mut small_output_streak: u8 = 0;
     let mut out_counter = BatchedMetricCounter::new(metrics.as_ref(), false);
     // Gateway error heads (404/504 below) are safe to write only while no
     // FINAL response head has reached the user — Go's vhost ErrorHandler
@@ -682,34 +703,32 @@ async fn bridge_work_to_user(
         };
 
         if n <= 4096 {
-            small_chunk_streak = small_chunk_streak.saturating_add(1);
+            small_wire_streak = small_wire_streak.saturating_add(1);
         } else {
-            small_chunk_streak = 0;
+            small_wire_streak = 0;
         }
         if decompress_read && decompressor.is_none() {
-            decompressor = make_decompressor(true);
+            *decompressor = make_decompressor(true);
         }
         if decompressor.is_some() && batch_buf.capacity() == 0 {
-            let target = if small_chunk_streak >= 16 { 4096 } else { cap };
+            let target = if small_output_streak >= 16 { 4096 } else { cap };
             batch_buf.reserve(target);
         }
         let mut compressed_input = &buf.as_ref().expect("populated on Ready(Ok)").raw_buf()[..n];
+        let mut decoded_total: usize = 0;
         loop {
             if decompressor.is_some() {
                 // Compressed path: decode directly into the batch buffer,
                 // eliminating the per-frame scratch memcpy. `added` counts
                 // the bytes produced by this feed for limiter/metrics.
-                let added = match decompress_chunk_append_into(
-                    &mut decompressor,
-                    compressed_input,
-                    &mut batch_buf,
-                ) {
-                    Some(a) => a,
-                    None => {
-                        tracing::warn!("bridge work_to_user: decompression failed");
-                        break 'read_loop;
-                    }
-                };
+                let added =
+                    match decompress_chunk_append_into(decompressor, compressed_input, batch_buf) {
+                        Some(a) => a,
+                        None => {
+                            tracing::warn!("bridge work_to_user: decompression failed");
+                            break 'read_loop;
+                        }
+                    };
                 compressed_input = &[];
                 if added == 0 {
                     if decompressor
@@ -723,6 +742,7 @@ async fn bridge_work_to_user(
                     }
                     break;
                 }
+                decoded_total = decoded_total.saturating_add(added);
 
                 // Apply the shared per-proxy bandwidth limit before writing
                 // to user (same bucket as the user→work direction — Go
@@ -732,7 +752,7 @@ async fn bridge_work_to_user(
                 }
                 if batch_buf.len() >= MAX_WORK_TO_USER_BATCH {
                     if let Err(e) =
-                        write_all_counting(&mut user_w, &batch_buf, &mut out_counter).await
+                        write_all_counting(&mut user_w, batch_buf, &mut out_counter).await
                     {
                         tracing::debug!(error = %e, "bridge work_to_user: write error (batch)");
                         break 'read_loop;
@@ -750,6 +770,7 @@ async fn bridge_work_to_user(
                 // bytes out — a flush gated on `n < cap` stranded an exact-size
                 // burst (n == cap) until more data happened to arrive.
                 let plaintext = compressed_input;
+                decoded_total = plaintext.len();
                 if let Some(lim) = limiter {
                     BandwidthLimiter::consume_shared(lim, plaintext.len()).await;
                 }
@@ -765,7 +786,7 @@ async fn bridge_work_to_user(
             }
         }
         if !batch_buf.is_empty() {
-            if let Err(e) = write_all_counting(&mut user_w, &batch_buf, &mut out_counter).await {
+            if let Err(e) = write_all_counting(&mut user_w, batch_buf, &mut out_counter).await {
                 tracing::debug!(error = %e, "bridge work_to_user: write error (batch)");
                 break 'read_loop;
             }
@@ -780,10 +801,19 @@ async fn bridge_work_to_user(
             }
             batch_buf.clear();
         }
-        if small_chunk_streak >= 16 {
+        if decoded_total > 0 {
+            if decoded_total <= 4096 {
+                small_output_streak = small_output_streak.saturating_add(1);
+            } else {
+                small_output_streak = 0;
+            }
+        }
+        if small_wire_streak >= 16 {
             if let Some(ref mut dec) = decompressor {
                 dec.shrink_if_idle();
             }
+        }
+        if small_output_streak >= 16 {
             if batch_buf.capacity() > 8192 {
                 batch_buf.shrink_to(4096);
             }

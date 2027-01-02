@@ -2693,3 +2693,190 @@ async fn throttled_slow_bridge_flushes_metrics_within_5s_below_1mib() {
         );
     }
 }
+
+/// Deterministic AsyncRead delivering at most one queued chunk per `poll_read`
+/// so tests can control exact wire-read boundaries (`n <= 4096`) without
+/// duplex coalescing.
+#[cfg(feature = "compression")]
+struct SegmentedWireReader {
+    chunks: std::collections::VecDeque<Vec<u8>>,
+}
+
+#[cfg(feature = "compression")]
+impl tokio::io::AsyncRead for SegmentedWireReader {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        if let Some(mut front) = self.chunks.pop_front() {
+            let take = front.len().min(buf.remaining());
+            buf.put_slice(&front[..take]);
+            if take < front.len() {
+                front.drain(..take);
+                self.chunks.push_front(front);
+            }
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+#[cfg(feature = "compression")]
+async fn test_bridge_work_to_user_preserves_batch_buf_on_compressible_large_frames_and_shrinks_after_small_output_streak(
+) {
+    let mut comp = crate::encryption::SnappyCompressor::new();
+    let big_plain = vec![0x42u8; 64 * 1024];
+    let small_plain = vec![0x24u8; 512];
+
+    // 1. 24 highly-compressible 64 KiB frames: each wire chunk is ~3 KiB (<= 4096 B),
+    //    decoding 64 KiB into `batch_buf`. `batch_buf` MUST retain >= 64 KiB capacity
+    //    instead of shrinking to 4096 B on chunk 16+.
+    let mut wire_chunks = std::collections::VecDeque::new();
+    let mut expected = Vec::with_capacity(24 * big_plain.len());
+    for _ in 0..24 {
+        let mut framed = Vec::new();
+        comp.compress(&big_plain, &mut framed).unwrap();
+        assert!(
+            framed.len() <= 4096,
+            "64 KiB repeating frame must compress <= 4096 B on wire (got {})",
+            framed.len()
+        );
+        wire_chunks.push_back(framed);
+        expected.extend_from_slice(&big_plain);
+    }
+
+    let (u_w, mut u_r) = tokio::io::duplex(256 * 1024);
+    let drain = tokio::spawn(async move {
+        let mut out = Vec::new();
+        u_r.read_to_end(&mut out).await.unwrap();
+        out
+    });
+    let mut batch_buf = Vec::new();
+    let mut dec = None;
+    bridge_work_to_user_inner(
+        SegmentedWireReader {
+            chunks: wire_chunks,
+        },
+        u_w,
+        true,
+        None,
+        None,
+        &mut batch_buf,
+        &mut dec,
+    )
+    .await;
+    assert_eq!(drain.await.unwrap(), expected);
+    assert!(
+        batch_buf.capacity() >= 64 * 1024,
+        "batch_buf must NOT shrink on highly-compressible 64 KiB frames (got capacity {})",
+        batch_buf.capacity()
+    );
+
+    // 2. 20 highly-compressible 64 KiB frames, then 15 small (512 B decoded)
+    //    frames plus a trailing 0-output partial split before completion:
+    //    15 small outputs + a 0-byte partial read must NOT shrink `batch_buf`.
+    let mut comp2 = crate::encryption::SnappyCompressor::new();
+    let mut wire_chunks2 = std::collections::VecDeque::new();
+    let mut expected2 = Vec::new();
+    for _ in 0..20 {
+        let mut framed = Vec::new();
+        comp2.compress(&big_plain, &mut framed).unwrap();
+        wire_chunks2.push_back(framed);
+        expected2.extend_from_slice(&big_plain);
+    }
+    for _ in 0..15 {
+        let mut framed = Vec::new();
+        comp2.compress(&small_plain, &mut framed).unwrap();
+        wire_chunks2.push_back(framed);
+        expected2.extend_from_slice(&small_plain);
+    }
+    // Split one more 64 KiB frame into a partial prefix (produces 0 decoded bytes)
+    // and its tail (produces 64 KiB decoded bytes): neither read may push
+    // small_output_streak to 16.
+    let mut split_big = Vec::new();
+    comp2.compress(&big_plain, &mut split_big).unwrap();
+    wire_chunks2.push_back(split_big[..64].to_vec());
+    wire_chunks2.push_back(split_big[64..].to_vec());
+    expected2.extend_from_slice(&big_plain);
+    // Follow with 15 more 512 B frames (streak = 15 < 16).
+    for _ in 0..15 {
+        let mut framed = Vec::new();
+        comp2.compress(&small_plain, &mut framed).unwrap();
+        wire_chunks2.push_back(framed);
+        expected2.extend_from_slice(&small_plain);
+    }
+
+    let (u_w2, mut u_r2) = tokio::io::duplex(256 * 1024);
+    let drain2 = tokio::spawn(async move {
+        let mut out = Vec::new();
+        u_r2.read_to_end(&mut out).await.unwrap();
+        out
+    });
+    let mut batch_buf2 = Vec::new();
+    let mut dec2 = None;
+    bridge_work_to_user_inner(
+        SegmentedWireReader {
+            chunks: wire_chunks2,
+        },
+        u_w2,
+        true,
+        None,
+        None,
+        &mut batch_buf2,
+        &mut dec2,
+    )
+    .await;
+    assert_eq!(drain2.await.unwrap(), expected2);
+    assert!(
+        batch_buf2.capacity() >= 64 * 1024,
+        "15 small outputs + split 64 KiB frame must keep batch_buf capacity >= 64 KiB (got {})",
+        batch_buf2.capacity()
+    );
+
+    // 3. 20 highly-compressible 64 KiB frames followed by 16 genuinely small
+    //    (512 B decoded) frames: 16th consecutive <= 4096 B decoded output shrinks
+    //    `batch_buf` down to <= 8192 B.
+    let mut comp3 = crate::encryption::SnappyCompressor::new();
+    let mut wire_chunks3 = std::collections::VecDeque::new();
+    let mut expected3 = Vec::new();
+    for _ in 0..20 {
+        let mut framed = Vec::new();
+        comp3.compress(&big_plain, &mut framed).unwrap();
+        wire_chunks3.push_back(framed);
+        expected3.extend_from_slice(&big_plain);
+    }
+    for _ in 0..16 {
+        let mut framed = Vec::new();
+        comp3.compress(&small_plain, &mut framed).unwrap();
+        wire_chunks3.push_back(framed);
+        expected3.extend_from_slice(&small_plain);
+    }
+
+    let (u_w3, mut u_r3) = tokio::io::duplex(256 * 1024);
+    let drain3 = tokio::spawn(async move {
+        let mut out = Vec::new();
+        u_r3.read_to_end(&mut out).await.unwrap();
+        out
+    });
+    let mut batch_buf3 = Vec::new();
+    let mut dec3 = None;
+    bridge_work_to_user_inner(
+        SegmentedWireReader {
+            chunks: wire_chunks3,
+        },
+        u_w3,
+        true,
+        None,
+        None,
+        &mut batch_buf3,
+        &mut dec3,
+    )
+    .await;
+    assert_eq!(drain3.await.unwrap(), expected3);
+    assert!(
+        batch_buf3.capacity() <= 8192,
+        "16 consecutive <= 4096 B decoded chunks must shrink batch_buf <= 8192 (got {})",
+        batch_buf3.capacity()
+    );
+}
