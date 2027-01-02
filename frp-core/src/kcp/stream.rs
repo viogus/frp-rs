@@ -13,8 +13,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, Notify};
 
 use super::socket::{
-    chunk_pool_pop, chunk_pool_push, WriteRequest, KCP_SND_BACKLOG_THRESHOLD,
-    KCP_WRITE_BACKLOG_THRESHOLD,
+    chunk_pool_pop, chunk_pool_push, write_chunk_pool_push, WriteRequest,
+    KCP_SND_BACKLOG_THRESHOLD, KCP_WRITE_BACKLOG_THRESHOLD, MIN_POOLED_CHUNK_CAP,
 };
 
 static KCP_READ_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -382,7 +382,7 @@ impl KcpStream {
                 // (poll_write only ever sends Data payloads). Same
                 // backpressure as before.
                 if let WriteRequest::Data(chunk) = msg.1 {
-                    chunk_pool_push(&self.chunk_pool, chunk);
+                    write_chunk_pool_push(&self.chunk_pool, chunk);
                 }
                 // Apply backpressure — wait for socket to drain. If a stored
                 // permit fires synchronously (`Poll::Ready(())`), clear the
@@ -402,7 +402,7 @@ impl KcpStream {
                 self.write_backlog.fetch_sub(1, Ordering::Relaxed);
                 // Channel closed — return the chunk to the pool as well.
                 if let WriteRequest::Data(chunk) = msg.1 {
-                    chunk_pool_push(&self.chunk_pool, chunk);
+                    write_chunk_pool_push(&self.chunk_pool, chunk);
                 }
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::NotConnected,
@@ -465,7 +465,11 @@ impl AsyncWrite for KcpStream {
         // fresh chunk-sized alloc + memcpy on every bridge write. The driver
         // returns the chunk to the pool once the session's segmentation has
         // copied the payload out.
-        let mut chunk = chunk_pool_pop(&self.chunk_pool, buf.len());
+        let mut chunk = if buf.len() >= MIN_POOLED_CHUNK_CAP {
+            chunk_pool_pop(&self.chunk_pool, buf.len())
+        } else {
+            Vec::with_capacity(buf.len())
+        };
         chunk.extend_from_slice(buf);
         self.enqueue_write_chunk(cx, chunk)
     }
@@ -504,9 +508,14 @@ impl AsyncWrite for KcpStream {
         // Gather iovecs (up to `VECTORED_WRITE_MAX`) into a single pooled
         // write chunk so callers like yamux / V1 / V2 framing pay one channel
         // hop and one `send_carry` instead of splitting header and payload.
-        let mut chunk = chunk_pool_pop(&self.chunk_pool, total);
-        chunk.clear();
-        chunk.reserve(total);
+        let mut chunk = if total >= MIN_POOLED_CHUNK_CAP {
+            let mut c = chunk_pool_pop(&self.chunk_pool, total);
+            c.clear();
+            c.reserve(total);
+            c
+        } else {
+            Vec::with_capacity(total)
+        };
         let mut rem = total;
         for slice in bufs {
             if rem == 0 {

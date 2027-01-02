@@ -762,10 +762,12 @@ fn file_hash(path: &str) -> Option<[u8; 32]> {
         if let Some(pos) = memo.iter().position(|(p, _)| p == path_ref) {
             memo.remove(pos);
         }
-        while memo.len() >= MAX_FILE_HASH_MEMO {
-            memo.pop_front();
+        if settled {
+            while memo.len() >= MAX_FILE_HASH_MEMO {
+                memo.pop_front();
+            }
+            memo.push_back((std::path::PathBuf::from(path), FileMemoEntry { stat, hash }));
         }
-        memo.push_back((std::path::PathBuf::from(path), FileMemoEntry { stat, hash }));
     }
     hash
 }
@@ -1809,6 +1811,37 @@ mod connector_cache_tests {
         assert!(file_hash(p0_str).is_some());
         assert_eq!(file_read_count(), reads_before_hit, "p0 must hit memo");
 
+        // An unsettled file (mtime < 100 ms old) must NOT be inserted into
+        // FILE_HASH_MEMO and must NOT evict the oldest settled entry (p1).
+        let unsettled_path = dir.path().join("memo-unsettled.pem");
+        std::fs::write(&unsettled_path, dummy_ca_pem("lru-unsettled")).unwrap();
+        {
+            let f = std::fs::File::options()
+                .write(true)
+                .open(&unsettled_path)
+                .unwrap();
+            f.set_modified(std::time::SystemTime::now()).unwrap();
+        }
+        let unsettled_str = unsettled_path.to_str().unwrap();
+        assert!(file_hash(unsettled_str).is_some());
+        {
+            let memo = FILE_HASH_MEMO.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                !memo.iter().any(|(p, _)| p == unsettled_path.as_path()),
+                "unsettled (< 100 ms mtime) file must not be inserted into FILE_HASH_MEMO"
+            );
+            assert_eq!(
+                memo.len(),
+                64,
+                "FILE_HASH_MEMO length must remain 64 after unsettled file read"
+            );
+            assert_eq!(
+                memo.front().map(|(p, _)| p.as_path()),
+                Some(p1.as_path()),
+                "unsettled file read must not evict oldest settled entry p1"
+            );
+        }
+
         // Insert 65th distinct path: p1 (LRU) must be evicted while p0 survives,
         // and inserting up to 80 distinct paths must never exceed 64 entries.
         for i in 64..80 {
@@ -1846,5 +1879,9 @@ mod connector_cache_tests {
                 .len(),
             64
         );
+        FILE_HASH_MEMO
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 }

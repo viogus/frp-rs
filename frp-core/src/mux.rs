@@ -3774,6 +3774,60 @@ mod tests {
             );
 
             // The open idle stream must remain healthy after pool reclamation.
+            // Re-populate `body_pool` with two 64 KiB frames, then verify that
+            // sending `< 4096 B` (32 B) unpooled `Tag::Data` frames between ping
+            // ticks still trims to `<= 1` on tick 2 and drains to `0` on tick 3.
+            for _ in 0..2 {
+                let written =
+                    poll_fn(|cx| std::pin::Pin::new(&mut s_client).poll_write(cx, &frame_payload))
+                        .await
+                        .expect("re-populate 64 KiB frame");
+                assert_eq!(written, 64 * 1024);
+            }
+            let mut repop = vec![0u8; 2 * 64 * 1024];
+            let mut repop_off = 0usize;
+            while repop_off < repop.len() {
+                let _ = poll_fn(|cx| Poll::Ready(client_conn.poll_next_inbound(cx))).await;
+                let _ = poll_fn(|cx| Poll::Ready(server_conn.poll_next_inbound(cx))).await;
+                if let Poll::Ready(res) = poll_fn(|cx| {
+                    Poll::Ready(
+                        std::pin::Pin::new(&mut s_server).poll_read(cx, &mut repop[repop_off..]),
+                    )
+                })
+                .await
+                {
+                    let n = res.expect("read repop chunk");
+                    repop_off += n;
+                }
+            }
+            assert!(client_conn.body_pool_len() >= 2 && server_conn.body_pool_len() >= 2);
+            // Close out the active 64 KiB interval first.
+            advance_ping_exchange(&mut client_conn, &mut server_conn).await;
+
+            // Across 3 ping intervals, send a 32-byte (`< 4096 B`) heartbeat each tick.
+            for tick_idx in 1..=3 {
+                let hb = [0x33u8; 32];
+                let n = poll_fn(|cx| std::pin::Pin::new(&mut s_client).poll_write(cx, &hb))
+                    .await
+                    .expect("write 32B unpooled heartbeat");
+                assert_eq!(n, 32);
+                let _ = poll_fn(|cx| Poll::Ready(client_conn.poll_next_inbound(cx))).await;
+                let _ = poll_fn(|cx| Poll::Ready(server_conn.poll_next_inbound(cx))).await;
+                let mut rx_hb = [0u8; 32];
+                AsyncReadExt::read_exact(&mut s_server, &mut rx_hb)
+                    .await
+                    .expect("read 32B unpooled heartbeat");
+                assert_eq!(rx_hb, hb);
+
+                advance_ping_exchange(&mut client_conn, &mut server_conn).await;
+                if tick_idx == 2 {
+                    assert!(client_conn.body_pool_len() <= 1 && server_conn.body_pool_len() <= 1);
+                } else if tick_idx == 3 {
+                    assert_eq!(client_conn.body_pool_len(), 0);
+                    assert_eq!(server_conn.body_pool_len(), 0);
+                }
+            }
+
             let _ = poll_fn(|cx| std::pin::Pin::new(&mut s_client).poll_write(cx, b"ok"))
                 .await
                 .expect("write on persistent stream");
@@ -3953,6 +4007,59 @@ mod tests {
                 "server driver must drain body_pool across quiet ping_interval ticks ({keepalive_interval:?} keepalive)"
             );
             assert!(!session.is_closed());
+
+            // Re-populate both pools with a 256 KiB burst, then exchange 32-byte
+            // (< 4096 B, unpooled) Tag::Data heartbeats every 20 ms (< 25 ms
+            // ping_interval) across 200 ms: unpooled small Data frames must NOT
+            // reset quiet_ping_ticks or pin 64 KiB buffers in body_pool.
+            tokio::io::AsyncWriteExt::write_all(&mut cli_ctl, &burst)
+                .await
+                .expect("write second 256 KiB burst");
+            tokio::io::AsyncWriteExt::flush(&mut cli_ctl)
+                .await
+                .expect("flush second burst");
+            tokio::io::AsyncReadExt::read_exact(&mut srv_ctl, &mut received)
+                .await
+                .expect("read second 256 KiB burst");
+            tokio::task::yield_now().await;
+            assert!(client_pool_len() >= 1 && server_pool_len() >= 1);
+
+            let hb_req = [0x5Au8; 32];
+            let hb_rep = [0x5Bu8; 32];
+            for _ in 0..10 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                tokio::io::AsyncWriteExt::write_all(&mut cli_ctl, &hb_req)
+                    .await
+                    .expect("write 32B heartbeat");
+                tokio::io::AsyncWriteExt::flush(&mut cli_ctl)
+                    .await
+                    .expect("flush 32B heartbeat");
+                let mut got_hb = [0u8; 32];
+                tokio::io::AsyncReadExt::read_exact(&mut srv_ctl, &mut got_hb)
+                    .await
+                    .expect("read 32B heartbeat");
+                assert_eq!(got_hb, hb_req);
+                tokio::io::AsyncWriteExt::write_all(&mut srv_ctl, &hb_rep)
+                    .await
+                    .expect("write 32B heartbeat reply");
+                tokio::io::AsyncWriteExt::flush(&mut srv_ctl)
+                    .await
+                    .expect("flush 32B heartbeat reply");
+                tokio::io::AsyncReadExt::read_exact(&mut cli_ctl, &mut got_hb)
+                    .await
+                    .expect("read 32B heartbeat reply");
+                assert_eq!(got_hb, hb_rep);
+            }
+            assert_eq!(
+                client_pool_len(),
+                0,
+                "client body_pool must still drain despite < 4 KiB Tag::Data heartbeats ({keepalive_interval:?} keepalive)"
+            );
+            assert_eq!(
+                server_pool_len(),
+                0,
+                "server body_pool must still drain despite < 4 KiB Tag::Data heartbeats ({keepalive_interval:?} keepalive)"
+            );
 
             let mut work = tokio::time::timeout(Duration::from_secs(1), session.open_stream())
                 .await

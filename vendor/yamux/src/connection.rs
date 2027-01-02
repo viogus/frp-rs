@@ -423,8 +423,8 @@ struct Active<T> {
     /// True while a `Pong`/`GoAway` reply moved out of `pending_read_frame` is
     /// still mid-write inside `writer`, preserving the per-ping read gate.
     reply_in_flight: bool,
-    /// frp-rs patch: whether at least one non-empty `Tag::Data` frame has been
-    /// sent or received since the last outbound keepalive `Ping`.
+    /// frp-rs patch: whether at least one pooled-size (`>= MIN_POOLED_BODY_LEN`)
+    /// `Tag::Data` frame was sent or received since the last outbound `Ping`.
     data_io_since_ping: bool,
     /// frp-rs patch: consecutive outbound keepalive `Ping` ticks with zero
     /// payload `Tag::Data` I/O (`2` trims `body_pool` to `<= 1`; `>= 3` drains
@@ -712,7 +712,10 @@ impl<T: AsyncRead + Unpin> Active<T> {
                             frame.header()
                         );
                         let frame: Frame<()> = frame.into();
-                        if frame.header().tag() == Tag::Data && frame.header().len().val() > 0 {
+                        if frame.header().tag() == Tag::Data
+                            && (frame.header().len().val() as usize)
+                                >= frame::io::MIN_POOLED_BODY_LEN
+                        {
                             self.data_io_since_ping = true;
                             self.quiet_ping_ticks = 0;
                         }
@@ -862,7 +865,9 @@ impl<T: AsyncRead + Unpin> Active<T> {
     fn on_frame(&mut self, frame: Frame<()>) -> Result<Action> {
         log::trace!("{}: received: {}", self.id, frame.header());
 
-        if frame.header().tag() == Tag::Data && frame.header().len().val() > 0 {
+        if frame.header().tag() == Tag::Data
+            && (frame.header().len().val() as usize) >= frame::io::MIN_POOLED_BODY_LEN
+        {
             self.data_io_since_ping = true;
             self.quiet_ping_ticks = 0;
         }

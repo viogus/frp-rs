@@ -433,10 +433,18 @@ impl KcpSession {
     /// never fire. Probing on an empty `snd_buf` covers that state too,
     /// which is why this checks in-flight segments rather than `wait_snd`.
     pub fn should_probe(&self, driver_clock_ms: u32) -> bool {
+        self.should_probe_with_interval(driver_clock_ms, crate::kcp::socket::PROBE_IDLE_MS)
+    }
+
+    pub(crate) fn should_probe_with_interval(
+        &self,
+        driver_clock_ms: u32,
+        probe_idle_ms: u32,
+    ) -> bool {
         self.config.liveness_probe
             && self.kcp.in_flight() == 0
-            && driver_clock_ms.wrapping_sub(self.last_rx_ms) >= crate::kcp::socket::PROBE_IDLE_MS
-            && driver_clock_ms.wrapping_sub(self.probe_sent_ms) >= crate::kcp::socket::PROBE_IDLE_MS
+            && driver_clock_ms.wrapping_sub(self.last_rx_ms) >= probe_idle_ms
+            && driver_clock_ms.wrapping_sub(self.probe_sent_ms) >= probe_idle_ms
     }
 
     /// Queue one window request and count it as unanswered until a datagram
@@ -459,8 +467,16 @@ impl KcpSession {
     /// makes the documented tolerance a lie and costs a premature reconnect
     /// whenever one answer is slow.
     pub fn probe_expired(&self, driver_clock_ms: u32) -> bool {
+        self.probe_expired_with_interval(driver_clock_ms, crate::kcp::socket::PROBE_IDLE_MS)
+    }
+
+    pub(crate) fn probe_expired_with_interval(
+        &self,
+        driver_clock_ms: u32,
+        probe_idle_ms: u32,
+    ) -> bool {
         self.probes_unanswered >= crate::kcp::socket::PROBE_MAX_UNANSWERED
-            && driver_clock_ms.wrapping_sub(self.probe_sent_ms) >= crate::kcp::socket::PROBE_IDLE_MS
+            && driver_clock_ms.wrapping_sub(self.probe_sent_ms) >= probe_idle_ms
     }
 
     /// Window the driver currently has this session at, in segments.
