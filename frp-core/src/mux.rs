@@ -767,7 +767,7 @@ pub(crate) fn mux_split_size(buffer_size: usize) -> usize {
     buffer_size.min(MAX_MUX_FRAME_PAYLOAD)
 }
 
-/// Default per-connection yamux `body_pool` slot ceiling: `16` on full builds,
+/// Default per-connection yamux `body_pool` slot ceiling: `64` on full builds,
 /// `4` on `tiny`/`micro` embedded tiers.
 #[cfg(feature = "tcp-mux")]
 pub(crate) const fn default_mux_body_pool_cap() -> usize {
@@ -780,7 +780,7 @@ pub(crate) const fn default_mux_body_pool_cap() -> usize {
             feature = "websocket",
         )
     )) {
-        16
+        64
     } else {
         4
     }
@@ -836,7 +836,7 @@ fn yamux_config(tcp_mux_cfg: &TcpMuxConfig) -> Config {
     // state: `split_send_size` is the bridge's copy buffer
     // (64 KiB default; knob overrides) - not padded, not split
     // further unless the send window is short (a partly consumed window
-    // re-splits one chunk, `vendor/yamux/src/connection/stream.rs:416-417`)
+    // re-splits one chunk, `vendor/yamux/src/connection/stream.rs:453-454`)
     // or the chunk is short (compression shrinks it, encryption writes the
     // IV first). Frame count is what costs here — each extra frame is
     // another 12-byte header, another window-credit check and another waker
@@ -3623,7 +3623,7 @@ mod tests {
                     feature = "websocket",
                 )
             ))]
-            assert_eq!(default_mux_body_pool_cap(), 16);
+            assert_eq!(default_mux_body_pool_cap(), 64);
 
             #[cfg(not(all(
                 feature = "tls",
@@ -4081,5 +4081,198 @@ mod tests {
                 .expect("read work");
             assert_eq!(&out, b"ping-ok");
         }
+    }
+
+    #[test]
+    fn default_mux_body_pool_cap_is_64_on_full_and_4_on_embedded() {
+        #[cfg(all(
+            feature = "tls",
+            any(
+                feature = "compression",
+                feature = "kcp",
+                feature = "quic",
+                feature = "websocket",
+            )
+        ))]
+        assert_eq!(default_mux_body_pool_cap(), 64);
+
+        #[cfg(not(all(
+            feature = "tls",
+            any(
+                feature = "compression",
+                feature = "kcp",
+                feature = "quic",
+                feature = "websocket",
+            )
+        )))]
+        assert_eq!(default_mux_body_pool_cap(), 4);
+
+        assert_eq!(
+            yamux_config(&TcpMuxConfig::default()).body_pool_cap(),
+            default_mux_body_pool_cap()
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_poll_read_emits_initial_and_half_window_updates_after_single_lock_drain() {
+        use futures_util::io::{AsyncRead, AsyncWrite};
+        use std::sync::Mutex;
+
+        struct WindowUpdateRecorder<T> {
+            inner: T,
+            buf: Vec<u8>,
+            updates: Arc<Mutex<Vec<(u32, u32)>>>,
+        }
+
+        impl<T> WindowUpdateRecorder<T> {
+            fn scan_frames(&mut self) {
+                while self.buf.len() >= 12 {
+                    let tag = self.buf[1];
+                    let sid =
+                        u32::from_be_bytes([self.buf[4], self.buf[5], self.buf[6], self.buf[7]]);
+                    let len =
+                        u32::from_be_bytes([self.buf[8], self.buf[9], self.buf[10], self.buf[11]]);
+                    let body_len = if tag == 0 { len as usize } else { 0 };
+                    if self.buf.len() < 12 + body_len {
+                        break;
+                    }
+                    if tag == 1 {
+                        self.updates.lock().unwrap().push((sid, len));
+                    }
+                    self.buf.drain(..12 + body_len);
+                }
+            }
+        }
+
+        impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for WindowUpdateRecorder<T> {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+
+        impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WindowUpdateRecorder<T> {
+            fn poll_write(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                data: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                let res = std::pin::Pin::new(&mut self.inner).poll_write(cx, data);
+                if let Poll::Ready(Ok(n)) = res {
+                    self.buf.extend_from_slice(&data[..n]);
+                    self.scan_frames();
+                }
+                res
+            }
+
+            fn poll_flush(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let mut cfg = Config::default();
+        cfg.set_max_num_streams(4);
+        cfg.set_initial_stream_receive_window(512 * 1024);
+        cfg.set_max_connection_receive_window(Some(4 * 512 * 1024));
+        cfg.set_split_send_size(64 * 1024);
+        cfg.set_window_growth_seed_rtt(None);
+
+        let (raw_client, raw_server) = tokio::io::duplex(1024 * 1024);
+        let client_updates = Arc::new(Mutex::new(Vec::new()));
+        let server_updates = Arc::new(Mutex::new(Vec::new()));
+        let client_io = WindowUpdateRecorder {
+            inner: raw_client,
+            buf: Vec::new(),
+            updates: client_updates.clone(),
+        };
+        let server_io = WindowUpdateRecorder {
+            inner: raw_server,
+            buf: Vec::new(),
+            updates: server_updates.clone(),
+        };
+
+        let mut client_conn = Connection::new(client_io.compat(), cfg.clone(), Mode::Client);
+        let mut server_conn = Connection::new(server_io.compat(), cfg, Mode::Server);
+
+        let mut s_client = poll_fn(|cx| client_conn.poll_new_outbound(cx))
+            .await
+            .expect("open outbound stream #1");
+
+        // Write 4 x 64 KiB = 256 KiB (half of the 512 KiB target receive window).
+        let chunk = vec![0x6Bu8; 64 * 1024];
+        for _ in 0..4 {
+            let n = poll_fn(|cx| std::pin::Pin::new(&mut s_client).poll_write(cx, &chunk))
+                .await
+                .expect("queue 64 KiB frame");
+            assert_eq!(n, 64 * 1024);
+        }
+
+        // Flush client frames and let server accept stream #1 and buffer all 256 KiB.
+        let _ = poll_fn(|cx| Poll::Ready(client_conn.poll_next_inbound(cx))).await;
+        let mut s_server = poll_fn(|cx| server_conn.poll_next_inbound(cx))
+            .await
+            .expect("inbound stream option")
+            .expect("accept inbound stream #1");
+        for _ in 0..4 {
+            let _ = poll_fn(|cx| Poll::Ready(server_conn.poll_next_inbound(cx))).await;
+            let _ = poll_fn(|cx| Poll::Ready(client_conn.poll_next_inbound(cx))).await;
+        }
+
+        // Before draining, only the `#5685` initial +256 KiB top-up WindowUpdate has been emitted.
+        assert_eq!(
+            *server_updates.lock().unwrap(),
+            vec![(1, 256 * 1024)],
+            "inbound accept must emit the initial 256 KiB top-up WindowUpdate"
+        );
+
+        // Drain all 256 KiB (half of the 512 KiB window) in ONE `poll_read` call.
+        let mut read_buf = vec![0u8; 256 * 1024];
+        let read_res = poll_fn(|cx| {
+            Poll::Ready(std::pin::Pin::new(&mut s_server).poll_read(cx, &mut read_buf))
+        })
+        .await;
+        match read_res {
+            Poll::Ready(Ok(n)) => assert_eq!(n, 256 * 1024),
+            other => panic!("expected single poll_read to drain all 256 KiB, got {other:?}"),
+        }
+        assert!(read_buf.iter().all(|&b| b == 0x6B));
+
+        // Flush queued commands on `server_conn` WITHOUT calling `poll_read` a second time:
+        // the half-window +256 KiB WindowUpdate must already be queued by that same `poll_read`.
+        let _ = poll_fn(|cx| Poll::Ready(server_conn.poll_next_inbound(cx))).await;
+        assert_eq!(
+            *server_updates.lock().unwrap(),
+            vec![(1, 256 * 1024), (1, 256 * 1024)],
+            "draining half the 512 KiB window in one poll_read must emit WindowUpdate on that same poll_read"
+        );
+
+        // Also verify `n == 0` initial `#5685` top-up via `Stream::poll_read` on a fresh
+        // outbound stream polled for read before any `poll_write`.
+        let mut s_client2 = poll_fn(|cx| client_conn.poll_new_outbound(cx))
+            .await
+            .expect("open outbound stream #3");
+        let pending_res = poll_fn(|cx| {
+            Poll::Ready(std::pin::Pin::new(&mut s_client2).poll_read(cx, &mut [0u8; 16]))
+        })
+        .await;
+        assert!(matches!(pending_res, Poll::Pending));
+        let _ = poll_fn(|cx| Poll::Ready(client_conn.poll_next_inbound(cx))).await;
+        assert!(
+            client_updates.lock().unwrap().contains(&(3, 256 * 1024)),
+            "read-first outbound stream must emit initial 256 KiB top-up WindowUpdate on n == 0 poll_read"
+        );
     }
 }

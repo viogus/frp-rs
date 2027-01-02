@@ -1903,3 +1903,50 @@ async fn scratch_hysteresis_keeps_capacity_on_single_small_write_and_shrinks_aft
     drop(ws);
     assert_eq!(got, expected);
 }
+
+#[test]
+fn copy_masked_and_xor_mask_offset_match_bytewise_reference_across_all_offsets_and_lengths() {
+    let mask = [0xA7, 0x3C, 0x91, 0x5E];
+    let prefix = b"ws-hdr-\x82\xfe\x02\x07";
+
+    for offset in 0..4usize {
+        for len in 0..=519usize {
+            let src: Vec<u8> = (0..len)
+                .map(|i| {
+                    ((i.wrapping_mul(73) + offset.wrapping_mul(19) + len.wrapping_mul(7)) & 0xFF)
+                        as u8
+                })
+                .collect();
+            let expected: Vec<u8> = src
+                .iter()
+                .enumerate()
+                .map(|(i, &b)| b ^ mask[(i + offset) & 3])
+                .collect();
+
+            let mut dst = prefix.to_vec();
+            copy_masked(&mut dst, &src, mask, offset);
+            assert_eq!(
+                &dst[..prefix.len()],
+                prefix,
+                "copy_masked clobbered dst prefix at offset={offset}, len={len}"
+            );
+            assert_eq!(
+                &dst[prefix.len()..],
+                expected.as_slice(),
+                "copy_masked mismatch at offset={offset}, len={len}"
+            );
+
+            let mut inplace = src.clone();
+            xor_mask_offset(&mut inplace, mask, offset);
+            assert_eq!(
+                inplace, expected,
+                "xor_mask_offset mismatch at offset={offset}, len={len}"
+            );
+            xor_mask_offset(&mut inplace, mask, offset);
+            assert_eq!(
+                inplace, src,
+                "xor_mask_offset round-trip mismatch at offset={offset}, len={len}"
+            );
+        }
+    }
+}
