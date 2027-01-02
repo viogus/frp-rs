@@ -323,6 +323,7 @@ async fn ensure_vnet_tun_started_after_recovery_skips_active_tun_entries() {
     }
 
     let service = vnet_service().await;
+    service.cfg.write().await.user = "alice".to_string();
     let (writer, mut rx) = test_control_writer_rx();
 
     // Guard 1: existing active controller channel in `vnet_tun_tx` returns early.
@@ -333,7 +334,7 @@ async fn ensure_vnet_tun_started_after_recovery_skips_active_tun_entries() {
         .unwrap()
         .insert("vnet-a".to_string(), tx);
     service
-        .ensure_vnet_tun_started_after_recovery("vnet-a", &writer, false)
+        .ensure_vnet_tun_started_after_recovery("alice.vnet-a", &writer, false)
         .await;
     assert!(rx.try_recv().is_err());
     assert!(service.vnet_tuns.lock().await.is_empty());
@@ -346,7 +347,7 @@ async fn ensure_vnet_tun_started_after_recovery_skips_active_tun_entries() {
         Some(Box::new(StubTun(tokio::io::duplex(64).0))),
     );
     service
-        .ensure_vnet_tun_started_after_recovery("vnet-a", &writer, false)
+        .ensure_vnet_tun_started_after_recovery("alice.vnet-a", &writer, false)
         .await;
     assert!(rx.try_recv().is_err());
     assert!(

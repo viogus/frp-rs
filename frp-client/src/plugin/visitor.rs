@@ -393,7 +393,7 @@ async fn handle_visitor_conn(
         .map_err(|e| format!("read login resp: {e}"))?
     {
         FrpMessage::LoginResp(resp) => {
-            if let Some(err) = resp.error {
+            if let Some(err) = resp.error.filter(|e| !e.is_empty()) {
                 return Err(format!("login rejected: {err}"));
             }
         }
@@ -602,7 +602,7 @@ mod tests {
                 &FrpMessage::LoginResp(msg::LoginResp {
                     version: Some(VERSION.into()),
                     run_id: Some("run-visitor-test".into()),
-                    error: None,
+                    error: Some(String::new()),
                     server_additional_auth_scopes: None,
                 }),
             )

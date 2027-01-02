@@ -1088,10 +1088,10 @@ impl Service {
         // dashboard is not an accept loop: it is an axum server stopped by
         // `with_graceful_shutdown` on the token (`dashboard.rs`). The main
         // listener was the one exception, closed only when `run()` returned.
-        // (Under the Rust-only `max_accept_rate` > 0 every one of those loops,
-        // like this one, has an in-arm rate-limit sleep that can delay its
-        // close by up to 1 s; only this loop's wait is raced against the
-        // token, above.)
+        // (Under the Rust-only `max_accept_rate` > 0, this loop and the
+        // `service/listeners.rs` control listeners race their rate-limit sleep
+        // against the token; the per-proxy vhost/tcpmux accept loops do not,
+        // so an active rate-limit sleep there can delay close by up to 1 s.)
         //
         // The accept loop observes cancellation on its next poll, and both
         // in-arm sleeps (the rate-limiter wait and the 100 ms accept-error

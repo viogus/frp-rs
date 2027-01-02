@@ -480,7 +480,7 @@ pub(crate) async fn run_visitor_listener(config: VisitorListenerConfig) {
                 let resp_timeout = visitor_response_read_timeout(transport.dial_timeout_secs);
                 match tokio::time::timeout(resp_timeout, server_conn.read_v1_frame()).await {
                     Ok(Ok(FrpMessage::NewVisitorConnResp(resp))) => {
-                        if let Some(err) = resp.error {
+                        if let Some(err) = resp.error.filter(|e| !e.is_empty()) {
                             warn!(visitor_name = %visitor_name, error = %err, "Visitor '{}': STCP server error: {}", visitor_name, err);
                             return;
                         }
@@ -579,7 +579,7 @@ pub(crate) async fn run_visitor_listener(config: VisitorListenerConfig) {
                 let resp_timeout = visitor_response_read_timeout(transport.dial_timeout_secs);
                 match tokio::time::timeout(resp_timeout, server_conn.read_v1_frame()).await {
                     Ok(Ok(FrpMessage::NewVisitorConnResp(resp))) => {
-                        if let Some(err) = resp.error {
+                        if let Some(err) = resp.error.filter(|e| !e.is_empty()) {
                             warn!(visitor_name = %visitor_name, error = %err, "Visitor '{}': STCP server error: {}", visitor_name, err);
                             return;
                         }

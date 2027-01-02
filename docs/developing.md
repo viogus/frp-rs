@@ -205,7 +205,7 @@ Add a field only for a genuinely new knob, and then follow the house rules:
 `fn validate_proxy_configs` (`frp-core/src/config/loader.rs:1352`) checks
 `p.proxy_type` against `const VALID_PROXY_TYPES` (`frp-core/src/config/loader.rs:1353`).
 It is reached only from `fn validate_client_config`
-(`frp-core/src/config/loader.rs:1759`); the server path has no equivalent, so a
+(`frp-core/src/config/loader.rs:1770`); the server path has no equivalent, so a
 stray `[[proxies]]` block in `frps.toml` is rejected by the *parser* as
 `unknown field "proxies" in config file`, not by this allow-list. Miss the list and
 *every* frpc config file using your type fails to load. (The transcripts in §2.2–§2.6

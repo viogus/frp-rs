@@ -849,7 +849,7 @@ impl Handler for SshSession {
             }
         };
 
-        if let Some(err_text) = resp.error {
+        if let Some(err_text) = resp.error.filter(|e| !e.is_empty()) {
             // Go parity: a failed registration reports the server's own
             // error text (NewProxyResp.error ≈ Go WorkingStatus.Err), then
             // closes. The proxy is NOT registered, so nothing is recorded.

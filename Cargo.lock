@@ -1156,6 +1156,7 @@ dependencies = [
  "frp-client",
  "frp-core",
  "mimalloc",
+ "rcgen",
  "serde_json",
  "tokio",
  "tracing",

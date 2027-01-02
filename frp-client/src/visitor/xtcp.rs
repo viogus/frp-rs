@@ -116,7 +116,7 @@ pub(super) async fn do_hole_punch(cfg: &XtcpPunchConfig) -> Result<TunnelSession
             r = tokio::time::timeout(Duration::from_secs(5), reply_rx) => r,
         } {
             Ok(Ok(Ok(resp))) => {
-                if let Some(err) = resp.error {
+                if let Some(err) = resp.error.filter(|e| !e.is_empty()) {
                     return Err(format!("pre_check failed: {err}"));
                 }
             }

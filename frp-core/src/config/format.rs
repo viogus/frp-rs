@@ -27,13 +27,11 @@ pub(super) fn parse_to_toml_value(
     format: ConfigFormat,
 ) -> Result<toml::Value, Box<dyn std::error::Error>> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    if content.starts_with('\u{feff}') {
+        return Err("parse error: unexpected duplicate UTF-8 BOM".into());
+    }
     match format {
-        ConfigFormat::Toml => {
-            if content.starts_with('\u{feff}') {
-                return Err("TOML parse error: unexpected duplicate UTF-8 BOM".into());
-            }
-            Ok(toml::from_str(content)?)
-        }
+        ConfigFormat::Toml => Ok(toml::from_str(content)?),
         ConfigFormat::Ini => ini_to_toml(content),
         ConfigFormat::Json => {
             let json_val: serde_json::Value = serde_json::from_str(content)?;

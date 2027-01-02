@@ -1693,12 +1693,23 @@ pub(crate) fn validate_server_config(cfg: &mut ServerConfig) -> Result<(), Strin
         }
         // A path alone would produce the malformed "http:///x" — Go's
         // HTTPPluginOptions.Addr is required. Also reject degenerate addrs
-        // like "http://" or "/" that strip to nothing after the scheme.
-        let bare = plugin
+        // like "http://", "HTTP://", or "/" that strip to nothing after the scheme.
+        let after_scheme = if plugin
             .addr
-            .trim_start_matches("http://")
-            .trim_start_matches("https://")
-            .trim_matches('/');
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        {
+            &plugin.addr[8..]
+        } else if plugin
+            .addr
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        {
+            &plugin.addr[7..]
+        } else {
+            plugin.addr.as_str()
+        };
+        let bare = after_scheme.trim_matches('/');
         if plugin.addr.is_empty() || bare.is_empty() {
             return Err(format!(
                 "server config: http_plugins entry '{}' has no addr",

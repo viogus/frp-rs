@@ -101,12 +101,6 @@ struct PluginResponse {
 /// is rejected at config load), falling back to legacy `timeout > 0`
 /// when `timeoutSeconds` is unset or `0`; timed-out calls fail closed
 /// instead of passing operations through.
-///
-/// Join an HTTP plugin addr + path into a base URL, forgiving style:
-/// - trailing '/' on addr is trimmed (the `http://` scheme is preserved);
-/// - a path without a leading '/' gets one (so host:port + handler never
-///   becomes host:porthandler or host:port//handler);
-/// - a missing scheme defaults to http://.
 fn has_http_scheme(s: &str) -> bool {
     s.get(..7)
         .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
@@ -121,8 +115,21 @@ fn has_http_or_https_scheme(s: &str) -> bool {
     has_http_scheme(s) || has_https_scheme(s)
 }
 
+/// Join an HTTP plugin addr + path into a base URL, forgiving style:
+/// - trailing '/' on addr is trimmed after any `http://` or `https://` scheme;
+/// - a path without a leading '/' gets one (so host:port + handler never
+///   becomes host:porthandler or host:port//handler);
+/// - a missing scheme defaults to http://.
 fn join_plugin_base(addr: &str, path: &str) -> String {
-    let addr = addr.trim_end_matches('/');
+    let scheme_len = if has_https_scheme(addr) {
+        8
+    } else if has_http_scheme(addr) {
+        7
+    } else {
+        0
+    };
+    let rest = addr[scheme_len..].trim_end_matches('/');
+    let addr = &addr[..scheme_len + rest.len()];
     let base = if path.is_empty() {
         addr.to_string()
     } else if path.starts_with('/') {
@@ -954,6 +961,9 @@ mod tests {
             join_plugin_base("Https://example.com:8443/", "hook"),
             "Https://example.com:8443/hook"
         );
+        assert_eq!(join_plugin_base("HTTP://", ""), "HTTP://");
+        assert_eq!(join_plugin_base("HTTPS:///", ""), "HTTPS://");
+        assert_eq!(join_plugin_base("http://", ""), "http://");
     }
 
     #[cfg(feature = "tls")]
